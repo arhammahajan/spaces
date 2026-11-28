@@ -14,10 +14,12 @@ import {
 import * as os from "node:os";
 import * as path from "node:path";
 import type {
+  BackendConversationsReindexResult,
   ConversationEntry,
   ConversationSearchHit,
   ConversationSearchRequest,
   ConversationSnapshot,
+  ConversationTitleQuery,
   SnippetSpan,
 } from "@spaces/types";
 import { defaultSpacesDir, loadProfileConfig, realHomeDir } from "../plugins/profiles";
@@ -28,12 +30,14 @@ import {
   type ConversationOverlayRecord,
   type SpacesStore,
 } from "../store/db";
+import { ConversationIndexStore, conversationKey } from "./index-store";
 
 const DEFAULT_MAX_WORKERS = 8;
 const MAX_CONV_TITLE_RUNES = 120;
 const MAX_CONV_PREVIEW_RUNES = 200;
 const MAX_CONV_SNIPPET_RUNES = 140;
 const CURRENT_CONV_CACHE_VERSION = 3;
+const TITLE_LIVE_REFRESH_INTERVAL_MS = 1000;
 
 export interface ConversationServiceOptions {
   registry: HarnessPluginRegistry;
@@ -609,6 +613,7 @@ async function matchConversationMessages(
 export class ConversationService {
   private readonly registry: HarnessPluginRegistry;
   private readonly store?: SpacesStore;
+  private readonly indexStore?: ConversationIndexStore;
   private readonly homeDir: string;
   private readonly spacesDir: string;
   private readonly cachePath: string;
@@ -619,10 +624,13 @@ export class ConversationService {
   private cachedEntries: ConversationEntry[] = [];
   private cachedSyncedMs = 0;
   private cachedIndexedMessages = 0;
+  private allScannedAtMs = 0;
+  private readonly agentScannedAtMs = new Map<string, number>();
 
   constructor(opts: ConversationServiceOptions) {
     this.registry = opts.registry;
     this.store = opts.store;
+    this.indexStore = opts.store ? new ConversationIndexStore(opts.store) : undefined;
     this.homeDir = realHomeDir(opts.homeDir ?? os.homedir());
     this.spacesDir = opts.spacesDir ?? defaultSpacesDir(this.homeDir);
     this.cachePath =
@@ -631,11 +639,17 @@ export class ConversationService {
     this.now = opts.now ?? (() => Date.now());
   }
 
+  getIndexStore(): ConversationIndexStore | undefined {
+    return this.indexStore;
+  }
+
   resetCache(): void {
     this.cacheLoaded = false;
     this.cachedEntries = [];
     this.cachedSyncedMs = 0;
     this.cachedIndexedMessages = 0;
+    this.allScannedAtMs = 0;
+    this.agentScannedAtMs.clear();
   }
 
   async list(params: ConversationListParams = {}): Promise<ConversationSnapshot> {
@@ -645,12 +659,18 @@ export class ConversationService {
     if (!refresh) {
       if (this.cacheLoaded) {
         const merged = this.applyOverlays(this.cachedEntries);
+        const indexedMessages = this.indexStore
+          ? this.indexStore.stats().indexed_messages
+          : this.cachedIndexedMessages;
+        const pendingSources = this.indexStore
+          ? this.indexStore.countPending(merged)
+          : 0;
         return {
           ok: true,
           conversations: filterArchivedEntries(merged, includeArchived),
           synced_ms: this.cachedSyncedMs,
-          indexed_messages: this.cachedIndexedMessages,
-          pending_sources: 0,
+          indexed_messages: indexedMessages,
+          pending_sources: pendingSources,
         };
       }
 
@@ -661,23 +681,41 @@ export class ConversationService {
         this.cachedEntries = merged.map(cloneEntry);
         this.cachedSyncedMs = diskSnap.synced_ms;
         this.cachedIndexedMessages = diskSnap.indexed_messages;
+        const indexedMessages = this.indexStore
+          ? this.indexStore.stats().indexed_messages
+          : diskSnap.indexed_messages;
+        const pendingSources = this.indexStore
+          ? this.indexStore.countPending(merged)
+          : 0;
         return {
           ok: true,
           conversations: filterArchivedEntries(merged, includeArchived),
           synced_ms: diskSnap.synced_ms,
-          indexed_messages: diskSnap.indexed_messages,
-          pending_sources: 0,
+          indexed_messages: indexedMessages,
+          pending_sources: pendingSources,
         };
       }
     }
 
-    const { entries, indexedMessages } = await this.scanAll();
+    const { entries, indexedMessages: scannedMessages } = await this.scanAgents(null);
     const syncedMs = this.now();
+
+    let indexedMessages = scannedMessages;
+    let pendingSources = 0;
+    if (this.indexStore) {
+      const syncRes = await this.indexStore.syncEntries(entries, this.registry, {
+        maxWorkers: this.maxWorkers,
+        nowMs: syncedMs,
+      });
+      indexedMessages = syncRes.indexed_messages;
+      pendingSources = syncRes.pending_sources;
+    }
 
     this.cacheLoaded = true;
     this.cachedEntries = entries.map(cloneEntry);
     this.cachedSyncedMs = syncedMs;
     this.cachedIndexedMessages = indexedMessages;
+    this.markAgentsScanned(null, syncedMs);
 
     this.saveDiskCache({
       version: CURRENT_CONV_CACHE_VERSION,
@@ -691,8 +729,176 @@ export class ConversationService {
       conversations: filterArchivedEntries(entries, includeArchived),
       synced_ms: syncedMs,
       indexed_messages: indexedMessages,
-      pending_sources: 0,
+      pending_sources: pendingSources,
     };
+  }
+
+  async reindex(opts: { force?: boolean } = {}): Promise<BackendConversationsReindexResult> {
+    const { entries, indexedMessages: scannedMessages } = await this.scanAgents(null);
+    const syncedMs = this.now();
+
+    let result: BackendConversationsReindexResult;
+    if (this.indexStore) {
+      result = await this.indexStore.syncEntries(entries, this.registry, {
+        force: Boolean(opts.force),
+        maxWorkers: this.maxWorkers,
+        nowMs: syncedMs,
+      });
+    } else {
+      result = {
+        indexed_sources: entries.length,
+        skipped_sources: 0,
+        removed_sources: 0,
+        indexed_messages: scannedMessages,
+        pending_sources: 0,
+      };
+    }
+
+    this.cacheLoaded = true;
+    this.cachedEntries = entries.map(cloneEntry);
+    this.cachedSyncedMs = syncedMs;
+    this.cachedIndexedMessages = result.indexed_messages;
+    this.markAgentsScanned(null, syncedMs);
+
+    this.saveDiskCache({
+      version: CURRENT_CONV_CACHE_VERSION,
+      synced_ms: syncedMs,
+      indexed_messages: result.indexed_messages,
+      conversations: entries,
+    });
+
+    return result;
+  }
+
+  async resolveTitles(
+    queries: readonly ConversationTitleQuery[],
+  ): Promise<Record<string, string>> {
+    if (!queries || queries.length === 0) {
+      return {};
+    }
+
+    // Seed from disk cache first so deleted/archived entries remain available as
+    // fallback, then live-scan only the queried agents whose cached snapshot is
+    // older than TITLE_LIVE_REFRESH_INTERVAL_MS.
+    if (!this.cacheLoaded) {
+      const diskSnap = this.loadDiskCache();
+      if (diskSnap) {
+        const merged = this.applyOverlays(diskSnap.conversations);
+        this.cacheLoaded = true;
+        this.cachedEntries = merged.map(cloneEntry);
+        this.cachedSyncedMs = diskSnap.synced_ms;
+        this.cachedIndexedMessages = diskSnap.indexed_messages;
+      }
+    }
+
+    const wantAgents = new Set<string>();
+    let scanAll = false;
+    for (const q of queries) {
+      if (!(q.key ?? "").trim()) continue;
+      const canon = canonicalConversationAgent(q.agent ?? "");
+      if (!canon) {
+        scanAll = true;
+      } else {
+        wantAgents.add(canon);
+      }
+    }
+
+    const nowMs = this.now();
+    let needScanAll = false;
+    const staleAgents = new Set<string>();
+    if (scanAll) {
+      if (
+        this.allScannedAtMs === 0 ||
+        nowMs - this.allScannedAtMs >= TITLE_LIVE_REFRESH_INTERVAL_MS
+      ) {
+        needScanAll = true;
+      }
+    } else {
+      for (const a of wantAgents) {
+        const last = this.agentScannedAtMs.get(a) ?? 0;
+        if (last === 0 || nowMs - last >= TITLE_LIVE_REFRESH_INTERVAL_MS) {
+          staleAgents.add(a);
+        }
+      }
+    }
+
+    if (needScanAll) {
+      const { entries: fresh } = await this.scanAgents(null);
+      this.mergeFreshIntoCache(fresh, null, nowMs);
+    } else if (staleAgents.size > 0) {
+      const { entries: fresh } = await this.scanAgents(staleAgents);
+      this.mergeFreshIntoCache(fresh, staleAgents, nowMs);
+    }
+
+    const entries = this.cachedEntries;
+    const byAgentSession = new Map<string, string>();
+    const bySessionOnly = new Map<string, string>();
+    for (const entry of entries) {
+      const title = (entry.title ?? "").trim();
+      if (!title) continue;
+      const sid = (entry.id ?? "").trim();
+      if (!sid) continue;
+      const canon = canonicalConversationAgent(entry.agent) || entry.agent;
+      const k = overlayKey(canon, sid);
+      if (!byAgentSession.has(k)) {
+        byAgentSession.set(k, title);
+      }
+      if (!bySessionOnly.has(sid)) {
+        bySessionOnly.set(sid, title);
+      }
+    }
+
+    const titles: Record<string, string> = {};
+    for (const q of queries) {
+      const key = (q.key ?? "").trim();
+      if (!key) continue;
+      const canonAgent = canonicalConversationAgent(q.agent ?? "");
+      const sid = (q.session_id ?? "").trim();
+
+      if (sid) {
+        if (canonAgent) {
+          const hit = byAgentSession.get(overlayKey(canonAgent, sid));
+          if (hit) {
+            titles[key] = hit;
+            continue;
+          }
+        }
+        const hit = bySessionOnly.get(sid);
+        if (hit) {
+          titles[key] = hit;
+        }
+        continue;
+      }
+
+      const wantCwd = (q.cwd ?? "").trim();
+      if (!wantCwd) continue;
+      const cleanCwd = path.resolve(wantCwd);
+
+      // entries is sorted newest-first; prefer non-archived, fallback to archived.
+      let archivedFallback = "";
+      for (const entry of entries) {
+        const entryAgent = canonicalConversationAgent(entry.agent) || entry.agent;
+        if (canonAgent && entryAgent !== canonAgent) continue;
+        const entryCwd = (entry.cwd ?? "").trim();
+        if (!entryCwd || path.resolve(entryCwd) !== cleanCwd) continue;
+        const title = (entry.title ?? "").trim();
+        if (!title) continue;
+
+        if (!entry.archived) {
+          titles[key] = title;
+          archivedFallback = "";
+          break;
+        }
+        if (!archivedFallback) {
+          archivedFallback = title;
+        }
+      }
+      if (!titles[key] && archivedFallback) {
+        titles[key] = archivedFallback;
+      }
+    }
+
+    return titles;
   }
 
   async search(
@@ -706,6 +912,29 @@ export class ConversationService {
       refresh: false,
       includeArchived: Boolean(req.include_archived),
     });
+
+    if (this.indexStore) {
+      if (this.indexStore.countPending(this.cachedEntries) > 0) {
+        const syncRes = await this.indexStore.syncEntries(
+          this.cachedEntries,
+          this.registry,
+          {
+            maxWorkers: this.maxWorkers,
+            nowMs: this.now(),
+          },
+        );
+        this.cachedIndexedMessages = syncRes.indexed_messages;
+      }
+
+      const entriesByKey = new Map<string, ConversationEntry>();
+      for (const entry of snap.conversations) {
+        const sid = (entry.id ?? "").trim();
+        if (!sid) continue;
+        entriesByKey.set(conversationKey(entry.agent, sid), entry);
+      }
+
+      return this.indexStore.search(req, entriesByKey, this.registry);
+    }
 
     const wantAgent = (req.agent ?? "").trim()
       ? canonicalConversationAgent(req.agent!)
@@ -761,6 +990,66 @@ export class ConversationService {
       return validHits.slice(0, limit);
     }
     return validHits;
+  }
+
+  private markAgentsScanned(
+    scannedAgents: ReadonlySet<string> | null,
+    nowMs: number,
+  ): void {
+    if (scannedAgents === null) {
+      this.allScannedAtMs = nowMs;
+      for (const p of this.registry.runtimePlugins()) {
+        const canon = canonicalConversationAgent(p.spec.id) || p.spec.id;
+        if (canon) {
+          this.agentScannedAtMs.set(canon, nowMs);
+        }
+      }
+    } else {
+      for (const a of scannedAgents) {
+        this.agentScannedAtMs.set(a, nowMs);
+      }
+    }
+  }
+
+  private mergeFreshIntoCache(
+    fresh: ConversationEntry[],
+    scannedAgents: ReadonlySet<string> | null,
+    nowMs: number,
+  ): void {
+    const byKey = new Map<string, ConversationEntry>();
+    for (const entry of this.cachedEntries) {
+      const idKey = entry.id.trim() || entry.source_path.trim();
+      if (!idKey) continue;
+      const canon = canonicalConversationAgent(entry.agent) || entry.agent;
+      byKey.set(`${canon}\0${idKey}`, cloneEntry(entry));
+    }
+
+    for (const rawFresh of fresh) {
+      const idKey = rawFresh.id.trim() || rawFresh.source_path.trim();
+      if (!idKey) continue;
+      const canon = canonicalConversationAgent(rawFresh.agent) || rawFresh.agent;
+      const k = `${canon}\0${idKey}`;
+      const entry = cloneEntry(rawFresh);
+      const prev = byKey.get(k);
+      if (prev) {
+        if (!entry.title.trim()) entry.title = prev.title;
+        if (!entry.space.trim()) entry.space = prev.space;
+        if (prev.last_opened_ms > entry.last_opened_ms) {
+          entry.last_opened_ms = prev.last_opened_ms;
+        }
+        if (!entry.last_outcome.trim()) entry.last_outcome = prev.last_outcome;
+        if (entry.launch_cmd.length === 0 && prev.launch_cmd.length > 0) {
+          entry.launch_cmd = [...prev.launch_cmd];
+        }
+      }
+      byKey.set(k, entry);
+    }
+
+    const merged = Array.from(byKey.values());
+    sortConversationEntries(merged);
+    this.cacheLoaded = true;
+    this.cachedEntries = merged;
+    this.markAgentsScanned(scannedAgents, nowMs);
   }
 
   private discoverProfileRoots(): ProfileRoot[] {
@@ -843,7 +1132,9 @@ export class ConversationService {
     return out;
   }
 
-  private async scanAll(): Promise<{
+  private async scanAgents(
+    onlyAgents: ReadonlySet<string> | null,
+  ): Promise<{
     entries: ConversationEntry[];
     indexedMessages: number;
   }> {
@@ -852,6 +1143,8 @@ export class ConversationService {
 
     for (const plugin of this.registry.runtimePlugins()) {
       if (!plugin.listConversations) continue;
+      const canonPluginAgent = canonicalConversationAgent(plugin.spec.id) || plugin.spec.id;
+      if (onlyAgents && !onlyAgents.has(canonPluginAgent)) continue;
       if (this.homeDir) {
         jobs.push({
           plugin,
@@ -868,6 +1161,8 @@ export class ConversationService {
         if (!plugin || plugin.spec.worktreeOnly || !plugin.listConversations) {
           continue;
         }
+        const canonPluginAgent = canonicalConversationAgent(plugin.spec.id) || plugin.spec.id;
+        if (onlyAgents && !onlyAgents.has(canonPluginAgent)) continue;
         if (profileStorePointsToRealHome(plugin, pr.homeDir, resolvedRealHome)) {
           continue;
         }

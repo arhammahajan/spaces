@@ -6,7 +6,9 @@ import {
   PROTOCOL_VERSION,
   RPC_METHODS,
   type BackendConversationsListResult,
+  type BackendConversationsReindexResult,
   type BackendConversationsSearchResult,
+  type BackendConversationsTitlesResult,
   type BackendExecResult,
   type RpcResponse,
 } from "@spaces/types";
@@ -14,6 +16,7 @@ import type { MultiplexerDriver } from "../drivers/types";
 import { encodeClaudeProjectSlug } from "../plugins/claude";
 import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import { SpacesDaemon } from "../server/daemon";
+import { SpacesStore } from "../store/db";
 import { ConversationService } from "./service";
 
 interface UdsClient {
@@ -152,12 +155,14 @@ describe("Step 8 E2E: all 33 plugins + conversations.list/search + open_conversa
       "conv-1",
     ]);
 
+    const store = new SpacesStore(path.join(spacesDir, "conv-e2e.db"));
     const daemon = new SpacesDaemon({
       spacesDir,
       plugins: registry,
       driver: fakeDriver,
       conversations: new ConversationService({
         registry,
+        store,
         homeDir,
         spacesDir,
       }),
@@ -183,8 +188,10 @@ describe("Step 8 E2E: all 33 plugins + conversations.list/search + open_conversa
       const ids = listed.result!.snapshot.conversations.map((e) => e.id);
       expect(ids).toContain("sess_claude_8");
       expect(ids).toContain("sess_codex_8");
+      expect(listed.result!.snapshot.indexed_messages).toBeGreaterThanOrEqual(2);
+      expect(listed.result!.snapshot.pending_sources).toBe(0);
 
-      // 2. backend.conversations.search (message body + SnippetSpan)
+      // 2. backend.conversations.search (FTS5 message body + SnippetSpan)
       const searched = await client.request<BackendConversationsSearchResult>(
         RPC_METHODS.BACKEND_CONVERSATIONS_SEARCH,
         {
@@ -200,6 +207,38 @@ describe("Step 8 E2E: all 33 plugins + conversations.list/search + open_conversa
       expect(searched.result!.hits.length).toBe(1);
       expect(searched.result!.hits[0]!.conversation.id).toBe("sess_codex_8");
       expect(searched.result!.hits[0]!.snippet_highlights.length).toBeGreaterThan(0);
+
+      // 2b. backend.conversations.reindex (incremental skips unchanged; force reindexes all)
+      const reindexInc = await client.request<BackendConversationsReindexResult>(
+        RPC_METHODS.BACKEND_CONVERSATIONS_REINDEX,
+        { force: false },
+      );
+      expect(reindexInc.error).toBeUndefined();
+      expect(reindexInc.result!.indexed_sources).toBe(0);
+      expect(reindexInc.result!.skipped_sources).toBe(2);
+      expect(reindexInc.result!.pending_sources).toBe(0);
+
+      const reindexForce = await client.request<BackendConversationsReindexResult>(
+        RPC_METHODS.BACKEND_CONVERSATIONS_REINDEX,
+        { force: true },
+      );
+      expect(reindexForce.error).toBeUndefined();
+      expect(reindexForce.result!.indexed_sources).toBe(2);
+      expect(reindexForce.result!.skipped_sources).toBe(0);
+
+      // 2c. backend.conversations.titles (live title resolution by session_id + cwd)
+      const titlesResp = await client.request<BackendConversationsTitlesResult>(
+        RPC_METHODS.BACKEND_CONVERSATIONS_TITLES,
+        {
+          queries: [
+            { key: "by-sid", agent: "claude", session_id: "sess_claude_8", cwd: "" },
+            { key: "by-cwd", agent: "claude", session_id: "", cwd: repoDir },
+          ],
+        },
+      );
+      expect(titlesResp.error).toBeUndefined();
+      expect(titlesResp.result!.titles["by-sid"]).toBe("Refactor ACP Subsystem");
+      expect(titlesResp.result!.titles["by-cwd"]).toBe("Refactor ACP Subsystem");
 
       // 3. BackendVerb::OpenConversation
       const claudeEntry = listed.result!.snapshot.conversations.find((e) => e.id === "sess_claude_8")!;
@@ -238,6 +277,7 @@ describe("Step 8 E2E: all 33 plugins + conversations.list/search + open_conversa
       expect(daemon.getStore().listOutcomes()).toHaveLength(0);
     } finally {
       client.close();
+      store.close();
     }
   });
 });

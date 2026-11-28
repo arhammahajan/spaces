@@ -17,8 +17,12 @@ import {
   SPACES_CONFIG_DIR_NAME,
   type BackendConversationsListParams,
   type BackendConversationsListResult,
+  type BackendConversationsReindexParams,
+  type BackendConversationsReindexResult,
   type BackendConversationsSearchParams,
   type BackendConversationsSearchResult,
+  type BackendConversationsTitlesParams,
+  type BackendConversationsTitlesResult,
   type BackendExecParams,
   type BackendExecResult,
   type BackendExitedListResult,
@@ -1443,6 +1447,22 @@ export class SpacesDaemon {
         );
         const hits = await this.conversations.search(p.request);
         const res: BackendConversationsSearchResult = { hits };
+        return res;
+      }
+
+      case RPC_METHODS.BACKEND_CONVERSATIONS_TITLES: {
+        const p = (params ?? {}) as Partial<BackendConversationsTitlesParams>;
+        const queries = Array.isArray(p.queries) ? p.queries : [];
+        const titles = await this.conversations.resolveTitles(queries);
+        const res: BackendConversationsTitlesResult = { titles };
+        return res;
+      }
+
+      case RPC_METHODS.BACKEND_CONVERSATIONS_REINDEX: {
+        const p = (params ?? {}) as Partial<BackendConversationsReindexParams>;
+        const res: BackendConversationsReindexResult = await this.conversations.reindex({
+          force: Boolean(p.force),
+        });
         return res;
       }
 
