@@ -19,6 +19,7 @@ nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 spaces-pty = { path = "../spaces-pty" }
+spaces-tui = { path = "../spaces-tui" }
 spaces-types = { path = "../spaces-types" }
 tokio.workspace = true
 uuid.workspace = true

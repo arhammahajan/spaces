@@ -3,6 +3,7 @@ pub mod handoff;
 pub mod ls;
 pub mod spawn;
 pub mod status_bar;
+pub mod tui;
 
 use spaces_types::{LeaseOwner, LeaseOwnerKind, LeaseState};
 

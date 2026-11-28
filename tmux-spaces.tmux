@@ -26,11 +26,38 @@ find_bin() {
 	return 1
 }
 
+find_tui_bin() {
+	if [ -x "$CURRENT_DIR/target/release/spaces" ]; then
+		printf '%s\n' "$CURRENT_DIR/target/release/spaces"
+		return 0
+	fi
+	if [ -x "$CURRENT_DIR/target/debug/spaces" ]; then
+		printf '%s\n' "$CURRENT_DIR/target/debug/spaces"
+		return 0
+	fi
+	if [ -x "$CURRENT_DIR/spaces" ]; then
+		printf '%s\n' "$CURRENT_DIR/spaces"
+		return 0
+	fi
+	if command -v spaces >/dev/null 2>&1; then
+		command -v spaces
+		return 0
+	fi
+	return 1
+}
+
 BIN="$(find_bin || true)"
-if [ -z "${BIN:-}" ]; then
-	echo "tmux-spaces: binary not found (expected ./tmux-spaces or tmux-spaces on PATH)" >&2
-	echo "tmux-spaces: run ./build.sh in the plugin directory, then reload tmux" >&2
+TUI_BIN="$(find_tui_bin || true)"
+if [ -z "${TUI_BIN:-}" ]; then
+	TUI_BIN="${BIN:-}"
+fi
+if [ -z "${BIN:-}" ] && [ -z "${TUI_BIN:-}" ]; then
+	echo "tmux-spaces: binary not found (expected ./target/release/spaces, ./tmux-spaces, or on PATH)" >&2
+	echo "tmux-spaces: run cargo build --release -p spaces-cli or ./build.sh, then reload tmux" >&2
 	exit 1
+fi
+if [ -z "${BIN:-}" ]; then
+	BIN="$TUI_BIN"
 fi
 
 # Read a global tmux option with a fallback default.
@@ -54,6 +81,7 @@ SPACES_SHARED_KEY="$(get_tmux_option "@spaces-shared-key" "u")"
 SPACES_SHARED_DIR="$(get_tmux_option "@spaces-shared-dir" "")"
 SPACES_TABS_KEY="$(get_tmux_option "@spaces-tabs-key" "T")"
 SPACES_NEW_TAB_KEY="$(get_tmux_option "@spaces-new-tab-key" "c")"
+SPACES_USAGE_KEY="$(get_tmux_option "@spaces-usage-key" "U")"
 POPUP_WIDTH="$(get_tmux_option "@spaces-popup-width" "86%")"
 POPUP_HEIGHT="$(get_tmux_option "@spaces-popup-height" "82%")"
 POPUP_BORDER="$(get_tmux_option "@spaces-border" "rounded")"
@@ -95,20 +123,23 @@ case "$term_overrides" in
 	*) tmux set-option -as terminal-overrides ",*:Enmg@:Dsmg@:Cmg@:Clmg@" 2>/dev/null || true ;;
 esac
 
-tmux bind-key "$SPACES_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN popup"
-tmux bind-key "$SPACES_AGENTS_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN agents"
-tmux bind-key "$SPACES_NEW_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN popup --new"
-tmux bind-key "$SPACES_WORKTREES_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN worktrees"
-tmux bind-key "$SPACES_INBOX_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN inbox"
-tmux bind-key "$SPACES_CHATS_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN conversations"
+tmux bind-key "$SPACES_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN popup"
+tmux bind-key "$SPACES_AGENTS_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN agents"
+tmux bind-key "$SPACES_NEW_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN popup --new"
+tmux bind-key "$SPACES_WORKTREES_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN worktrees"
+tmux bind-key "$SPACES_INBOX_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN inbox"
+tmux bind-key "$SPACES_CHATS_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN conversations"
 if [ -n "$SPACES_SHARED_DIR" ]; then
-	tmux bind-key "$SPACES_SHARED_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN shared --dir \"$SPACES_SHARED_DIR\""
+	tmux bind-key "$SPACES_SHARED_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN shared --dir \"$SPACES_SHARED_DIR\""
 else
-	tmux bind-key "$SPACES_SHARED_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN shared"
+	tmux bind-key "$SPACES_SHARED_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN shared"
 fi
-tmux bind-key "$SPACES_TABS_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN tabs"
+tmux bind-key "$SPACES_TABS_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN tabs"
 if [ "$SPACES_NEW_TAB_KEY" != "off" ]; then
-	tmux bind-key "$SPACES_NEW_TAB_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$BIN tabs --new"
+	tmux bind-key "$SPACES_NEW_TAB_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN tabs --new"
+fi
+if [ "$SPACES_USAGE_KEY" != "off" ]; then
+	tmux bind-key "$SPACES_USAGE_KEY" display-popup -E -w "$POPUP_WIDTH" -h "$POPUP_HEIGHT" -b "$POPUP_BORDER" "$TUI_BIN usage"
 fi
 
 # Replace tmux's modal status-line `command-prompt` for renaming tabs (,) and
@@ -117,8 +148,8 @@ fi
 # Disable with `set -g @spaces-rename-popup off`.
 RENAME_POPUP="$(get_tmux_option "@spaces-rename-popup" "on")"
 if [ "$RENAME_POPUP" = "on" ] || [ "$RENAME_POPUP" = "1" ] || [ "$RENAME_POPUP" = "true" ]; then
-	tmux bind-key "," display-popup -E -B -x 0 -y "#{?#{==:#{status-position},top},0,#{client_height}}" -w "100%" -h 1 -s "bg=#181825,fg=#cdd6f4" "$BIN popup --rename-window"
-	tmux bind-key "\$" display-popup -E -B -x 0 -y "#{?#{==:#{status-position},top},0,#{client_height}}" -w "100%" -h 1 -s "bg=#181825,fg=#cdd6f4" "$BIN popup --rename-space"
+	tmux bind-key "," display-popup -E -B -x 0 -y "#{?#{==:#{status-position},top},0,#{client_height}}" -w "100%" -h 1 -s "bg=#181825,fg=#cdd6f4" "$TUI_BIN popup --rename-window"
+	tmux bind-key "\$" display-popup -E -B -x 0 -y "#{?#{==:#{status-position},top},0,#{client_height}}" -w "100%" -h 1 -s "bg=#181825,fg=#cdd6f4" "$TUI_BIN popup --rename-space"
 fi
 
 # Interpolate #{spaces_status} to the live badge command. When neither side

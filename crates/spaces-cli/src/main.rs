@@ -15,8 +15,10 @@ use crate::commands::handoff::HandoffArgs;
 use crate::commands::ls::LsArgs;
 use crate::commands::spawn::SpawnArgs;
 use crate::commands::status_bar::StatusBarArgs;
+use crate::commands::tui::{PopupArgs, SharedArgs, TabsArgs, TuiArgs};
 use crate::endpoint::{load_endpoint, resolve_spaces_dir};
 use crate::rpc::RpcClient;
+use spaces_tui::InitialView;
 
 #[derive(Debug, Parser)]
 #[command(name = "spaces", version, about = "Spaces unified control-plane CLI")]
@@ -50,6 +52,24 @@ pub enum Command {
     /// Print a compact status-bar badge segment for tmux
     #[command(name = "status-bar")]
     StatusBar(StatusBarArgs),
+    /// Launch the shared Ratatui interface
+    Tui(TuiArgs),
+    /// Shorthand for `spaces tui --view spaces`
+    Popup(PopupArgs),
+    /// Shorthand for `spaces tui --view tabs`
+    Tabs(TabsArgs),
+    /// Shorthand for `spaces tui --view inbox`
+    Inbox,
+    /// Shorthand for `spaces tui --view agents`
+    Agents,
+    /// Shorthand for `spaces tui --view conversations`
+    Conversations,
+    /// Shorthand for `spaces tui --view shared`
+    Shared(SharedArgs),
+    /// Shorthand for `spaces tui --view worktrees`
+    Worktrees,
+    /// Shorthand for `spaces tui --view usage`
+    Usage,
     /// Internal PTY host process spawned by spacesd
     #[command(name = "__pty-host", hide = true)]
     PtyHost,
@@ -62,8 +82,106 @@ async fn main() -> Result<()> {
 }
 
 async fn run_cli(cli: Cli) -> Result<()> {
-    if matches!(cli.command, Command::PtyHost) {
-        return spaces_pty::run_host(cli.spaces_dir).await;
+    match cli.command {
+        Command::PtyHost => return spaces_pty::run_host(cli.spaces_dir).await,
+        Command::Tui(args) => return commands::tui::run_tui(cli.spaces_dir, args).await,
+        Command::Popup(args) => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Spaces,
+                args.new,
+                args.rename_space,
+                args.rename_window,
+                false,
+                None,
+            )
+            .await;
+        }
+        Command::Tabs(args) => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Tabs,
+                args.new,
+                false,
+                false,
+                args.monitor,
+                None,
+            )
+            .await;
+        }
+        Command::Inbox => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Inbox,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await;
+        }
+        Command::Agents => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Agents,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await;
+        }
+        Command::Conversations => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Conversations,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await;
+        }
+        Command::Shared(args) => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Shared,
+                false,
+                false,
+                false,
+                false,
+                args.dir,
+            )
+            .await;
+        }
+        Command::Worktrees => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Worktrees,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await;
+        }
+        Command::Usage => {
+            return commands::tui::run_view(
+                cli.spaces_dir,
+                InitialView::Usage,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await;
+        }
+        _ => {}
     }
 
     let spaces_dir = resolve_spaces_dir(cli.spaces_dir.as_deref());
@@ -78,7 +196,16 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Command::Ping => run_ping(client, cli.json).await,
         Command::Status => run_status(client, cli.json).await,
         Command::StatusBar(args) => commands::status_bar::run(client, args, cli.json).await,
-        Command::PtyHost => unreachable!("handled above"),
+        Command::PtyHost
+        | Command::Tui(_)
+        | Command::Popup(_)
+        | Command::Tabs(_)
+        | Command::Inbox
+        | Command::Agents
+        | Command::Conversations
+        | Command::Shared(_)
+        | Command::Worktrees
+        | Command::Usage => unreachable!("handled above"),
     }
 }
 
@@ -268,5 +395,48 @@ mod tests {
                 skip_autosave: true
             })
         ));
+    }
+
+    #[test]
+    fn parses_tui_and_shorthand_subcommands() {
+        let tui = Cli::try_parse_from(["spaces", "tui", "--view", "usage", "--monitor"])
+            .expect("parse tui");
+        match tui.command {
+            Command::Tui(args) => {
+                assert_eq!(args.view, "usage");
+                assert!(args.monitor);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let popup = Cli::try_parse_from(["spaces", "popup", "--rename-space"])
+            .expect("parse popup --rename-space");
+        assert!(matches!(
+            popup.command,
+            Command::Popup(PopupArgs {
+                rename_space: true,
+                ..
+            })
+        ));
+
+        let tabs = Cli::try_parse_from(["spaces", "tabs", "--new"]).expect("parse tabs --new");
+        assert!(matches!(
+            tabs.command,
+            Command::Tabs(TabsArgs { new: true, .. })
+        ));
+
+        let shared = Cli::try_parse_from(["spaces", "shared", "--dir", "/tmp/skills"])
+            .expect("parse shared");
+        assert!(matches!(
+            shared.command,
+            Command::Shared(SharedArgs { dir: Some(ref d) }) if d == "/tmp/skills"
+        ));
+
+        for sub in ["inbox", "agents", "conversations", "worktrees", "usage"] {
+            assert!(
+                Cli::try_parse_from(["spaces", sub]).is_ok(),
+                "failed to parse shorthand {sub}"
+            );
+        }
     }
 }

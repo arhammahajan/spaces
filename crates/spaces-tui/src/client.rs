@@ -43,14 +43,21 @@ pub struct DaemonEndpoint {
 
 impl DaemonEndpoint {
     pub fn load_default() -> Result<Self> {
-        let base = std::env::var("SPACES_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-                PathBuf::from(home).join(SPACES_CONFIG_DIR_NAME)
-            });
+        Self::load_from_dir(None)
+    }
+
+    pub fn load_from_dir(spaces_dir: Option<&std::path::Path>) -> Result<Self> {
+        let base = match spaces_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::var("SPACES_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+                    PathBuf::from(home).join(SPACES_CONFIG_DIR_NAME)
+                }),
+        };
         let path = base.join("daemon.endpoint.json");
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
@@ -70,6 +77,11 @@ pub struct TuiRpcClient {
 impl TuiRpcClient {
     pub async fn connect_default() -> Result<Self> {
         let ep = DaemonEndpoint::load_default()?;
+        Self::connect(&ep).await
+    }
+
+    pub async fn connect_dir(spaces_dir: Option<&std::path::Path>) -> Result<Self> {
+        let ep = DaemonEndpoint::load_from_dir(spaces_dir)?;
         Self::connect(&ep).await
     }
 
