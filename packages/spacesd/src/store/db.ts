@@ -44,6 +44,7 @@ import type {
   WorktreeRecord,
 } from "@spaces/types";
 import { openSpacesDatabase } from "./schema";
+import type { CachedFileUsage, UsageFileCache, UsageRecordInput } from "../plugins/types";
 
 export const WORKING_STALE_MS = 120_000;
 export const DONE_TTL_MS = 30 * 60_000;
@@ -2695,6 +2696,211 @@ export class SpacesStore {
       return removed;
     });
   }
+
+  // -------------------------------------------------------------------------
+  // Historical Usage Store (usage_files, usage_records, usage_meta)
+  // -------------------------------------------------------------------------
+
+  getUsageFile(filePath: string): CachedFileUsage | undefined {
+    const row = this.db
+      .query<UsageFileRow, [string]>("SELECT * FROM usage_files WHERE path = ?")
+      .get(filePath);
+    if (!row) return undefined;
+    const recRows = this.db
+      .query<UsageRecordRow, [string]>(
+        "SELECT * FROM usage_records WHERE file_path = ? ORDER BY ts_ms ASC, id ASC",
+      )
+      .all(filePath);
+    return {
+      path: row.path,
+      provider: row.provider,
+      size: row.size,
+      mtimeNs: row.mtime_ns,
+      resumeOffset: row.resume_offset,
+      guardHash: row.guard_hash,
+      ...(row.state_json !== null ? { stateJson: row.state_json } : {}),
+      records: recRows.map(rowToUsageRecord),
+    };
+  }
+
+  putUsageFile(entry: CachedFileUsage, nowMs: TimestampMs = this.now()): void {
+    this.transaction(() => {
+      this.execSql(
+        `INSERT INTO usage_files (
+          path, provider, size, mtime_ns, resume_offset, guard_hash, state_json, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+          provider = excluded.provider,
+          size = excluded.size,
+          mtime_ns = excluded.mtime_ns,
+          resume_offset = excluded.resume_offset,
+          guard_hash = excluded.guard_hash,
+          state_json = excluded.state_json,
+          updated_at_ms = excluded.updated_at_ms`,
+        entry.path,
+        entry.provider,
+        entry.size,
+        entry.mtimeNs,
+        entry.resumeOffset,
+        entry.guardHash,
+        entry.stateJson ?? null,
+        nowMs,
+      );
+
+      this.execSql("DELETE FROM usage_records WHERE file_path = ?", entry.path);
+      for (const rec of entry.records) {
+        this.insertUsageRecordRow(rec);
+      }
+    });
+  }
+
+  replaceProviderUsageRecords(provider: string, records: readonly UsageRecordInput[]): void {
+    this.transaction(() => {
+      this.execSql("DELETE FROM usage_records WHERE provider = ?", provider);
+      for (const rec of records) {
+        this.insertUsageRecordRow(rec);
+      }
+    });
+  }
+
+  listUsageRecords(sinceMs = 0): UsageRecordInput[] {
+    const rows = this.db
+      .query<UsageRecordRow, [number]>(
+        "SELECT * FROM usage_records WHERE ts_ms >= ? ORDER BY ts_ms ASC, id ASC",
+      )
+      .all(sinceMs);
+    return rows.map(rowToUsageRecord);
+  }
+
+  pruneUsageBefore(cutoffMs: TimestampMs): number {
+    return this.transaction(() => {
+      const r1 = this.execSql("DELETE FROM usage_records WHERE ts_ms < ?", cutoffMs);
+      this.execSql("DELETE FROM usage_files WHERE updated_at_ms < ?", cutoffMs);
+      return r1.changes;
+    });
+  }
+
+  getUsageMeta<T>(key: string): { value: T; updatedAtMs: number } | null {
+    const row = this.db
+      .query<{ value_json: string; updated_at_ms: number }, [string]>(
+        "SELECT value_json, updated_at_ms FROM usage_meta WHERE key = ?",
+      )
+      .get(key);
+    if (!row) return null;
+    try {
+      return { value: JSON.parse(row.value_json) as T, updatedAtMs: row.updated_at_ms };
+    } catch {
+      return null;
+    }
+  }
+
+  setUsageMeta(key: string, value: unknown, nowMs: TimestampMs = this.now()): void {
+    this.execSql(
+      `INSERT INTO usage_meta (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
+      key,
+      JSON.stringify(value),
+      nowMs,
+    );
+  }
+
+  asUsageFileCache(): UsageFileCache {
+    return {
+      get: (filePath) => this.getUsageFile(filePath),
+      put: (entry) => this.putUsageFile(entry),
+    };
+  }
+
+  private insertUsageRecordRow(rec: UsageRecordInput): void {
+    this.execSql(
+      `INSERT OR REPLACE INTO usage_records (
+        file_path, dedupe_key, provider, profile, session_id, cwd, model, rate_model,
+        speed, ts_ms, uncached_input, cached_input, cache_creation, output_tokens,
+        reasoning_tokens, reported_cost_usd, tools_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      rec.filePath,
+      rec.dedupeKey ?? null,
+      rec.provider,
+      rec.profile ?? "",
+      rec.sessionId,
+      rec.cwd ?? "",
+      rec.model,
+      rec.rateModel ?? null,
+      rec.speed ?? "standard",
+      rec.tsMs,
+      rec.uncachedInput,
+      rec.cachedInput,
+      rec.cacheCreation,
+      rec.outputTokens,
+      rec.reasoningTokens,
+      rec.reportedCostUsd ?? null,
+      JSON.stringify(rec.tools ?? []),
+    );
+  }
+}
+
+interface UsageFileRow {
+  path: string;
+  provider: string;
+  size: number;
+  mtime_ns: string;
+  resume_offset: number;
+  guard_hash: string;
+  state_json: string | null;
+  updated_at_ms: number;
+}
+
+interface UsageRecordRow {
+  file_path: string;
+  dedupe_key: string | null;
+  provider: string;
+  profile: string;
+  session_id: string;
+  cwd: string;
+  model: string;
+  rate_model: string | null;
+  speed: string;
+  ts_ms: number;
+  uncached_input: number;
+  cached_input: number;
+  cache_creation: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  reported_cost_usd: number | null;
+  tools_json: string;
+}
+
+function rowToUsageRecord(row: UsageRecordRow): UsageRecordInput {
+  let tools: string[] = [];
+  try {
+    const parsed = JSON.parse(row.tools_json) as unknown;
+    if (Array.isArray(parsed)) {
+      tools = parsed.filter((t): t is string => typeof t === "string");
+    }
+  } catch {
+    tools = [];
+  }
+  const speed =
+    row.speed === "fast" || row.speed === "ultrafast" ? row.speed : "standard";
+  return {
+    filePath: row.file_path,
+    ...(row.dedupe_key ? { dedupeKey: row.dedupe_key } : {}),
+    provider: row.provider,
+    ...(row.profile ? { profile: row.profile } : {}),
+    sessionId: row.session_id,
+    ...(row.cwd ? { cwd: row.cwd } : {}),
+    model: row.model,
+    ...(row.rate_model ? { rateModel: row.rate_model } : {}),
+    speed,
+    tsMs: row.ts_ms,
+    uncachedInput: row.uncached_input,
+    cachedInput: row.cached_input,
+    cacheCreation: row.cache_creation,
+    outputTokens: row.output_tokens,
+    reasoningTokens: row.reasoning_tokens,
+    ...(row.reported_cost_usd !== null ? { reportedCostUsd: row.reported_cost_usd } : {}),
+    ...(tools.length > 0 ? { tools } : {}),
+  };
 }
 
 interface WorktreeRow {

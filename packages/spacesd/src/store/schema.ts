@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 
-export const SCHEMA_VERSION = "v2" as const;
+export const SCHEMA_VERSION = "v3" as const;
 
 interface Migration {
   readonly version: string;
@@ -265,6 +265,54 @@ const V2_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_worktrees_repo_key ON worktrees(repo_key, created_at_ms DESC);`,
 ];
 
+const V3_STATEMENTS: readonly string[] = [
+  // 17. Incremental usage file scan cache (FNV-1a guard hash + resume offset)
+  `CREATE TABLE IF NOT EXISTS usage_files (
+    path TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns TEXT NOT NULL,
+    resume_offset INTEGER NOT NULL DEFAULT 0,
+    guard_hash TEXT NOT NULL DEFAULT '',
+    state_json TEXT,
+    updated_at_ms INTEGER NOT NULL
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_files_provider ON usage_files(provider, updated_at_ms DESC);`,
+
+  // 18. Historical per-turn token & cost usage records (92-day retention)
+  `CREATE TABLE IF NOT EXISTS usage_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_path TEXT NOT NULL,
+    dedupe_key TEXT,
+    provider TEXT NOT NULL,
+    profile TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    rate_model TEXT,
+    speed TEXT NOT NULL DEFAULT 'standard',
+    ts_ms INTEGER NOT NULL,
+    uncached_input INTEGER NOT NULL DEFAULT 0,
+    cached_input INTEGER NOT NULL DEFAULT 0,
+    cache_creation INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    reported_cost_usd REAL,
+    tools_json TEXT NOT NULL DEFAULT '[]'
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_records_dedupe ON usage_records(dedupe_key) WHERE dedupe_key IS NOT NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_records_ts ON usage_records(ts_ms DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_records_file ON usage_records(file_path);`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_records_provider ON usage_records(provider, ts_ms DESC);`,
+
+  // 19. Cached aggregated usage snapshots & metadata for instant cold-open
+  `CREATE TABLE IF NOT EXISTS usage_meta (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );`,
+];
+
 const MIGRATIONS: readonly Migration[] = [
   {
     version: "v1",
@@ -273,6 +321,10 @@ const MIGRATIONS: readonly Migration[] = [
   {
     version: "v2",
     statements: V2_STATEMENTS,
+  },
+  {
+    version: "v3",
+    statements: V3_STATEMENTS,
   },
 ];
 

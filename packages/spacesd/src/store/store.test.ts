@@ -83,7 +83,7 @@ describe("schema & openSpacesDatabase", () => {
       const migrations = db
         .query<{ version: string }, []>("SELECT version FROM schema_migrations")
         .all();
-      expect(migrations.map((m) => m.version)).toEqual(["v1", SCHEMA_VERSION]);
+      expect(migrations.map((m) => m.version)).toEqual(["v1", "v2", SCHEMA_VERSION]);
 
       const tables = db
         .query<{ name: string }, []>(
@@ -110,6 +110,9 @@ describe("schema & openSpacesDatabase", () => {
         "pane_hmac_tokens",
         "verified_resume_hints",
         "worktrees",
+        "usage_files",
+        "usage_records",
+        "usage_meta",
       ]) {
         expect(tables).toContain(expectedTable);
       }
@@ -129,7 +132,7 @@ describe("schema & openSpacesDatabase", () => {
     const migrations = store.db
       .query<{ version: string }, []>("SELECT version FROM schema_migrations")
       .all();
-    expect(migrations).toHaveLength(2);
+    expect(migrations).toHaveLength(3);
     store.close(true);
   });
 

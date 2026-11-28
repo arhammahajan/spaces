@@ -1,4 +1,10 @@
-import type { TurnUsage } from "@spaces/types";
+import type {
+  LiveMCPServer,
+  ResetCredits,
+  TokenUsage,
+  TurnUsage,
+  UsageLimitWindow,
+} from "@spaces/types";
 import type { VendorSessionLookup } from "../resurrect/capture";
 
 export type AccessLevel = "read-only" | "default" | "auto" | "full";
@@ -185,10 +191,142 @@ export interface HarnessPluginSpec {
   mcpTargets: string[];
 }
 
+export interface UsageRecordInput {
+  filePath: string;
+  dedupeKey?: string;
+  provider: string;
+  profile?: string;
+  sessionId: string;
+  cwd?: string;
+  model: string;
+  rateModel?: string;
+  speed?: "standard" | "fast" | "ultrafast";
+  tsMs: number;
+  uncachedInput: number;
+  cachedInput: number;
+  cacheCreation: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  reportedCostUsd?: number;
+  tools?: string[];
+}
+
+export interface CachedFileUsage {
+  path: string;
+  provider: string;
+  size: number;
+  mtimeNs: string;
+  resumeOffset: number;
+  guardHash: string;
+  stateJson?: string;
+  records: UsageRecordInput[];
+}
+
+export interface UsageFileCache {
+  get(filePath: string): CachedFileUsage | undefined;
+  put(entry: CachedFileUsage): void;
+}
+
+export interface UsageScanOptions {
+  homeDir: string;
+  profile?: string;
+  sinceMs?: number;
+  isRealHome: boolean;
+  cache?: UsageFileCache;
+  env?: Record<string, string | undefined>;
+  signal?: AbortSignal;
+}
+
+export interface SessionTelemetryQuery {
+  pid: number;
+  agentPid: number;
+  cwd: string;
+  sessionId?: string;
+  profile?: string;
+  homeDir: string;
+  configRoots: string[];
+  cmdline: string[];
+  openFiles: string[];
+  slowTick: boolean;
+  signal?: AbortSignal;
+}
+
+export interface SessionMetrics {
+  sessionId?: string;
+  model?: string;
+  configuredModel?: string;
+  effort?: string;
+  summary?: string;
+  currentTask?: string;
+  usage: TokenUsage;
+  contextTokens: number;
+  contextWindow: number;
+  turnCount: number;
+  compactions: number;
+  costUsd?: number;
+  memoryFiles?: number;
+  memoryLines?: number;
+  tokenHistory?: number[];
+  contextHistory?: number[];
+}
+
+export interface QuotaQuery {
+  profile: string;
+  displayName?: string;
+  homeDir: string;
+  realHomeDir: string;
+  isDefault: boolean;
+  env?: Record<string, string | undefined>;
+  binaryPath?: string;
+  /** `"live"` probes remote APIs; `"localOnly"` reads only local caches/transcripts. */
+  mode?: "live" | "localOnly";
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+}
+
+export type LimitUnavailableReason =
+  | "unsupported"
+  | "missing_credentials"
+  | "probe_failed"
+  | "rate_limited";
+
+export interface ProviderUsageLimits {
+  provider: string;
+  profile: string;
+  displayName?: string;
+  email?: string;
+  plan?: string;
+  source: string;
+  observedAtMs: number;
+  /** SHA-256 fingerprint for cross-profile dedup (never raw tokens). */
+  credentialFingerprint?: string;
+  windows: UsageLimitWindow[];
+  resetCredits?: ResetCredits;
+  unavailable?: {
+    reason: LimitUnavailableReason;
+    message: string;
+  };
+}
+
+export interface ProcessInfoLite {
+  pid: number;
+  ppid: number;
+  cmdline: string[];
+  cwd: string;
+  rssKb: number;
+}
+
+export interface ProcessSnapshotLike {
+  processes: ReadonlyMap<number, ProcessInfoLite>;
+  childrenByPid: ReadonlyMap<number, readonly number[]>;
+  getOpenFiles(pid: number): string[];
+}
+
 /**
  * Overarching TypeScript HarnessPlugin contract. Every provider implements
  * this single interface and normalizes its launch, resume, discovery,
- * conversation-store, and headless-execution quirks to these types.
+ * conversation-store, telemetry/usage/quota, and headless-execution quirks
+ * to these types.
  */
 export interface HarnessPlugin {
   readonly spec: HarnessPluginSpec;
@@ -202,6 +340,21 @@ export interface HarnessPlugin {
     opts: ConversationListOptions,
   ): Promise<ConversationRecord[]> | ConversationRecord[];
   parseLog?(sourcePath: string): Promise<ParsedLogMessage[]> | ParsedLogMessage[];
+
+  /** Historical token & cost usage scanner (feeds SQLite usage store & burndown). */
+  readUsage?(opts: UsageScanOptions): Promise<UsageRecordInput[]> | UsageRecordInput[];
+  /** Live per-pane session metrics (context window fill, compaction count, active tokens). */
+  readSessionTelemetry?(
+    q: SessionTelemetryQuery,
+  ): Promise<SessionMetrics | null> | SessionMetrics | null;
+  /** Account/profile rate-limit windows & reset credits (monitor + limits panels). */
+  readQuota?(
+    q: QuotaQuery,
+  ): Promise<ProviderUsageLimits | null> | ProviderUsageLimits | null;
+  /** Provider-specific quota window normalization/suppression hints. */
+  normalizeQuotaWindows?(windows: UsageLimitWindow[]): UsageLimitWindow[];
+  /** Live MCP server/thread discovery from the shared OS process snapshot. */
+  collectLiveMcp?(snapshot: ProcessSnapshotLike): LiveMCPServer[];
 
   buildInteractiveLaunch(req: InteractiveLaunchRequest): InteractiveLaunchSpec;
   startHeadless(req: HeadlessStartRequest): HeadlessSession;

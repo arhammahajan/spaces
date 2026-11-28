@@ -32,6 +32,8 @@ export const RPC_METHODS = {
   BACKEND_HOOK_DETAIL_GET: "backend.hook_detail.get",
   BACKEND_HARNESSES_LIST: "backend.harnesses.list",
   BACKEND_TELEMETRY_GET: "backend.telemetry.get",
+  BACKEND_USAGE_GET: "backend.usage.get",
+  BACKEND_USAGE_LIMITS_GET: "backend.usage_limits.get",
   BACKEND_CONVERSATIONS_LIST: "backend.conversations.list",
   BACKEND_CONVERSATIONS_SEARCH: "backend.conversations.search",
   BACKEND_SHARED_LIST: "backend.shared.list",
@@ -64,6 +66,7 @@ export const RPC_METHODS = {
   PTY_OSC: "pty.osc",
 } as const;
 
+export type { ActiveBlock } from "./generated/ActiveBlock";
 export type { AttentionFilter } from "./generated/AttentionFilter";
 export type { BackendConversationsListParams } from "./generated/BackendConversationsListParams";
 export type { BackendConversationsListResult } from "./generated/BackendConversationsListResult";
@@ -82,10 +85,15 @@ export type { BackendStatusBarParams } from "./generated/BackendStatusBarParams"
 export type { BackendStatusBarResult } from "./generated/BackendStatusBarResult";
 export type { BackendTelemetryGetParams } from "./generated/BackendTelemetryGetParams";
 export type { BackendTelemetryGetResult } from "./generated/BackendTelemetryGetResult";
+export type { BackendUsageGetParams } from "./generated/BackendUsageGetParams";
+export type { BackendUsageGetResult } from "./generated/BackendUsageGetResult";
+export type { BackendUsageLimitsGetParams } from "./generated/BackendUsageLimitsGetParams";
+export type { BackendUsageLimitsGetResult } from "./generated/BackendUsageLimitsGetResult";
 export type { BackendVerb } from "./generated/BackendVerb";
 export type { BackendVerbResult } from "./generated/BackendVerbResult";
 export type { BackendWorktreesListResult } from "./generated/BackendWorktreesListResult";
 export type { BootId } from "./generated/BootId";
+export type { BurndownSummary } from "./generated/BurndownSummary";
 export type { ChangeRequestSummary } from "./generated/ChangeRequestSummary";
 export type { CheckRunDetail } from "./generated/CheckRunDetail";
 export type { CheckState } from "./generated/CheckState";
@@ -100,6 +108,7 @@ export type { ConversationSnapshot } from "./generated/ConversationSnapshot";
 export type { Counts } from "./generated/Counts";
 export type { DaemonPingResult } from "./generated/DaemonPingResult";
 export type { DaemonStatusResult } from "./generated/DaemonStatusResult";
+export type { DailyBucket } from "./generated/DailyBucket";
 export type { DiffFile } from "./generated/DiffFile";
 export type { DiffFileStatus } from "./generated/DiffFileStatus";
 export type { DiffHunk } from "./generated/DiffHunk";
@@ -120,6 +129,7 @@ export type { EventTailResult } from "./generated/EventTailResult";
 export type { EventUnsubscribeParams } from "./generated/EventUnsubscribeParams";
 export type { ExitedSpace } from "./generated/ExitedSpace";
 export type { FencingToken } from "./generated/FencingToken";
+export type { FiveHourBucket } from "./generated/FiveHourBucket";
 export type { ForgeKind } from "./generated/ForgeKind";
 export type { ForgePrListParams } from "./generated/ForgePrListParams";
 export type { ForgePrListResult } from "./generated/ForgePrListResult";
@@ -149,6 +159,7 @@ export type { HookSnapshot } from "./generated/HookSnapshot";
 export type { HookSummary } from "./generated/HookSummary";
 export type { HookTool } from "./generated/HookTool";
 export type { HookUsage } from "./generated/HookUsage";
+export type { HourlyBucket } from "./generated/HourlyBucket";
 export type { IssueLink } from "./generated/IssueLink";
 export type { IssueState } from "./generated/IssueState";
 export type { IssueStateCategory } from "./generated/IssueStateCategory";
@@ -166,6 +177,9 @@ export type { LeaseState } from "./generated/LeaseState";
 export type { LeaseStatusParams } from "./generated/LeaseStatusParams";
 export type { LeaseTransition } from "./generated/LeaseTransition";
 export type { LeaseYieldParams } from "./generated/LeaseYieldParams";
+export type { LimitAccount } from "./generated/LimitAccount";
+export type { LimitNotice } from "./generated/LimitNotice";
+export type { LimitsSnapshot } from "./generated/LimitsSnapshot";
 export type { LiveMCPServer } from "./generated/LiveMCPServer";
 export type { LiveMCPThread } from "./generated/LiveMCPThread";
 export type { MailboxAckParams } from "./generated/MailboxAckParams";
@@ -180,6 +194,7 @@ export type { MailboxSendParams } from "./generated/MailboxSendParams";
 export type { MailboxSendResult } from "./generated/MailboxSendResult";
 export type { MailboxStatus } from "./generated/MailboxStatus";
 export type { MailboxSubscription } from "./generated/MailboxSubscription";
+export type { ModelSummary } from "./generated/ModelSummary";
 export type { OrphanPort } from "./generated/OrphanPort";
 export type { OscResumeHint } from "./generated/OscResumeHint";
 export type { OscState } from "./generated/OscState";
@@ -187,8 +202,11 @@ export type { OscStatus } from "./generated/OscStatus";
 export type { OutcomeEntry } from "./generated/OutcomeEntry";
 export type { PRSummary } from "./generated/PRSummary";
 export type { Pane } from "./generated/Pane";
+export type { PlanConfig } from "./generated/PlanConfig";
+export type { PlanProjection } from "./generated/PlanProjection";
 export type { PortEntry } from "./generated/PortEntry";
 export type { ProjectSummary } from "./generated/ProjectSummary";
+export type { ProviderSummary } from "./generated/ProviderSummary";
 export type { PtyAttachParams } from "./generated/PtyAttachParams";
 export type { PtyAttachResult } from "./generated/PtyAttachResult";
 export type { PtyDetachParams } from "./generated/PtyDetachParams";
@@ -206,6 +224,7 @@ export type { PtySpawnResult } from "./generated/PtySpawnResult";
 export type { QuotaInfo } from "./generated/QuotaInfo";
 export type { QuotaWindow } from "./generated/QuotaWindow";
 export type { RepoInfo } from "./generated/RepoInfo";
+export type { ResetCredits } from "./generated/ResetCredits";
 export type { RpcAuthParams } from "./generated/RpcAuthParams";
 export type { RpcAuthResult } from "./generated/RpcAuthResult";
 export type { RpcClientKind } from "./generated/RpcClientKind";
@@ -218,6 +237,7 @@ export type { RpcRequest } from "./generated/RpcRequest";
 export type { RpcResponse } from "./generated/RpcResponse";
 export type { Seq } from "./generated/Seq";
 export type { SessionRow } from "./generated/SessionRow";
+export type { SessionSummary } from "./generated/SessionSummary";
 export type { SharedKind } from "./generated/SharedKind";
 export type { SharedMCP } from "./generated/SharedMCP";
 export type { SharedSkill } from "./generated/SharedSkill";
@@ -241,6 +261,7 @@ export type { ThreadSpawnResult } from "./generated/ThreadSpawnResult";
 export type { ThreadState } from "./generated/ThreadState";
 export type { TimestampMs } from "./generated/TimestampMs";
 export type { TokenUsage } from "./generated/TokenUsage";
+export type { ToolSummary } from "./generated/ToolSummary";
 export type { Turn } from "./generated/Turn";
 export type { TurnCancelParams } from "./generated/TurnCancelParams";
 export type { TurnError } from "./generated/TurnError";
@@ -250,6 +271,10 @@ export type { TurnSendParams } from "./generated/TurnSendParams";
 export type { TurnSendResult } from "./generated/TurnSendResult";
 export type { TurnState } from "./generated/TurnState";
 export type { TurnUsage } from "./generated/TurnUsage";
+export type { UsageLimitWindow } from "./generated/UsageLimitWindow";
+export type { UsageProjectSummary } from "./generated/UsageProjectSummary";
+export type { UsageReport } from "./generated/UsageReport";
+export type { UsageTokenTotals } from "./generated/UsageTokenTotals";
 export type { Window } from "./generated/Window";
 export type { WorktreeContext } from "./generated/WorktreeContext";
 export type { WorktreeContextParams } from "./generated/WorktreeContextParams";

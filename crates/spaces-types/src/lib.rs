@@ -12,6 +12,7 @@ pub mod rpc_core;
 pub mod shared;
 pub mod telemetry;
 pub mod thread;
+pub mod usage;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const OSC_STATUS_CODE: u16 = 7501;
@@ -32,3 +33,4 @@ pub use rpc::*;
 pub use shared::*;
 pub use telemetry::*;
 pub use thread::*;
+pub use usage::*;

@@ -45,6 +45,8 @@ pub mod rpc_methods {
     pub const BACKEND_HOOK_DETAIL_GET: &str = "backend.hook_detail.get";
     pub const BACKEND_HARNESSES_LIST: &str = "backend.harnesses.list";
     pub const BACKEND_TELEMETRY_GET: &str = "backend.telemetry.get";
+    pub const BACKEND_USAGE_GET: &str = "backend.usage.get";
+    pub const BACKEND_USAGE_LIMITS_GET: &str = "backend.usage_limits.get";
     pub const BACKEND_CONVERSATIONS_LIST: &str = "backend.conversations.list";
     pub const BACKEND_CONVERSATIONS_SEARCH: &str = "backend.conversations.search";
     pub const BACKEND_SHARED_LIST: &str = "backend.shared.list";
