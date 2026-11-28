@@ -1,10 +1,20 @@
+#[allow(dead_code)]
+pub mod agent;
 pub mod attach;
 pub mod handoff;
 pub mod ls;
+#[allow(dead_code)]
+pub mod next;
+#[allow(dead_code)]
+pub mod panes;
 pub mod search;
+#[allow(dead_code)]
+pub mod space;
 pub mod spawn;
 pub mod status_bar;
 pub mod tui;
+#[allow(dead_code)]
+pub mod wait;
 
 use spaces_types::{LeaseOwner, LeaseOwnerKind, LeaseState};
 
