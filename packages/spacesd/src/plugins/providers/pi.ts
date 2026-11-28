@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { scanJsonlFileIncremental } from "../../telemetry/helpers";
 import {
@@ -10,12 +10,15 @@ import {
   type StandardLaunchConfig,
 } from "../helpers/launch";
 import type {
+  ConversationListOptions,
+  ConversationRecord,
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
+  ParsedLogMessage,
   StopAndFlushOptions,
   UsageRecordInput,
   UsageScanOptions,
@@ -78,11 +81,167 @@ function posFloat(val: unknown): number | undefined {
 }
 
 function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? Math.trunc(raw) : Math.trunc(raw * 1000);
+  }
   if (typeof raw !== "string") return 0;
   const s = raw.trim();
   if (!s) return 0;
   const parsed = Date.parse(s);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function extractPiContentText(content: unknown): string {
+  if (typeof content === "string") {
+    return content.trim();
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (typeof block === "string") {
+        const s = block.trim();
+        if (s) parts.push(s);
+        continue;
+      }
+      if (!isRecord(block)) continue;
+      const blockType = strField(block, "type").toLowerCase();
+      if (
+        blockType === "thinking" ||
+        blockType === "redacted_thinking" ||
+        blockType === "toolcall" ||
+        blockType === "tool_use" ||
+        blockType === "toolresult" ||
+        blockType === "tool_result"
+      ) {
+        continue;
+      }
+      const text =
+        typeof block.text === "string"
+          ? block.text.trim()
+          : typeof block.content === "string"
+            ? block.content.trim()
+            : "";
+      if (text) parts.push(text);
+    }
+    return parts.join("\n").trim();
+  }
+  return "";
+}
+
+function formatPiModel(provider: string, rateModel: string): string | undefined {
+  if (provider && rateModel) {
+    return `${provider}/${rateModel}`;
+  }
+  return rateModel || undefined;
+}
+
+interface ParsedPiSessionFile {
+  sessionId?: string;
+  cwd?: string;
+  title?: string;
+  sessionTsMs: number;
+  lastModel?: string;
+  messages: ParsedLogMessage[];
+}
+
+function parsePiSessionFile(filePath: string): ParsedPiSessionFile | null {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+
+  let sessionId: string | undefined;
+  let cwd: string | undefined;
+  let title: string | undefined;
+  let sessionTsMs = 0;
+  let lastModel: string | undefined;
+  const messages: ParsedLogMessage[] = [];
+
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+
+    const entryType = strField(entry, "type");
+    if (entryType === "session") {
+      const id = strField(entry, "id");
+      const dir = strField(entry, "cwd");
+      const name = strField(entry, "title") || strField(entry, "name");
+      const ts = parseTimestampMs(entry.timestamp);
+      if (id) sessionId = id;
+      if (dir) cwd = dir;
+      if (name) title = name;
+      if (ts > 0 && sessionTsMs === 0) sessionTsMs = ts;
+      continue;
+    }
+
+    if (entryType === "session_info") {
+      const name = strField(entry, "name") || strField(entry, "title");
+      if (name) title = name;
+      continue;
+    }
+
+    if (entryType === "model_change") {
+      const provider = strField(entry, "provider");
+      const modelId = strField(entry, "modelId") || strField(entry, "model");
+      const formatted = formatPiModel(provider, modelId);
+      if (formatted) lastModel = formatted;
+      continue;
+    }
+
+    if (entryType !== "message" || !isRecord(entry.message)) {
+      continue;
+    }
+
+    const msg = entry.message;
+    const rawRole = strField(msg, "role").toLowerCase();
+    let role: "user" | "assistant" | null = null;
+    if (rawRole === "user" || rawRole === "human") {
+      role = "user";
+    } else if (rawRole === "assistant") {
+      role = "assistant";
+    }
+    if (!role) continue;
+
+    const text = extractPiContentText(msg.content);
+    if (!text) continue;
+
+    const tsMs = parseTimestampMs(entry.timestamp ?? msg.timestamp);
+    const model =
+      role === "assistant"
+        ? formatPiModel(
+            strField(msg, "provider"),
+            strField(msg, "responseModel") || strField(msg, "model"),
+          )
+        : undefined;
+    if (model) {
+      lastModel = model;
+    }
+
+    messages.push({
+      role,
+      text,
+      ...(tsMs > 0 ? { timestampMs: tsMs } : {}),
+      ...(model ? { model } : {}),
+    });
+  }
+
+  return {
+    sessionId,
+    cwd,
+    title,
+    sessionTsMs,
+    lastModel,
+    messages,
+  };
 }
 
 function walkJsonlFiles(dir: string, out: string[], signal?: AbortSignal, depth = 0): void {
@@ -115,6 +274,102 @@ export class PiPlugin implements HarnessPlugin {
 
   resumeArgs(sessionId: string): string[] {
     return buildStandardResumeArgs(this.spec, sessionId);
+  }
+
+  storePaths(homeDir: string): string[] {
+    return [path.join(homeDir, ".pi", "agent", "sessions")];
+  }
+
+  parseLog(sourcePath: string): ParsedLogMessage[] {
+    if (!sourcePath.trim() || !existsSync(sourcePath)) {
+      return [];
+    }
+    return parsePiSessionFile(sourcePath)?.messages ?? [];
+  }
+
+  listConversations(opts: ConversationListOptions): ConversationRecord[] {
+    const homeDir = opts.homeDir.trim();
+    if (!homeDir) {
+      return [];
+    }
+
+    const roots = new Set<string>([
+      path.resolve(path.join(homeDir, ".pi", "agent", "sessions")),
+    ]);
+    const directSessions = path.join(homeDir, "sessions");
+    if (existsSync(directSessions)) {
+      roots.add(path.resolve(directSessions));
+    }
+
+    const seenFiles = new Set<string>();
+    const records: ConversationRecord[] = [];
+
+    for (const root of roots) {
+      try {
+        if (!statSync(root).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const files: string[] = [];
+      walkJsonlFiles(root, files);
+
+      for (const filePath of files) {
+        const resolvedPath = path.resolve(filePath);
+        if (seenFiles.has(resolvedPath)) continue;
+        seenFiles.add(resolvedPath);
+
+        let st;
+        try {
+          st = statSync(filePath);
+        } catch {
+          continue;
+        }
+
+        const parsed = parsePiSessionFile(filePath);
+        if (!parsed) continue;
+
+        const stem = path.basename(filePath).replace(/\.jsonl$/iu, "");
+        const id = parsed.sessionId || stem;
+        const firstMessage = parsed.messages.find((m) => m.role === "user")?.text;
+        const lastMessage =
+          parsed.messages.length > 0
+            ? parsed.messages[parsed.messages.length - 1]!.text
+            : undefined;
+        const firstMsgTs = parsed.messages.find(
+          (m) => m.timestampMs !== undefined,
+        )?.timestampMs;
+        const lastMsgTs = [...parsed.messages]
+          .reverse()
+          .find((m) => m.timestampMs !== undefined)?.timestampMs;
+
+        const createdAtMs =
+          parsed.sessionTsMs ||
+          firstMsgTs ||
+          Math.trunc(st.birthtimeMs || st.mtimeMs);
+        const updatedAtMs =
+          lastMsgTs || Math.trunc(st.mtimeMs) || createdAtMs;
+
+        records.push({
+          id,
+          agent: this.spec.id,
+          app: this.spec.displayApp,
+          ...(opts.profile ? { profile: opts.profile } : {}),
+          ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
+          ...(parsed.title ? { title: parsed.title } : {}),
+          ...(firstMessage ? { firstMessage } : {}),
+          ...(lastMessage ? { lastMessage } : {}),
+          ...(parsed.lastModel ? { model: parsed.lastModel } : {}),
+          sourcePath: filePath,
+          resumeTarget: id,
+          createdAtMs,
+          updatedAtMs,
+          messageCount: parsed.messages.length,
+        });
+      }
+    }
+
+    records.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return records;
   }
 
   buildInteractiveLaunch(req: InteractiveLaunchRequest): InteractiveLaunchSpec {
