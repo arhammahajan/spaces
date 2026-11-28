@@ -102,6 +102,8 @@ pub struct LaunchOptions {
     pub cwd: Option<String>,
     pub monitor: bool,
     pub usage_tab: Option<UsageTab>,
+    pub initial_query: Option<String>,
+    pub target_space: Option<String>,
 }
 
 /// Asynchronous messages produced by background RPC tasks.
@@ -169,8 +171,33 @@ impl App {
                 .unwrap_or_else(|| ".".to_owned())
         });
 
+        let mut spaces = SpacesViewState::new(Vec::new(), Vec::new());
         let mut tabs = TabsViewState::new();
         tabs.monitor_open = opts.monitor;
+        let mut conversations = ConversationsViewState::new();
+        let mut shared = SharedViewState::new();
+
+        if let Some(query) = opts
+            .initial_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            match opts.initial_view {
+                InitialView::Spaces => spaces.search_query = query.to_owned(),
+                InitialView::Tabs => tabs.search_query = query.to_owned(),
+                InitialView::Conversations => conversations.search_query = query.to_owned(),
+                InitialView::Shared => shared.search_query = query.to_owned(),
+                _ => {}
+            }
+        }
+
+        let selected_space_name = opts
+            .target_space
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         let mut usage = UsageViewState::new();
         if let Some(tab) = opts.usage_tab {
@@ -202,7 +229,7 @@ impl App {
                 worktree_base: String::new(),
                 seed: 0,
                 for_tab: matches!(opts.initial_view, InitialView::Tabs),
-                target_session: String::new(),
+                target_session: selected_space_name.clone().unwrap_or_default(),
                 focus_field: 0,
                 suggestion: None,
             })
@@ -212,11 +239,11 @@ impl App {
 
         Self {
             active_view: opts.initial_view,
-            spaces: SpacesViewState::new(Vec::new(), Vec::new()),
+            spaces,
             tabs,
             inbox: InboxViewState::new(Vec::new()),
-            conversations: ConversationsViewState::new(),
-            shared: SharedViewState::new(),
+            conversations,
+            shared,
             worktrees: WorktreesViewState::new(),
             agents: AgentsViewState::new(),
             usage,
@@ -226,7 +253,7 @@ impl App {
             standalone_rename,
             cwd,
             shared_dir: opts.shared_dir.clone(),
-            selected_space_name: None,
+            selected_space_name,
         }
     }
 
