@@ -11,10 +11,12 @@ import * as path from "node:path";
 import {
   CodexHeadlessError,
   CodexHeadlessExecutor,
-  buildCodexHeadlessArgv,
-  type CodexSpawnFn,
-  type SpawnedProcess,
+  buildCodexSdkOptions,
+  buildCodexThreadOptions,
+  type CodexClientFactory,
+  type CodexSdkThreadLike,
 } from "../../executors/codex";
+import type { CodexOptions, ThreadEvent, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 import { HarnessPluginRegistry } from "../registry";
 import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../types";
 import { CodexPlugin } from "./codex";
@@ -37,135 +39,6 @@ afterEach(() => {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
-
-interface FakeProcessController {
-  proc: SpawnedProcess;
-  stdinEnded: boolean;
-  signals: Array<NodeJS.Signals | number | undefined>;
-  emitStdout(text: string): void;
-  emitStdoutJson(obj: unknown): void;
-  emitStderr(text: string): void;
-  closeStdout(): void;
-  exit(code: number): void;
-}
-
-interface FakeProcessOptions {
-  ignoreSigint?: boolean;
-  ignoreSigterm?: boolean;
-  closeStdoutOnExit?: boolean;
-}
-
-function createFakeProcess(opts: FakeProcessOptions = {}): FakeProcessController {
-  const encoder = new TextEncoder();
-  let stdinEnded = false;
-  const signals: Array<NodeJS.Signals | number | undefined> = [];
-
-  let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
-  let stdoutClosed = false;
-  const stdout = new ReadableStream<Uint8Array>({
-    start(controller) {
-      stdoutController = controller;
-    },
-    cancel() {
-      stdoutClosed = true;
-    },
-  });
-
-  let stderrController!: ReadableStreamDefaultController<Uint8Array>;
-  let stderrClosed = false;
-  const stderr = new ReadableStream<Uint8Array>({
-    start(controller) {
-      stderrController = controller;
-    },
-    cancel() {
-      stderrClosed = true;
-    },
-  });
-
-  let resolveExited!: (code: number) => void;
-  let exitedResolved = false;
-  const exited = new Promise<number>((resolve) => {
-    resolveExited = resolve;
-  });
-
-  const ctrl: FakeProcessController = {
-    get stdinEnded() {
-      return stdinEnded;
-    },
-    signals,
-    emitStdout(text: string) {
-      if (!stdoutClosed) {
-        stdoutController.enqueue(encoder.encode(text));
-      }
-    },
-    emitStdoutJson(obj: unknown) {
-      ctrl.emitStdout(`${JSON.stringify(obj)}\n`);
-    },
-    emitStderr(text: string) {
-      if (!stderrClosed) {
-        stderrController.enqueue(encoder.encode(text));
-      }
-    },
-    closeStdout() {
-      if (!stdoutClosed) {
-        stdoutClosed = true;
-        try {
-          stdoutController.close();
-        } catch {
-          // Already closed.
-        }
-      }
-    },
-    exit(code: number) {
-      if (opts.closeStdoutOnExit ?? true) {
-        ctrl.closeStdout();
-      }
-      if (!stderrClosed) {
-        stderrClosed = true;
-        try {
-          stderrController.close();
-        } catch {
-          // Already closed.
-        }
-      }
-      if (!exitedResolved) {
-        exitedResolved = true;
-        resolveExited(code);
-      }
-    },
-    proc: {
-      stdin: {
-        write(): number {
-          return 0;
-        },
-        end(): void {
-          stdinEnded = true;
-        },
-      },
-      stdout,
-      stderr,
-      exited,
-      kill(signal?: NodeJS.Signals | number): void {
-        signals.push(signal);
-        if (signal === "SIGINT") {
-          if (!opts.ignoreSigint) {
-            queueMicrotask(() => ctrl.exit(130));
-          }
-          return;
-        }
-        if (signal === "SIGTERM") {
-          if (!opts.ignoreSigterm) {
-            queueMicrotask(() => ctrl.exit(143));
-          }
-          return;
-        }
-        queueMicrotask(() => ctrl.exit(1));
-      },
-    },
-  };
-
-  return ctrl;
-}
 
 function baseLaunch(overrides: Partial<InteractiveLaunchSpec> = {}): InteractiveLaunchSpec {
   return {
@@ -878,134 +751,178 @@ describe("CodexPlugin rollout JSONL store (listConversations, resolveVendorSessi
   });
 });
 
-describe("CodexHeadlessExecutor", () => {
-  test("buildCodexHeadlessArgv constructs codex exec --json and codex exec resume <id> --json", () => {
-    expect(
-      buildCodexHeadlessArgv(
-        ["/usr/local/bin/codex", "-c", 'model="gpt-6-luna"', "--full-auto"],
-        { prompt: "Hello world" },
-      ),
-    ).toEqual([
-      "/usr/local/bin/codex",
-      "exec",
-      "--json",
-      "-c",
-      'model="gpt-6-luna"',
-      "--full-auto",
-      "Hello world",
-    ]);
+describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
+  test("buildCodexSdkOptions and buildCodexThreadOptions translate launch spec & access levels", () => {
+    const sdkOpts = buildCodexSdkOptions(
+      baseLaunch({
+        argv: ["/usr/local/bin/codex", "-c", 'model="gpt-6-luna"', "-c", "service_tier=\"default\""],
+        env: { CODEX_HOME: "/tmp/codex-shadow", MODEL_ROUTER_API_KEY: "tok-1" },
+        unsetEnv: ["OPENAI_API_KEY"],
+      }),
+    );
+    expect(sdkOpts.codexPathOverride).toBe("/usr/local/bin/codex");
+    expect(sdkOpts.configOverrides).toEqual(['model="gpt-6-luna"', 'service_tier="default"']);
+    expect(sdkOpts.env?.CODEX_HOME).toBe("/tmp/codex-shadow");
+    expect(sdkOpts.env?.MODEL_ROUTER_API_KEY).toBe("tok-1");
+    expect(sdkOpts.env?.OPENAI_API_KEY).toBeUndefined();
 
     expect(
-      buildCodexHeadlessArgv(
-        ["codex", "exec", "--json", "--full-auto", "resume", "old-id"],
-        { sessionId: "new-thread-id", prompt: "Continue task" },
-      ),
-    ).toEqual([
-      "codex",
-      "exec",
-      "resume",
-      "new-thread-id",
-      "--json",
-      "--full-auto",
-      "Continue task",
-    ]);
+      buildCodexThreadOptions({
+        cwd: "/repo/app",
+        accessLevel: "read-only",
+        model: "gpt-5-codex",
+        effort: "high",
+      }),
+    ).toEqual({
+      workingDirectory: "/repo/app",
+      skipGitRepoCheck: true,
+      model: "gpt-5-codex",
+      sandboxMode: "read-only",
+      approvalPolicy: "on-request",
+      modelReasoningEffort: "high",
+    });
+
+    expect(
+      buildCodexThreadOptions({
+        cwd: "/repo/app",
+        accessLevel: "full",
+      }),
+    ).toEqual({
+      workingDirectory: "/repo/app",
+      skipGitRepoCheck: true,
+      sandboxMode: "danger-full-access",
+      approvalPolicy: "never",
+    });
   });
 
-  test("streams thread.started, item.completed (agent_message), and turn.completed usage, then resumes on turn 2", async () => {
-    const spawnedArgvs: string[][] = [];
-    const controllers: FakeProcessController[] = [];
+  test("streams thread.started, agent_message, command_execution, and turn.completed via SDK and serializes turns", async () => {
+    let seenCodexOpts: CodexOptions | undefined;
+    let seenThreadOpts: ThreadOptions | undefined;
+    const promptsSeen: string[] = [];
+    let currentThreadId: string | null = null;
 
-    const spawn: CodexSpawnFn = (argv) => {
-      spawnedArgvs.push(argv);
-      const ctrl = createFakeProcess();
-      controllers.push(ctrl);
-
-      queueMicrotask(() => {
-        if (controllers.length === 1) {
-          ctrl.emitStdoutJson({ type: "thread.started", thread_id: "thread-abc-123" });
-          ctrl.emitStdoutJson({
-            type: "item.completed",
-            item: { id: "item_1", type: "agent_message", text: "First reply." },
-          });
-          ctrl.emitStdoutJson({
-            type: "turn.completed",
-            usage: {
-              input_tokens: 100,
-              cached_input_tokens: 25,
-              output_tokens: 30,
-            },
-          });
-          ctrl.exit(0);
-        } else {
-          ctrl.emitStdoutJson({
-            type: "item.completed",
-            item: { id: "item_2", type: "agent_message", text: "Second reply." },
-          });
-          ctrl.emitStdoutJson({
-            type: "turn.completed",
-            usage: {
-              input_tokens: 50,
-              cached_input_tokens: 15,
-              output_tokens: 20,
-            },
-          });
-          ctrl.exit(0);
+    const fakeThread: CodexSdkThreadLike = {
+      get id() {
+        return currentThreadId;
+      },
+      async runStreamed(input: string, _turnOptions?: TurnOptions) {
+        promptsSeen.push(input);
+        const turnIdx = promptsSeen.length;
+        async function* gen(): AsyncGenerator<ThreadEvent> {
+          if (turnIdx === 1) {
+            currentThreadId = "thread-sdk-123";
+            yield { type: "thread.started", thread_id: "thread-sdk-123" };
+            yield {
+              type: "item.started",
+              item: {
+                id: "cmd_1",
+                type: "command_execution",
+                command: "bun test",
+                aggregated_output: "",
+                status: "in_progress",
+              },
+            };
+            yield {
+              type: "item.completed",
+              item: {
+                id: "cmd_1",
+                type: "command_execution",
+                command: "bun test",
+                aggregated_output: "all passed",
+                exit_code: 0,
+                status: "completed",
+              },
+            };
+            yield {
+              type: "item.completed",
+              item: { id: "item_1", type: "agent_message", text: "First SDK reply." },
+            };
+            yield {
+              type: "turn.completed",
+              usage: {
+                input_tokens: 100,
+                cached_input_tokens: 25,
+                cache_write_input_tokens: 0,
+                output_tokens: 30,
+                reasoning_output_tokens: 0,
+              },
+            };
+          } else {
+            yield {
+              type: "item.completed",
+              item: { id: "item_2", type: "agent_message", text: "Second SDK reply." },
+            };
+            yield {
+              type: "turn.completed",
+              usage: {
+                input_tokens: 50,
+                cached_input_tokens: 15,
+                cache_write_input_tokens: 0,
+                output_tokens: 20,
+                reasoning_output_tokens: 0,
+              },
+            };
+          }
         }
-      });
+        return { events: gen() };
+      },
+    };
 
-      return ctrl.proc;
+    const clientFactory: CodexClientFactory = (opts) => {
+      seenCodexOpts = opts;
+      return {
+        startThread(tOpts) {
+          seenThreadOpts = tOpts;
+          return fakeThread;
+        },
+        resumeThread(_id, tOpts) {
+          seenThreadOpts = tOpts;
+          return fakeThread;
+        },
+      };
     };
 
     const exec = new CodexHeadlessExecutor({
       threadId: "t-codex",
-      launch: baseLaunch({ argv: ["/bin/codex", "--full-auto"] }),
-      spawn,
+      launch: baseLaunch({ argv: ["/bin/codex"] }),
+      accessLevel: "auto",
+      clientFactory,
     });
 
     const events1: HeadlessTurnEvent[] = [];
     const events2: HeadlessTurnEvent[] = [];
 
-    // Queue two turns concurrently; executor must serialize them and resume turn 2 with thread-abc-123
     const [res1, res2] = await Promise.all([
       exec.sendTurn("Prompt one", (ev) => events1.push(ev)),
       exec.sendTurn("Prompt two", (ev) => events2.push(ev)),
     ]);
 
-    expect(spawnedArgvs).toEqual([
-      ["/bin/codex", "exec", "--json", "--full-auto", "Prompt one"],
-      ["/bin/codex", "exec", "resume", "thread-abc-123", "--json", "--full-auto", "Prompt two"],
-    ]);
-
-    expect(exec.getSessionId()).toBe("thread-abc-123");
-    expect(res1).toEqual({
-      sessionId: "thread-abc-123",
-      replyPreview: "First reply.",
-      usage: {
-        input_tokens: 100,
-        output_tokens: 30,
-        reasoning_tokens: 0,
-        cache_read_tokens: 25,
-        cache_write_tokens: 0,
-        cost_usd: 0,
-        cost_priced: false,
-      },
+    expect(seenCodexOpts?.codexPathOverride).toBe("/bin/codex");
+    expect(seenThreadOpts?.sandboxMode).toBe("workspace-write");
+    expect(promptsSeen).toEqual(["Prompt one", "Prompt two"]);
+    expect(exec.getSessionId()).toBe("thread-sdk-123");
+    expect(res1.replyPreview).toBe("First SDK reply.");
+    expect(res1.usage).toEqual({
+      input_tokens: 100,
+      output_tokens: 30,
+      reasoning_tokens: 0,
+      cache_read_tokens: 25,
+      cache_write_tokens: 0,
+      cost_usd: 0,
+      cost_priced: false,
     });
-    expect(events1).toEqual([
-      { type: "session_init", sessionId: "thread-abc-123" },
-      { type: "text_delta", text: "First reply." },
-      {
-        type: "completed",
-        sessionId: "thread-abc-123",
-        replyPreview: "First reply.",
-        usage: res1.usage,
-      },
+    expect(events1.map((e) => e.type)).toEqual([
+      "session_init",
+      "tool_use",
+      "tool_result",
+      "text_delta",
+      "completed",
     ]);
-
-    expect(res2.replyPreview).toBe("Second reply.");
+    expect(res2.replyPreview).toBe("Second SDK reply.");
 
     const flushed = await exec.stopAndFlush();
     expect(flushed).toEqual({
-      sessionId: "thread-abc-123",
+      sessionId: "thread-sdk-123",
       usage: {
         input_tokens: 150,
         output_tokens: 50,
@@ -1023,43 +940,57 @@ describe("CodexHeadlessExecutor", () => {
     });
   });
 
-  test("handles turn.failed and error events as structured CodexHeadlessError failures", async () => {
+  test("uses resumeThread when sessionId is provided and maps turn.failed / error events", async () => {
+    let resumedId: string | undefined;
     let call = 0;
-    const spawn: CodexSpawnFn = () => {
-      call += 1;
-      const ctrl = createFakeProcess();
-      queueMicrotask(() => {
-        if (call === 1) {
-          ctrl.emitStdoutJson({
-            type: "turn.failed",
-            error: { code: "rate_limit", message: "Too many requests" },
-          });
-        } else {
-          ctrl.emitStdoutJson({
-            type: "error",
-            message: "Authentication failed",
-          });
-        }
-        ctrl.exit(1);
-      });
-      return ctrl.proc;
-    };
+
+    const clientFactory: CodexClientFactory = () => ({
+      startThread() {
+        throw new Error("should have called resumeThread");
+      },
+      resumeThread(id) {
+        resumedId = id;
+        return {
+          id,
+          async runStreamed() {
+            call += 1;
+            const idx = call;
+            async function* gen(): AsyncGenerator<ThreadEvent> {
+              if (idx === 1) {
+                yield {
+                  type: "turn.failed",
+                  error: { message: "Rate limit exceeded (429)" },
+                };
+              } else {
+                yield {
+                  type: "error",
+                  message: "Authentication failed",
+                };
+              }
+            }
+            return { events: gen() };
+          },
+        };
+      },
+    });
 
     const exec = new CodexHeadlessExecutor({
       threadId: "t-fail",
       launch: baseLaunch(),
-      spawn,
+      sessionId: "existing-codex-thread",
+      clientFactory,
     });
 
     const events: HeadlessTurnEvent[] = [];
     await expect(exec.sendTurn("Fail 1", (e) => events.push(e))).rejects.toThrow(
       CodexHeadlessError,
     );
+    expect(resumedId).toBe("existing-codex-thread");
     expect(events).toEqual([
       {
         type: "failed",
-        code: "rate_limit",
-        message: "Too many requests",
+        code: "turn_failed",
+        message: "Rate limit exceeded (429)",
         retryable: true,
       },
     ]);
@@ -1071,38 +1002,58 @@ describe("CodexHeadlessExecutor", () => {
     });
   });
 
-  test("cancel interrupts running process with SIGINT -> SIGTERM fallback and rejects queued turns", async () => {
-    let activeCtrl!: FakeProcessController;
-    const spawn: CodexSpawnFn = () => {
-      activeCtrl = createFakeProcess({ ignoreSigint: true });
-      return activeCtrl.proc;
-    };
+  test("cancel aborts in-flight SDK turn via AbortSignal and rejects queued turns", async () => {
+    let seenSignal: AbortSignal | undefined;
+
+    const clientFactory: CodexClientFactory = () => ({
+      startThread() {
+        return {
+          id: "thread-cancel",
+          async runStreamed(_input, turnOptions) {
+            seenSignal = turnOptions?.signal;
+            async function* gen(): AsyncGenerator<ThreadEvent> {
+              await new Promise<void>((resolve) => {
+                if (turnOptions?.signal?.aborted) {
+                  resolve();
+                  return;
+                }
+                turnOptions?.signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+              yield { type: "turn.started" };
+            }
+            return { events: gen() };
+          },
+        };
+      },
+      resumeThread() {
+        throw new Error("unexpected resume");
+      },
+    });
 
     const exec = new CodexHeadlessExecutor({
       threadId: "t-cancel",
       launch: baseLaunch(),
-      spawn,
-      cancelGraceMs: 20,
+      clientFactory,
     });
 
-    const p1 = exec.sendTurn("Long running turn");
-    const p2 = exec.sendTurn("Queued turn");
+    const p1 = exec.sendTurn("Long running turn").catch((e: unknown) => e);
+    const p2 = exec.sendTurn("Queued turn").catch((e: unknown) => e);
 
-    // Wait a tick for p1 to spawn
     await new Promise((r) => setTimeout(r, 10));
     expect(exec.isRunning()).toBe(true);
 
     await exec.cancel("user requested");
 
-    await expect(p1).rejects.toMatchObject({
+    const [err1, err2] = await Promise.all([p1, p2]);
+    expect(err1).toMatchObject({
       code: "cancelled",
       message: "Turn cancelled: user requested",
     });
-    await expect(p2).rejects.toMatchObject({
+    expect(err2).toMatchObject({
       code: "cancelled",
       message: "Turn cancelled: user requested",
     });
-    expect(activeCtrl.signals).toEqual(["SIGINT", "SIGTERM"]);
+    expect(seenSignal?.aborted).toBe(true);
     expect(exec.isRunning()).toBe(false);
   });
 });

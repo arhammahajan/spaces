@@ -814,6 +814,9 @@ export class CodexPlugin implements HarnessPlugin {
       threadId: req.threadId,
       launch,
       sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
     });
   }
 

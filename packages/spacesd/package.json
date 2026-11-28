@@ -12,6 +12,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@openai/codex-sdk": "^0.172.0",
     "@spaces/types": "workspace:*"
   },
   "devDependencies": {
