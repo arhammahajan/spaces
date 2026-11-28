@@ -7,16 +7,23 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use spaces_types::DaemonPingResult;
 use spaces_types::rpc::rpc_methods;
-use spaces_types::{DaemonPingResult, DaemonStatusResult};
 
+use crate::commands::agent::AgentArgs;
 use crate::commands::attach::AttachArgs;
 use crate::commands::handoff::HandoffArgs;
 use crate::commands::ls::LsArgs;
+use crate::commands::panes::PanesArgs;
+use crate::commands::prompt::{PromptArgs, ReadArgs};
 use crate::commands::search::SearchArgs;
+use crate::commands::shell_init::ShellInitArgs;
+use crate::commands::space::SpaceArgs;
 use crate::commands::spawn::SpawnArgs;
+use crate::commands::status::StatusArgs;
 use crate::commands::status_bar::StatusBarArgs;
-use crate::commands::tui::{PopupArgs, SharedArgs, TabsArgs, TuiArgs};
+use crate::commands::tui::{ConversationsArgs, PopupArgs, SharedArgs, TabsArgs, TuiArgs};
+use crate::commands::wait::WaitArgs;
 use crate::endpoint::{load_endpoint, resolve_spaces_dir};
 use crate::rpc::RpcClient;
 use spaces_tui::InitialView;
@@ -50,11 +57,31 @@ pub enum Command {
     Search(SearchArgs),
     /// Ping the running spacesd daemon
     Ping,
-    /// Show spacesd daemon status and counters
-    Status,
+    /// Show spacesd daemon status, or set/clear a pane's @spaces_* status
+    Status(StatusArgs),
     /// Print a compact status-bar badge segment for tmux
     #[command(name = "status-bar")]
     StatusBar(StatusBarArgs),
+    /// Manage spaces (list, current, new, switch, rename, close)
+    #[command(alias = "spaces")]
+    Space(SpaceArgs),
+    /// List panes across spaces with status, app, title, and CWD
+    Panes(PanesArgs),
+    /// Jump to the highest-priority attention pane (needs_you > failed > done)
+    Next,
+    /// Poll a pane or space until it reaches a target status
+    Wait(WaitArgs),
+    /// Launch a coding agent in a new window/tab via spacesd
+    Agent(AgentArgs),
+    /// Send literal text + Enter to a target pane
+    Prompt(PromptArgs),
+    /// Capture and print a pane's viewport text
+    Read(ReadArgs),
+    /// Check tmux, spacesd daemon, server, and session health
+    Doctor,
+    /// Print an idempotent interactive shell hook for zsh, bash, or fish
+    #[command(name = "shell-init")]
+    ShellInit(ShellInitArgs),
     /// Launch the shared Ratatui interface
     Tui(TuiArgs),
     /// Shorthand for `spaces tui --view spaces`
@@ -66,7 +93,7 @@ pub enum Command {
     /// Shorthand for `spaces tui --view agents`
     Agents,
     /// Shorthand for `spaces tui --view conversations`
-    Conversations,
+    Conversations(ConversationsArgs),
     /// Shorthand for `spaces tui --view shared`
     Shared(SharedArgs),
     /// Shorthand for `spaces tui --view worktrees`
@@ -87,31 +114,15 @@ async fn main() -> Result<()> {
 async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         Command::PtyHost => return spaces_pty::run_host(cli.spaces_dir).await,
+        Command::Doctor => {
+            return commands::doctor::run(cli.spaces_dir.as_deref(), cli.json).await;
+        }
+        Command::ShellInit(args) => {
+            return commands::shell_init::run(cli.spaces_dir.as_deref(), args).await;
+        }
         Command::Tui(args) => return commands::tui::run_tui(cli.spaces_dir, args).await,
-        Command::Popup(args) => {
-            return commands::tui::run_view(
-                cli.spaces_dir,
-                InitialView::Spaces,
-                args.new,
-                args.rename_space,
-                args.rename_window,
-                false,
-                None,
-            )
-            .await;
-        }
-        Command::Tabs(args) => {
-            return commands::tui::run_view(
-                cli.spaces_dir,
-                InitialView::Tabs,
-                args.new,
-                false,
-                false,
-                args.monitor,
-                None,
-            )
-            .await;
-        }
+        Command::Popup(args) => return commands::tui::run_popup(cli.spaces_dir, args).await,
+        Command::Tabs(args) => return commands::tui::run_tabs(cli.spaces_dir, args).await,
         Command::Inbox => {
             return commands::tui::run_view(
                 cli.spaces_dir,
@@ -136,29 +147,11 @@ async fn run_cli(cli: Cli) -> Result<()> {
             )
             .await;
         }
-        Command::Conversations => {
-            return commands::tui::run_view(
-                cli.spaces_dir,
-                InitialView::Conversations,
-                false,
-                false,
-                false,
-                false,
-                None,
-            )
-            .await;
+        Command::Conversations(args) => {
+            return commands::tui::run_conversations(cli.spaces_dir, args).await;
         }
         Command::Shared(args) => {
-            return commands::tui::run_view(
-                cli.spaces_dir,
-                InitialView::Shared,
-                false,
-                false,
-                false,
-                false,
-                args.dir,
-            )
-            .await;
+            return commands::tui::run_shared(cli.spaces_dir, args.dir, args.query).await;
         }
         Command::Worktrees => {
             return commands::tui::run_view(
@@ -198,15 +191,24 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Command::Ls(args) => commands::ls::run(client, args, cli.json).await,
         Command::Search(args) => commands::search::run(client, args, cli.json).await,
         Command::Ping => run_ping(client, cli.json).await,
-        Command::Status => run_status(client, cli.json).await,
+        Command::Status(args) => commands::status::run(client, args, cli.json).await,
         Command::StatusBar(args) => commands::status_bar::run(client, args, cli.json).await,
+        Command::Space(args) => commands::space::run(client, args, cli.json).await,
+        Command::Panes(args) => commands::panes::run(client, args, cli.json).await,
+        Command::Next => commands::next::run(client, cli.json).await,
+        Command::Wait(args) => commands::wait::run(client, args).await,
+        Command::Agent(args) => commands::agent::run(client, args).await,
+        Command::Prompt(args) => commands::prompt::run_prompt(client, args).await,
+        Command::Read(args) => commands::prompt::run_read(client, args).await,
         Command::PtyHost
+        | Command::Doctor
+        | Command::ShellInit(_)
         | Command::Tui(_)
         | Command::Popup(_)
         | Command::Tabs(_)
         | Command::Inbox
         | Command::Agents
-        | Command::Conversations
+        | Command::Conversations(_)
         | Command::Shared(_)
         | Command::Worktrees
         | Command::Usage => unreachable!("handled above"),
@@ -225,26 +227,6 @@ async fn run_ping(client: RpcClient, json: bool) -> Result<()> {
             "ok={} boot_id={} ts_ms={}",
             res.ok, res.boot_id, res.ts_ms.0
         );
-    }
-    Ok(())
-}
-
-async fn run_status(client: RpcClient, json: bool) -> Result<()> {
-    let res: DaemonStatusResult = client
-        .call(rpc_methods::DAEMON_STATUS, ())
-        .await
-        .context("daemon.status RPC failed")?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
-    } else {
-        println!("boot_id: {}", res.boot_id);
-        println!("protocol_version: {}", res.protocol_version);
-        println!("pid: {}", res.pid);
-        println!("uptime_ms: {}", res.uptime_ms);
-        println!("current_seq: {}", res.current_seq.0);
-        println!("active_threads: {}", res.active_threads);
-        println!("active_ptys: {}", res.active_ptys);
-        println!("connected_clients: {}", res.connected_clients);
     }
     Ok(())
 }
@@ -363,7 +345,10 @@ mod tests {
 
         let status = Cli::try_parse_from(["spaces", "status", "--json"]).expect("parse status");
         assert!(status.json);
-        assert!(matches!(status.command, Command::Status));
+        assert!(matches!(
+            status.command,
+            Command::Status(StatusArgs { state: None, .. })
+        ));
 
         let host = Cli::try_parse_from(["spaces", "__pty-host", "--spaces-dir", "/var/sp"])
             .expect("parse __pty-host");
@@ -429,11 +414,15 @@ mod tests {
             Command::Tabs(TabsArgs { new: true, .. })
         ));
 
-        let shared = Cli::try_parse_from(["spaces", "shared", "--dir", "/tmp/skills"])
-            .expect("parse shared");
+        let shared =
+            Cli::try_parse_from(["spaces", "shared", "--dir", "/tmp/skills", "--query", "mcp"])
+                .expect("parse shared");
         assert!(matches!(
             shared.command,
-            Command::Shared(SharedArgs { dir: Some(ref d) }) if d == "/tmp/skills"
+            Command::Shared(SharedArgs {
+                dir: Some(ref d),
+                query: Some(ref q),
+            }) if d == "/tmp/skills" && q == "mcp"
         ));
 
         for sub in ["inbox", "agents", "conversations", "worktrees", "usage"] {
@@ -442,6 +431,50 @@ mod tests {
                 "failed to parse shorthand {sub}"
             );
         }
+    }
+
+    #[test]
+    fn parses_step12_utility_subcommands() {
+        assert!(Cli::try_parse_from(["spaces", "space"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "spaces", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "space", "new", "dev", "/tmp"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "panes", "--session", "dev", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "next"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "spaces",
+                "wait",
+                "%1",
+                "--until",
+                "done",
+                "--timeout",
+                "30s"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "spaces",
+                "agent",
+                "claude",
+                "--profile",
+                "work",
+                "--",
+                "--resume",
+                "abc"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["spaces", "prompt", "%1", "--flag-like", "text"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "read", "%1", "--lines", "50"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "doctor", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "shell-init", "zsh"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "spaces", "status", "working", "--app", "claude", "--pane", "%2"
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

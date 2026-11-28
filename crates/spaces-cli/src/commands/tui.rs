@@ -90,12 +90,13 @@ pub struct SharedArgs {
     /// Optional shared assets directory override
     #[arg(long, value_name = "PATH")]
     pub dir: Option<String>,
-    // Note: `#[arg(long)] pub query: Option<String>` is ready to add here once
-    // `main.rs` updates its `SharedArgs { dir: Some(ref d) }` test pattern to include `..`.
+
+    /// Pre-populate the shared browser filter
+    #[arg(long)]
+    pub query: Option<String>,
 }
 
 /// Arguments for `spaces conversations` shorthand.
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 #[derive(Debug, Args, Clone, Default)]
 pub struct ConversationsArgs {
     /// Pre-populate the conversations search query
@@ -127,7 +128,6 @@ pub fn build_tui_launch_options(
     })
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub fn build_popup_launch_options(spaces_dir: Option<PathBuf>, args: PopupArgs) -> LaunchOptions {
     LaunchOptions {
         spaces_dir,
@@ -141,7 +141,6 @@ pub fn build_popup_launch_options(spaces_dir: Option<PathBuf>, args: PopupArgs) 
     }
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub fn build_tabs_launch_options(spaces_dir: Option<PathBuf>, args: TabsArgs) -> LaunchOptions {
     LaunchOptions {
         spaces_dir,
@@ -154,7 +153,6 @@ pub fn build_tabs_launch_options(spaces_dir: Option<PathBuf>, args: TabsArgs) ->
     }
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub fn build_conversations_launch_options(
     spaces_dir: Option<PathBuf>,
     args: ConversationsArgs,
@@ -167,7 +165,6 @@ pub fn build_conversations_launch_options(
     }
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub fn build_shared_launch_options(
     spaces_dir: Option<PathBuf>,
     dir: Option<String>,
@@ -187,22 +184,18 @@ pub async fn run_tui(spaces_dir: Option<PathBuf>, args: TuiArgs) -> Result<()> {
     spaces_tui::run(opts).await
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub async fn run_popup(spaces_dir: Option<PathBuf>, args: PopupArgs) -> Result<()> {
     spaces_tui::run(build_popup_launch_options(spaces_dir, args)).await
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub async fn run_tabs(spaces_dir: Option<PathBuf>, args: TabsArgs) -> Result<()> {
     spaces_tui::run(build_tabs_launch_options(spaces_dir, args)).await
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub async fn run_conversations(spaces_dir: Option<PathBuf>, args: ConversationsArgs) -> Result<()> {
     spaces_tui::run(build_conversations_launch_options(spaces_dir, args)).await
 }
 
-#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
 pub async fn run_shared(
     spaces_dir: Option<PathBuf>,
     dir: Option<String>,
