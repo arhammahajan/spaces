@@ -1103,6 +1103,7 @@ impl App {
                         cwd,
                         agent,
                         profile: profile.unwrap_or_default(),
+                        args: None,
                     },
                     true,
                     None,

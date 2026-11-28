@@ -3,4 +3,4 @@
 /**
  * Result returned from executing a [`BackendVerb`].
  */
-export type BackendVerbResult = { "kind": "ack" } | { "kind": "previews", previews: { [key in string]?: string }, } | { "kind": "pruned", summary: string, } | { "kind": "killed_ports", count: number, };
+export type BackendVerbResult = { "kind": "ack" } | { "kind": "previews", previews: { [key in string]?: string }, } | { "kind": "captured", text: string, } | { "kind": "pruned", summary: string, } | { "kind": "killed_ports", count: number, };

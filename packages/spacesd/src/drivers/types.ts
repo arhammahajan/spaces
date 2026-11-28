@@ -134,6 +134,7 @@ export interface MultiplexerDriver {
   ): Promise<string>;
   renameWindow(target: string, newName: string): Promise<void>;
   killWindow(target: string): Promise<void>;
+  sendKeys?(target: string, text: string): Promise<void>;
 
   // Metadata options
   setPaneOption(paneId: string, option: string, value: string): Promise<void>;

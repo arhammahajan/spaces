@@ -230,11 +230,18 @@ export class BackendService {
           }
         }
         const profile = (verb.profile ?? "").trim();
+        const extraArgs = verb.args ?? [];
         const label = profile !== "" && profile !== "default" ? profile : verb.agent;
         const cmd =
           profile !== ""
-            ? [this.selfPath, "__shim", "--profile", profile, verb.agent]
-            : [this.selfPath, "__shim", verb.agent, agentBinaryName(verb.agent, this.resumePolicy)];
+            ? [this.selfPath, "__shim", "--profile", profile, verb.agent, ...extraArgs]
+            : [
+                this.selfPath,
+                "__shim",
+                verb.agent,
+                agentBinaryName(verb.agent, this.resumePolicy),
+                ...extraArgs,
+              ];
 
         await this.driver.newWindow(session, verb.cwd, label, cmd);
         return { kind: "ack" };
@@ -464,6 +471,74 @@ export class BackendService {
       case "kill_orphan_ports": {
         const count = killOrphanPorts(verb.orphans);
         return { kind: "killed_ports", count };
+      }
+
+      case "send_keys": {
+        if (!this.driver.sendKeys) {
+          throw new Error(`driver ${this.driver.kind} does not support send_keys`);
+        }
+        await this.driver.sendKeys(verb.target, verb.text);
+        return { kind: "ack" };
+      }
+
+      case "capture_pane": {
+        const text = await this.driver.capturePane(verb.target, verb.lines || 200);
+        return { kind: "captured", text };
+      }
+
+      case "set_pane_status": {
+        const pane = verb.pane_id.trim();
+        if (!pane) {
+          throw new Error("set_pane_status requires a non-empty pane_id");
+        }
+        const rawState = verb.state.trim().toLowerCase();
+        if (rawState === "clear") {
+          for (const opt of [
+            "@spaces_state",
+            "@spaces_app",
+            "@spaces_profile",
+            "@spaces_kind",
+            "@spaces_msg",
+            "@spaces_ts",
+            "@spaces_source",
+            "@spaces_title",
+            "@spaces_resume_session",
+            "@spaces_resume_agent",
+            "@spaces_prior_outcome",
+            "@spaces_launch_cmd",
+          ]) {
+            await this.driver.unsetPaneOption(pane, opt);
+          }
+          return { kind: "ack" };
+        }
+        const state = rawState === "failed" ? "error" : rawState;
+        await this.driver.setPaneOption(pane, "@spaces_state", state);
+        if (verb.app !== undefined) {
+          await this.driver.setPaneOption(pane, "@spaces_app", verb.app);
+        }
+        if (verb.profile !== undefined) {
+          if (verb.profile === "") {
+            await this.driver.unsetPaneOption(pane, "@spaces_profile");
+          } else {
+            await this.driver.setPaneOption(pane, "@spaces_profile", verb.profile);
+          }
+        }
+        if (verb.kind !== undefined) {
+          if (verb.kind === "") {
+            await this.driver.unsetPaneOption(pane, "@spaces_kind");
+          } else {
+            await this.driver.setPaneOption(pane, "@spaces_kind", verb.kind);
+          }
+        }
+        if (verb.msg !== undefined) {
+          if (verb.msg === "") {
+            await this.driver.unsetPaneOption(pane, "@spaces_msg");
+          } else {
+            await this.driver.setPaneOption(pane, "@spaces_msg", verb.msg);
+          }
+        }
+        await this.driver.setPaneOption(pane, "@spaces_ts", String(this.now()));
+        return { kind: "ack" };
       }
 
       default: {

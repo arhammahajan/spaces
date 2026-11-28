@@ -143,6 +143,9 @@ pub enum BackendVerb {
         agent: String,
         #[serde(default)]
         profile: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        args: Option<Vec<String>>,
     },
     RestoreSpace {
         name: String,
@@ -190,6 +193,31 @@ pub enum BackendVerb {
         #[serde(default)]
         orphans: Vec<OrphanPort>,
     },
+    SendKeys {
+        target: String,
+        text: String,
+    },
+    CapturePane {
+        target: String,
+        #[serde(default)]
+        lines: u32,
+    },
+    SetPaneStatus {
+        pane_id: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        msg: Option<String>,
+    },
 }
 
 /// Result returned from executing a [`BackendVerb`].
@@ -199,6 +227,7 @@ pub enum BackendVerb {
 pub enum BackendVerbResult {
     Ack,
     Previews { previews: BTreeMap<String, String> },
+    Captured { text: String },
     Pruned { summary: String },
     KilledPorts { count: u32 },
 }
@@ -344,6 +373,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 agent: "codex".into(),
                 profile: "default".into(),
+                args: None,
             },
             BackendVerb::RestoreSpace {
                 name: "exited".into(),
