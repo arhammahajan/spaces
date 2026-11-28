@@ -1,9 +1,17 @@
+import type { ResetCredits, UsageLimitWindow } from "@spaces/types";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { VendorSessionLookup } from "../../resurrect/capture";
+import {
+  isSafeRegularFile,
+  resolveProfileHome,
+  safeLimitFetch,
+  scanJsonlFileIncremental,
+  sha256Fingerprint,
+} from "../../telemetry/helpers";
 import {
   buildStandardResumeArgs,
   createEmptyDelta,
@@ -34,7 +42,12 @@ import {
   type HeadlessStartRequest,
   type InteractiveLaunchRequest,
   type InteractiveLaunchSpec,
+  type LimitUnavailableReason,
+  type ProviderUsageLimits,
+  type QuotaQuery,
   type StopAndFlushOptions,
+  type UsageRecordInput,
+  type UsageScanOptions,
 } from "../types";
 
 const MAX_PROC_BFS_DEPTH = 6;
@@ -630,4 +643,1125 @@ export class AntigravityPlugin implements HarnessPlugin {
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
   }
+
+  readUsage(opts: UsageScanOptions): UsageRecordInput[] {
+    if (opts.signal?.aborted) {
+      return [];
+    }
+    const home = opts.homeDir.trim();
+    if (!home) {
+      return [];
+    }
+
+    const rawRoots: string[] = [
+      path.join(home, ".gemini", "antigravity-cli", "brain"),
+    ];
+    if (opts.isRealHome) {
+      const agyHome = (
+        opts.env?.ANTIGRAVITY_HOME ??
+        process.env.ANTIGRAVITY_HOME ??
+        ""
+      ).trim();
+      if (agyHome) {
+        rawRoots.push(path.join(expandTilde(agyHome, home), "brain"));
+      }
+    }
+
+    const roots = Array.from(new Set(rawRoots.map((r) => path.resolve(r))));
+    const seenDedupe = new Set<string>();
+    const all: UsageRecordInput[] = [];
+
+    for (const root of roots) {
+      if (opts.signal?.aborted) {
+        return all;
+      }
+      let entries;
+      try {
+        entries = readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (opts.signal?.aborted) {
+          return all;
+        }
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const sessionId = entry.name;
+        const logsDir = path.join(root, sessionId, ".system_generated", "logs");
+        let transcriptPath = path.join(logsDir, "transcript.jsonl");
+        if (!isSafeRegularFile(transcriptPath)) {
+          transcriptPath = path.join(logsDir, "transcript_full.jsonl");
+          if (!isSafeRegularFile(transcriptPath)) {
+            continue;
+          }
+        }
+
+        const scanned = scanJsonlFileIncremental<AntigravityUsageScanState>({
+          filePath: transcriptPath,
+          provider: "antigravity",
+          sinceMs: opts.sinceMs,
+          cache: opts.cache,
+          initialState: () => ({
+            currentUserMessage: "",
+            currentModel: ANTIGRAVITY_DEFAULT_USAGE_MODEL,
+            currentProjectPath: "",
+            toolOutputsLen: 0,
+          }),
+          parseLine: (line, state, emit) => {
+            const rec = parseAntigravityUsageLine(
+              line,
+              transcriptPath,
+              sessionId,
+              opts.profile,
+              state,
+            );
+            if (rec) {
+              emit(rec);
+            }
+          },
+        });
+
+        for (const rec of scanned) {
+          if (opts.sinceMs && rec.tsMs < opts.sinceMs) {
+            continue;
+          }
+          if (rec.dedupeKey) {
+            if (seenDedupe.has(rec.dedupeKey)) {
+              continue;
+            }
+            seenDedupe.add(rec.dedupeKey);
+          }
+          all.push(rec);
+        }
+      }
+    }
+
+    return all;
+  }
+
+  async readQuota(q: QuotaQuery): Promise<ProviderUsageLimits | null> {
+    if (q.mode === "localOnly") {
+      return null;
+    }
+
+    const nowMs = Date.now();
+    const homeDir = resolveProfileHome(q);
+    if (!homeDir) {
+      return antigravityUnavailable(
+        q,
+        "unsupported",
+        "Sign in with Google to see Antigravity limits.",
+        nowMs,
+      );
+    }
+
+    const credsResult = await resolveAntigravityCredentials(q, homeDir, nowMs);
+    if ("unavailable" in credsResult) {
+      return antigravityUnavailable(
+        q,
+        credsResult.unavailable.reason,
+        credsResult.unavailable.message,
+        nowMs,
+      );
+    }
+
+    const creds = credsResult.creds;
+    const arch = process.arch === "x64" ? "x64" : process.arch;
+    const ua = `antigravity/hub/2.24.0 (aidev_client; os_type=${process.platform}; arch=${arch}; cl=963137146)`;
+    const reqBody = JSON.stringify(
+      creds.projectId ? { project: creds.projectId } : {},
+    );
+
+    const [userInfo, summaryRes] = await Promise.all([
+      fetchAntigravityUserInfo(q, creds.accessToken),
+      fetchAntigravitySummary(q, creds.accessToken, ua, reqBody),
+    ]);
+
+    let windows = summaryRes.windows;
+    const resetCredits = summaryRes.resetCredits;
+
+    let hasGemini = false;
+    let hasThirdParty = false;
+    for (const w of windows) {
+      const low = w.id.toLowerCase();
+      if (low.startsWith("gemini-")) hasGemini = true;
+      if (
+        low.startsWith("3p-") ||
+        low.startsWith("claude-") ||
+        low.startsWith("gpt-")
+      ) {
+        hasThirdParty = true;
+      }
+    }
+
+    if (windows.length === 0 || !hasGemini) {
+      const modelWins = await fetchAntigravityModels(
+        q,
+        creds.accessToken,
+        ua,
+        reqBody,
+      );
+      if (modelWins.length > 0) {
+        const merged = new Map<string, UsageLimitWindow>();
+        for (const w of windows) {
+          merged.set(w.id, w);
+        }
+        for (const w of modelWins) {
+          const low = w.id.toLowerCase();
+          if (
+            hasThirdParty &&
+            (low.startsWith("claude-") || low.startsWith("gpt-"))
+          ) {
+            continue;
+          }
+          const prev = merged.get(w.id);
+          if (!prev || w.used_percent > prev.used_percent) {
+            merged.set(w.id, w);
+          }
+        }
+        windows = Array.from(merged.values());
+      }
+    }
+
+    windows = this.normalizeQuotaWindows(windows);
+    if (windows.length === 0) {
+      return antigravityUnavailable(
+        q,
+        "probe_failed",
+        "Antigravity did not return usable quota information.",
+        nowMs,
+      );
+    }
+
+    const email = creds.email || userInfo.email || undefined;
+    const credentialFingerprint = sha256Fingerprint(
+      "antigravity",
+      userInfo.userId || creds.accessToken,
+    );
+
+    return {
+      provider: "antigravity",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      ...(email ? { email } : {}),
+      source: "api",
+      observedAtMs: nowMs,
+      credentialFingerprint,
+      windows,
+      ...(resetCredits ? { resetCredits } : {}),
+    };
+  }
+
+  normalizeQuotaWindows(windows: UsageLimitWindow[]): UsageLimitWindow[] {
+    return windows.slice().sort((a, b) => {
+      const rankDiff = antigravityWindowKindRank(a) - antigravityWindowKindRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      const labelDiff = a.label.localeCompare(b.label);
+      if (labelDiff !== 0) return labelDiff;
+      return a.id.localeCompare(b.id);
+    });
+  }
+}
+
+const ANTIGRAVITY_DEFAULT_USAGE_MODEL = "gemini-3.7-flash";
+const ANTIGRAVITY_MIN_INPUT_TOK = 100;
+const ANTIGRAVITY_MIN_OUTPUT_TOK = 50;
+const ANTIGRAVITY_SESSION_WINDOW_MINS = 300;
+const ANTIGRAVITY_WEEKLY_WINDOW_MINS = 10080;
+const ANTIGRAVITY_QUOTA_ENDPOINT = "https://cloudcode-pa.googleapis.com";
+const ANTIGRAVITY_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const ANTIGRAVITY_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
+
+interface AntigravityUsageScanState {
+  currentUserMessage: string;
+  currentModel: string;
+  currentProjectPath: string;
+  toolOutputsLen: number;
+}
+
+interface AntigravityToolCallEntry {
+  name?: string;
+  args?: Record<string, unknown>;
+}
+
+interface AntigravityExplicitUsage {
+  input_tokens?: number;
+  prompt_tokens?: number;
+  output_tokens?: number;
+  completion_tokens?: number;
+  cached_input_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  reasoning_tokens?: number;
+  thinking_tokens?: number;
+}
+
+interface AntigravityTranscriptLine {
+  source?: string;
+  type?: string;
+  created_at?: unknown;
+  timestamp?: unknown;
+  model?: string;
+  content?: string;
+  thinking?: string;
+  tool_calls?: AntigravityToolCallEntry[];
+  usage?: AntigravityExplicitUsage;
+  cost_usd?: number;
+}
+
+function parseAntigravityUsageLine(
+  line: string,
+  filePath: string,
+  sessionId: string,
+  profile: string | undefined,
+  state: AntigravityUsageScanState,
+): UsageRecordInput | null {
+  let entry: AntigravityTranscriptLine;
+  try {
+    entry = JSON.parse(line) as AntigravityTranscriptLine;
+  } catch {
+    return null;
+  }
+  if (!entry || typeof entry !== "object") {
+    return null;
+  }
+
+  if (
+    entry.source === "USER_EXPLICIT" ||
+    entry.type === "USER_INPUT" ||
+    entry.source === "USER"
+  ) {
+    if (typeof entry.content === "string" && entry.content !== "") {
+      const detected = detectAntigravityModel(entry.content);
+      if (detected) {
+        state.currentModel = detected;
+      }
+      state.currentUserMessage = extractAntigravityUserRequest(entry.content);
+      state.toolOutputsLen = 0;
+    }
+    return null;
+  }
+
+  if (entry.source === "MODEL" && entry.type === "GENERIC") {
+    if (typeof entry.content === "string") {
+      state.toolOutputsLen += entry.content.length;
+    }
+    return null;
+  }
+
+  const hasToolCalls =
+    Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0;
+  const hasThinking = typeof entry.thinking === "string" && entry.thinking !== "";
+  const hasUsage = entry.usage != null && typeof entry.usage === "object";
+  const isModelResponse =
+    (entry.source === "MODEL" &&
+      (entry.type === "PLANNER_RESPONSE" ||
+        hasToolCalls ||
+        hasThinking ||
+        hasUsage)) ||
+    hasUsage;
+  if (!isModelResponse) {
+    return null;
+  }
+
+  const tsMs = normalizeEpochMs(entry.created_at ?? entry.timestamp);
+  if (tsMs <= 0) {
+    return null;
+  }
+
+  const tools: string[] = [];
+  if (Array.isArray(entry.tool_calls)) {
+    for (const tc of entry.tool_calls) {
+      const rawName = typeof tc?.name === "string" ? tc.name.trim() : "";
+      if (!rawName) continue;
+      tools.push(normalizeAntigravityTool(rawName));
+      const cwd = extractAntigravityCwd(tc.args);
+      if (cwd) {
+        state.currentProjectPath = cwd;
+      }
+    }
+  }
+
+  const model =
+    (typeof entry.model === "string" ? entry.model.trim() : "") ||
+    state.currentModel ||
+    ANTIGRAVITY_DEFAULT_USAGE_MODEL;
+  const rateModel = antigravityRateModel(model);
+
+  let uncachedInput = 0;
+  let cachedInput = 0;
+  let cacheCreation = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+
+  if (hasUsage && entry.usage) {
+    const u = entry.usage;
+    uncachedInput = nonNegativeInt(u.input_tokens) || nonNegativeInt(u.prompt_tokens);
+    outputTokens =
+      nonNegativeInt(u.output_tokens) || nonNegativeInt(u.completion_tokens);
+    cachedInput =
+      nonNegativeInt(u.cached_input_tokens) ||
+      nonNegativeInt(u.cache_read_input_tokens);
+    cacheCreation = nonNegativeInt(u.cache_creation_input_tokens);
+    reasoningTokens =
+      nonNegativeInt(u.reasoning_tokens) || nonNegativeInt(u.thinking_tokens);
+    if (reasoningTokens > outputTokens) {
+      outputTokens += reasoningTokens;
+    }
+  }
+
+  const totalTokens =
+    uncachedInput + cachedInput + cacheCreation + outputTokens;
+  if (totalTokens === 0) {
+    const thinkingStr = typeof entry.thinking === "string" ? entry.thinking : "";
+    const contentStr = typeof entry.content === "string" ? entry.content : "";
+    reasoningTokens = Math.floor(thinkingStr.length / 4);
+    let toolCallsLen = 0;
+    if (hasToolCalls) {
+      try {
+        toolCallsLen = JSON.stringify(entry.tool_calls).length;
+      } catch {
+        toolCallsLen = 0;
+      }
+    }
+    uncachedInput = Math.max(
+      ANTIGRAVITY_MIN_INPUT_TOK,
+      Math.floor((state.currentUserMessage.length + state.toolOutputsLen) / 4),
+    );
+    const contentOut = Math.max(
+      ANTIGRAVITY_MIN_OUTPUT_TOK,
+      Math.floor((contentStr.length + toolCallsLen) / 4),
+    );
+    outputTokens = contentOut + reasoningTokens;
+  }
+
+  state.toolOutputsLen = 0;
+
+  const reportedCostUsd =
+    typeof entry.cost_usd === "number" &&
+    Number.isFinite(entry.cost_usd) &&
+    entry.cost_usd >= 0
+      ? entry.cost_usd
+      : undefined;
+
+  return {
+    filePath,
+    provider: "antigravity",
+    ...(profile ? { profile } : {}),
+    sessionId,
+    ...(state.currentProjectPath ? { cwd: state.currentProjectPath } : {}),
+    model,
+    ...(rateModel ? { rateModel } : {}),
+    speed: "standard",
+    tsMs,
+    uncachedInput,
+    cachedInput,
+    cacheCreation,
+    outputTokens,
+    reasoningTokens,
+    ...(reportedCostUsd !== undefined ? { reportedCostUsd } : {}),
+    ...(tools.length > 0 ? { tools } : {}),
+  };
+}
+
+function antigravityRateModel(model: string): string {
+  const m = model.trim().toLowerCase();
+  if (!m) return "";
+  switch (m) {
+    case "gemini-3-flash-agent":
+    case "gemini-3-flash-agent-a":
+    case "gemini-3-flash-agent-b":
+    case "gemini-3-flash-a":
+    case "gemini-3-flash-b":
+      return "gemini-3.5-flash";
+    case "gemini-3.7-flash-safety-le":
+      return "gemini-3.7-flash";
+    case "gemini-pro-orchestrator-neon":
+      return "gemini-4-neon";
+    case "gemini-pro-orchestrator-g1-pro":
+      return "gemini-4-argon";
+  }
+  let base = m;
+  for (const suffix of [
+    "-extra-low",
+    "-low",
+    "-medium",
+    "-high",
+    "-tiered",
+    "-control",
+    "-thinking",
+    "-agent",
+    "-orchestrator",
+  ]) {
+    if (base.endsWith(suffix)) {
+      base = base.slice(0, -suffix.length);
+      break;
+    }
+  }
+  if (base === "gemini-3-flash") {
+    return "gemini-3-flash-preview";
+  }
+  return base;
+}
+
+function extractAntigravityUserRequest(raw: string): string {
+  const startTag = "<USER_REQUEST>";
+  const endTag = "</USER_REQUEST>";
+  const start = raw.indexOf(startTag);
+  if (start >= 0) {
+    const after = raw.slice(start + startTag.length);
+    const end = after.indexOf(endTag);
+    if (end >= 0) {
+      return after.slice(0, end).trim();
+    }
+  }
+  return raw.trim();
+}
+
+function detectAntigravityModel(raw: string): string {
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("gemini-3.7-flash") ||
+    lower.includes("gemini 3.7 flash") ||
+    lower.includes("3.7-flash")
+  ) {
+    return "gemini-3.7-flash";
+  }
+  if (
+    lower.includes("gemini-2.5-pro") ||
+    lower.includes("gemini 2.5 pro") ||
+    lower.includes("2.5-pro")
+  ) {
+    return "gemini-2.5-pro";
+  }
+  if (
+    lower.includes("gemini-2.5-flash") ||
+    lower.includes("gemini 2.5 flash") ||
+    lower.includes("2.5-flash")
+  ) {
+    return "gemini-2.5-flash";
+  }
+  return "";
+}
+
+function normalizeAntigravityTool(raw: string): string {
+  switch (raw) {
+    case "run_command":
+      return "Bash";
+    case "view_file":
+    case "read_url_content":
+    case "read_browser_page":
+      return "Read";
+    case "write_to_file":
+    case "replace_file_content":
+    case "notebook_edit":
+      return "Edit";
+    case "list_dir":
+    case "find_by_name":
+    case "grep_search":
+    case "search_web":
+      return "Glob";
+    case "send_message":
+      return "Agent";
+    default:
+      return raw;
+  }
+}
+
+function extractAntigravityCwd(args?: Record<string, unknown>): string {
+  if (!args || typeof args !== "object") {
+    return "";
+  }
+  for (const key of ["Cwd", "cwd", "directory", "path"]) {
+    const v = args[key];
+    if (typeof v !== "string") continue;
+    let s = v.trim();
+    if (
+      s.length >= 2 &&
+      ((s.startsWith('"') && s.endsWith('"')) ||
+        (s.startsWith("'") && s.endsWith("'")))
+    ) {
+      s = s.slice(1, -1).trim();
+    }
+    if (s) return s;
+  }
+  return "";
+}
+
+function antigravityWindowKindRank(w: UsageLimitWindow): number {
+  const k = w.kind.toLowerCase();
+  if (k === "session" || k === "5h") return 0;
+  if (k === "weekly") return 1;
+  if (k === "monthly") return 2;
+  return 3;
+}
+
+function antigravityUnavailable(
+  q: QuotaQuery,
+  reason: LimitUnavailableReason,
+  message: string,
+  observedAtMs: number,
+): ProviderUsageLimits {
+  return {
+    provider: "antigravity",
+    profile: q.profile,
+    ...(q.displayName ? { displayName: q.displayName } : {}),
+    source: "api",
+    observedAtMs,
+    windows: [],
+    unavailable: { reason, message },
+  };
+}
+
+function clampFraction(v: number): number {
+  if (v < 0) return 0;
+  if (v > 1) return 1;
+  return v;
+}
+
+interface AntigravityOAuthTokenFile {
+  token?: {
+    access_token?: string;
+    refresh_token?: string;
+    expiry?: string;
+  };
+  access_token?: string;
+  refresh_token?: string;
+  expiry?: string;
+  client_id?: string;
+  client_secret?: string;
+  project_id?: string;
+  id_token_email?: string;
+  email?: string;
+}
+
+interface AntigravityResolvedCreds {
+  accessToken: string;
+  projectId: string;
+  email: string;
+}
+
+function readSafeJson<T>(
+  filePath: string,
+): { exists: boolean; data?: T; parseError?: boolean } {
+  if (!isSafeRegularFile(filePath)) {
+    return { exists: false };
+  }
+  try {
+    const raw = readFileSync(filePath, "utf8");
+    return { exists: true, data: JSON.parse(raw) as T };
+  } catch {
+    return { exists: true, parseError: true };
+  }
+}
+
+async function resolveAntigravityCredentials(
+  q: QuotaQuery,
+  homeDir: string,
+  nowMs: number,
+): Promise<
+  | { creds: AntigravityResolvedCreds }
+  | { unavailable: { reason: LimitUnavailableReason; message: string } }
+> {
+  const primaryPath = path.join(
+    homeDir,
+    ".gemini",
+    "antigravity-cli",
+    "antigravity-oauth-token",
+  );
+  const primaryRes = readSafeJson<AntigravityOAuthTokenFile>(primaryPath);
+  let primaryExpired = false;
+
+  if (primaryRes.exists && !primaryRes.parseError && primaryRes.data) {
+    const p = primaryRes.data;
+    const accessToken = (p.token?.access_token ?? p.access_token ?? "").trim();
+    const refreshToken = (p.token?.refresh_token ?? p.refresh_token ?? "").trim();
+    const expiryRaw = (p.token?.expiry ?? p.expiry ?? "").trim();
+    const email = (p.id_token_email ?? p.email ?? "").trim();
+    const projectId = (p.project_id ?? "").trim();
+    const clientId = (p.client_id ?? "").trim();
+    const clientSecret = (p.client_secret ?? "").trim();
+
+    let expired = false;
+    if (expiryRaw) {
+      const expMs = normalizeEpochMs(expiryRaw);
+      if (expMs > 0 && expMs <= nowMs + 60_000) {
+        expired = true;
+      }
+    }
+
+    if (accessToken && !expired) {
+      return { creds: { accessToken, projectId, email } };
+    }
+    if (clientId && clientSecret && refreshToken) {
+      const refreshed = await exchangeAntigravityRefreshToken(
+        q,
+        clientId,
+        clientSecret,
+        refreshToken,
+      );
+      if (!refreshed) {
+        return {
+          unavailable: {
+            reason: "probe_failed",
+            message: "Could not refresh Antigravity OAuth token.",
+          },
+        };
+      }
+      return { creds: { accessToken: refreshed, projectId, email } };
+    }
+    if (expired) {
+      primaryExpired = true;
+    }
+  }
+
+  const secondaryCandidates = [
+    path.join(homeDir, "antigravity-acp", "acp_token.json"),
+    path.join(homeDir, ".gemini", "antigravity-cli", "acp_token.json"),
+  ];
+  let secondaryParseError = false;
+
+  for (const secPath of secondaryCandidates) {
+    const secRes = readSafeJson<AntigravityOAuthTokenFile>(secPath);
+    if (!secRes.exists) continue;
+    if (secRes.parseError || !secRes.data) {
+      secondaryParseError = true;
+      continue;
+    }
+    const s = secRes.data;
+    const accessToken = (s.token?.access_token ?? s.access_token ?? "").trim();
+    const refreshToken = (s.token?.refresh_token ?? s.refresh_token ?? "").trim();
+    const expiryRaw = (s.token?.expiry ?? s.expiry ?? "").trim();
+    const email = (s.id_token_email ?? s.email ?? "").trim();
+    const projectId = (s.project_id ?? "").trim();
+    const clientId = (s.client_id ?? "").trim();
+    const clientSecret = (s.client_secret ?? "").trim();
+
+    let expired = false;
+    if (expiryRaw) {
+      const expMs = normalizeEpochMs(expiryRaw);
+      if (expMs > 0 && expMs <= nowMs + 60_000) {
+        expired = true;
+      }
+    }
+
+    if (accessToken && !expired) {
+      return { creds: { accessToken, projectId, email } };
+    }
+    if (clientId && clientSecret && refreshToken) {
+      const refreshed = await exchangeAntigravityRefreshToken(
+        q,
+        clientId,
+        clientSecret,
+        refreshToken,
+      );
+      if (!refreshed) {
+        return {
+          unavailable: {
+            reason: "probe_failed",
+            message: "Could not refresh Antigravity OAuth token.",
+          },
+        };
+      }
+      return { creds: { accessToken: refreshed, projectId, email } };
+    }
+  }
+
+  if (primaryExpired) {
+    return {
+      unavailable: {
+        reason: "probe_failed",
+        message: "Antigravity OAuth token expired; open profile to refresh.",
+      },
+    };
+  }
+
+  if (primaryRes.parseError || secondaryParseError) {
+    return {
+      unavailable: {
+        reason: "probe_failed",
+        message: "Could not read Antigravity token file.",
+      },
+    };
+  }
+
+  return {
+    unavailable: {
+      reason: "unsupported",
+      message: "Sign in with Google to see Antigravity limits.",
+    },
+  };
+}
+
+async function exchangeAntigravityRefreshToken(
+  q: QuotaQuery,
+  clientId: string,
+  clientSecret: string,
+  refreshToken: string,
+): Promise<string> {
+  const form = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    refresh_token: refreshToken,
+    grant_type: "refresh_token",
+  });
+  try {
+    const resp = await safeLimitFetch(ANTIGRAVITY_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+      fetchFn: q.fetchFn,
+      signal: q.signal,
+    });
+    if (!resp.ok) return "";
+    const parsed = JSON.parse(resp.bodyText) as { access_token?: string };
+    return typeof parsed.access_token === "string"
+      ? parsed.access_token.trim()
+      : "";
+  } catch {
+    return "";
+  }
+}
+
+async function fetchAntigravityUserInfo(
+  q: QuotaQuery,
+  accessToken: string,
+): Promise<{ userId: string; email: string }> {
+  try {
+    const resp = await safeLimitFetch(ANTIGRAVITY_USERINFO_URL, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      fetchFn: q.fetchFn,
+      signal: q.signal,
+    });
+    if (!resp.ok) return { userId: "", email: "" };
+    const info = JSON.parse(resp.bodyText) as { id?: string; email?: string };
+    return {
+      userId: typeof info.id === "string" ? info.id.trim() : "",
+      email: typeof info.email === "string" ? info.email.trim() : "",
+    };
+  } catch {
+    return { userId: "", email: "" };
+  }
+}
+
+interface AntigravityBucket {
+  bucketId?: string;
+  window?: string;
+  displayName?: string;
+  description?: string;
+  disabled?: boolean;
+  remainingFraction?: number;
+  resetTime?: string;
+}
+
+interface AntigravityCreditsBlock {
+  availableCount?: number;
+  available_count?: number;
+  nextExpiresAt?: string;
+  next_expires_at?: string;
+  nextCreditId?: string;
+  next_credit_id?: string;
+}
+
+interface AntigravitySummaryResponse {
+  groups?: Array<{
+    displayName?: string;
+    buckets?: AntigravityBucket[];
+  }>;
+  buckets?: AntigravityBucket[];
+  resetCredits?: AntigravityCreditsBlock;
+  reset_credits?: AntigravityCreditsBlock;
+  credits?: AntigravityCreditsBlock;
+  availableResets?: number;
+  available_resets?: number;
+}
+
+interface AntigravityQuotaInfo {
+  remainingFraction?: number;
+  resetTime?: string;
+}
+
+interface AntigravityModelsResponse {
+  models?: Record<
+    string,
+    {
+      modelProvider?: string;
+      quotaInfo?: AntigravityQuotaInfo;
+      weeklyQuotaInfo?: AntigravityQuotaInfo;
+    }
+  >;
+}
+
+async function fetchAntigravitySummary(
+  q: QuotaQuery,
+  accessToken: string,
+  ua: string,
+  reqBody: string,
+): Promise<{ windows: UsageLimitWindow[]; resetCredits?: ResetCredits }> {
+  try {
+    const requestedAtMs = Date.now();
+    const resp = await safeLimitFetch(
+      `${ANTIGRAVITY_QUOTA_ENDPOINT}/v1internal:retrieveUserQuotaSummary`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "User-Agent": ua,
+          "Content-Type": "application/json",
+        },
+        body: reqBody,
+        fetchFn: q.fetchFn,
+        signal: q.signal,
+      },
+    );
+    if (!resp.ok) {
+      return { windows: [] };
+    }
+    const summary = JSON.parse(resp.bodyText) as AntigravitySummaryResponse;
+    return {
+      windows: parseAntigravitySummaryWindows(summary, requestedAtMs),
+      resetCredits: parseAntigravityResetCredits(summary),
+    };
+  } catch {
+    return { windows: [] };
+  }
+}
+
+function antigravitySummaryResetTimeMs(
+  b: AntigravityBucket,
+  durationMins: number | undefined,
+  requestedAtMs: number,
+): number | undefined {
+  const resetsAtMs = normalizeEpochMs(b.resetTime);
+  if (resetsAtMs <= 0) return undefined;
+  if (
+    b.remainingFraction === 1 &&
+    !(typeof b.description === "string" && b.description.trim() !== "") &&
+    durationMins &&
+    durationMins > 0
+  ) {
+    const expectedMs = requestedAtMs + durationMins * 60_000;
+    if (Math.abs(resetsAtMs - expectedMs) <= 60_000) {
+      return undefined;
+    }
+  }
+  return resetsAtMs;
+}
+
+function parseAntigravitySummaryWindows(
+  summary: AntigravitySummaryResponse,
+  requestedAtMs: number,
+): UsageLimitWindow[] {
+  const groups: Array<{ displayName: string; buckets: AntigravityBucket[] }> = [];
+  const hasGroupBuckets =
+    Array.isArray(summary.groups) &&
+    summary.groups.some((g) => Array.isArray(g.buckets) && g.buckets.length > 0);
+
+  if (hasGroupBuckets && Array.isArray(summary.groups)) {
+    for (const g of summary.groups) {
+      if (Array.isArray(g.buckets)) {
+        groups.push({
+          displayName: (g.displayName ?? "").trim(),
+          buckets: g.buckets,
+        });
+      }
+    }
+  } else if (Array.isArray(summary.buckets) && summary.buckets.length > 0) {
+    groups.push({ displayName: "", buckets: summary.buckets });
+  }
+
+  const byId = new Map<string, UsageLimitWindow>();
+  for (const group of groups) {
+    for (const b of group.buckets) {
+      const bucketId = (b.bucketId ?? "").trim();
+      if (
+        b.disabled ||
+        !bucketId ||
+        typeof b.remainingFraction !== "number" ||
+        !Number.isFinite(b.remainingFraction)
+      ) {
+        continue;
+      }
+
+      let family = group.displayName;
+      if (bucketId.startsWith("gemini-argon-")) {
+        if (!family) family = "Gemini Argon";
+      } else if (bucketId.startsWith("gemini-carbon-")) {
+        if (!family) family = "Gemini Carbon";
+      } else if (bucketId.startsWith("gemini-")) {
+        family = "Gemini";
+      } else if (bucketId.startsWith("3p-")) {
+        family = "Claude & GPT (shared)";
+      } else if (!family) {
+        family = bucketId;
+      }
+
+      let kind = "other";
+      let durationMins: number | undefined;
+      let windowName = (b.displayName ?? "").trim();
+      if (b.window === "weekly") {
+        kind = "weekly";
+        durationMins = ANTIGRAVITY_WEEKLY_WINDOW_MINS;
+        windowName = "Weekly";
+      } else if (b.window === "5h") {
+        kind = "session";
+        durationMins = ANTIGRAVITY_SESSION_WINDOW_MINS;
+        windowName = "5-hour";
+      } else if (!windowName) {
+        windowName = "Quota";
+      }
+
+      const resetsAtMs = antigravitySummaryResetTimeMs(
+        b,
+        durationMins,
+        requestedAtMs,
+      );
+      byId.set(bucketId, {
+        id: bucketId,
+        kind,
+        label: `${family} · ${windowName}`,
+        used_percent: (1 - clampFraction(b.remainingFraction)) * 100,
+        ...(durationMins !== undefined ? { duration_mins: durationMins } : {}),
+        ...(resetsAtMs !== undefined ? { resets_at_ms: resetsAtMs } : {}),
+      });
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+function parseAntigravityResetCredits(
+  summary: AntigravitySummaryResponse,
+): ResetCredits | undefined {
+  for (const blk of [
+    summary.resetCredits,
+    summary.reset_credits,
+    summary.credits,
+  ]) {
+    if (!blk || typeof blk !== "object") continue;
+    const rawCount =
+      typeof blk.availableCount === "number"
+        ? blk.availableCount
+        : typeof blk.available_count === "number"
+          ? blk.available_count
+          : undefined;
+    if (rawCount === undefined || !Number.isFinite(rawCount)) continue;
+    const availableCount = Math.max(0, Math.trunc(rawCount));
+    const nextExpiresAtMs = normalizeEpochMs(
+      blk.nextExpiresAt ?? blk.next_expires_at,
+    );
+    const nextCreditId = (blk.nextCreditId ?? blk.next_credit_id ?? "").trim();
+    return {
+      available_count: availableCount,
+      ...(nextExpiresAtMs > 0 ? { next_expires_at_ms: nextExpiresAtMs } : {}),
+      ...(nextCreditId ? { next_credit_id: nextCreditId } : {}),
+    };
+  }
+
+  const rawAvail =
+    typeof summary.availableResets === "number"
+      ? summary.availableResets
+      : typeof summary.available_resets === "number"
+        ? summary.available_resets
+        : undefined;
+  if (rawAvail !== undefined && Number.isFinite(rawAvail)) {
+    return { available_count: Math.max(0, Math.trunc(rawAvail)) };
+  }
+  return undefined;
+}
+
+async function fetchAntigravityModels(
+  q: QuotaQuery,
+  accessToken: string,
+  ua: string,
+  reqBody: string,
+): Promise<UsageLimitWindow[]> {
+  try {
+    const resp = await safeLimitFetch(
+      `${ANTIGRAVITY_QUOTA_ENDPOINT}/v1internal:fetchAvailableModels`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "User-Agent": ua,
+          "Content-Type": "application/json",
+        },
+        body: reqBody,
+        fetchFn: q.fetchFn,
+        signal: q.signal,
+      },
+    );
+    if (!resp.ok) return [];
+    const models = JSON.parse(resp.bodyText) as AntigravityModelsResponse;
+    return parseAntigravityModelWindows(models);
+  } catch {
+    return [];
+  }
+}
+
+function parseAntigravityModelWindows(
+  modelsResp: AntigravityModelsResponse,
+): UsageLimitWindow[] {
+  if (!modelsResp.models || typeof modelsResp.models !== "object") {
+    return [];
+  }
+  const byId = new Map<string, UsageLimitWindow>();
+
+  for (const [modelId, m] of Object.entries(modelsResp.models)) {
+    let family = "";
+    if (
+      m.modelProvider === "MODEL_PROVIDER_GOOGLE" ||
+      modelId.startsWith("gemini-")
+    ) {
+      family = "Gemini";
+    } else if (
+      m.modelProvider === "MODEL_PROVIDER_ANTHROPIC" ||
+      modelId.startsWith("claude-")
+    ) {
+      family = "Claude";
+    } else if (
+      m.modelProvider === "MODEL_PROVIDER_OPENAI" ||
+      modelId.startsWith("gpt-")
+    ) {
+      family = "GPT";
+    } else {
+      continue;
+    }
+
+    const pairs: Array<{ suffix: string; quota?: AntigravityQuotaInfo }> = [
+      { suffix: "quota", quota: m.quotaInfo },
+      { suffix: "weekly", quota: m.weeklyQuotaInfo },
+    ];
+
+    for (const pair of pairs) {
+      if (
+        !pair.quota ||
+        typeof pair.quota.remainingFraction !== "number" ||
+        !Number.isFinite(pair.quota.remainingFraction)
+      ) {
+        continue;
+      }
+      const id = `${family.toLowerCase()}-${pair.suffix}`;
+      const isWeekly = pair.suffix === "weekly";
+      const resetsAtMs = normalizeEpochMs(pair.quota.resetTime);
+      const win: UsageLimitWindow = {
+        id,
+        kind: isWeekly ? "weekly" : "other",
+        label: isWeekly ? `${family} · Weekly` : `${family} · Reported quota`,
+        used_percent: (1 - clampFraction(pair.quota.remainingFraction)) * 100,
+        ...(isWeekly ? { duration_mins: ANTIGRAVITY_WEEKLY_WINDOW_MINS } : {}),
+        ...(resetsAtMs > 0 ? { resets_at_ms: resetsAtMs } : {}),
+      };
+      const prev = byId.get(id);
+      if (!prev || win.used_percent > prev.used_percent) {
+        byId.set(id, win);
+      }
+    }
+  }
+
+  return Array.from(byId.values());
 }

@@ -1,8 +1,10 @@
+import type { UsageLimitWindow } from "@spaces/types";
 import type { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { VendorSessionLookup } from "../../resurrect/capture";
+import { isSafeRegularFile, resolveProfileHome } from "../../telemetry/helpers";
 import {
   listJsonStoreConversations,
   parseJsonOrJsonlLog,
@@ -32,7 +34,10 @@ import type {
   HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
+  LimitUnavailableReason,
   ParsedLogMessage,
+  ProviderUsageLimits,
+  QuotaQuery,
   StopAndFlushOptions,
 } from "../types";
 
@@ -395,4 +400,299 @@ export class MusePlugin implements HarnessPlugin {
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
   }
+
+  async readQuota(q: QuotaQuery): Promise<ProviderUsageLimits | null> {
+    const nowMs = Date.now();
+    const homeDir = resolveProfileHome(q);
+    if (!homeDir) {
+      return museUnavailable(
+        q,
+        "unsupported",
+        "No Muse subscription usage state found.",
+        nowMs,
+      );
+    }
+
+    const roots = [
+      path.join(homeDir, ".config", "muse"),
+      path.join(homeDir, ".local", "share", "muse"),
+    ];
+
+    let best: MuseSubscriptionUsage | null = null;
+    let bestTs = 0;
+
+    for (const root of roots) {
+      if (q.signal?.aborted) break;
+      const files = collectMuseUsageFiles(root, q.signal);
+      for (const file of files) {
+        if (q.signal?.aborted) break;
+        const found = scanMuseUsageFile(file.path, file.lowerName);
+        if (!found) continue;
+        const ts =
+          typeof found.observedAtMs === "number" &&
+          Number.isFinite(found.observedAtMs) &&
+          found.observedAtMs > 0
+            ? found.observedAtMs
+            : file.mtimeMs;
+        if (best === null || ts >= bestTs) {
+          best = found;
+          bestTs = ts;
+        }
+      }
+    }
+
+    if (!best) {
+      return museUnavailable(
+        q,
+        "unsupported",
+        "No Muse subscription usage state found.",
+        nowMs,
+      );
+    }
+
+    const windows: UsageLimitWindow[] = [];
+    if (
+      best.window &&
+      typeof best.window.usedPercent === "number" &&
+      Number.isFinite(best.window.usedPercent)
+    ) {
+      const durationMins =
+        typeof best.window.windowDurationMins === "number" &&
+        Number.isFinite(best.window.windowDurationMins) &&
+        best.window.windowDurationMins > 0
+          ? Math.round(best.window.windowDurationMins)
+          : undefined;
+      const resetsAtMs =
+        typeof best.window.resetsAtMs === "number" &&
+        Number.isFinite(best.window.resetsAtMs) &&
+        best.window.resetsAtMs > 0
+          ? normalizeMuseTimestampMs(best.window.resetsAtMs)
+          : 0;
+      windows.push({
+        id: "window",
+        kind: "session",
+        label: "Session",
+        used_percent: Math.max(0, Math.min(100, best.window.usedPercent)),
+        ...(durationMins !== undefined ? { duration_mins: durationMins } : {}),
+        ...(resetsAtMs > 0 ? { resets_at_ms: resetsAtMs } : {}),
+      });
+    }
+
+    if (
+      best.weekly &&
+      typeof best.weekly.usedPercent === "number" &&
+      Number.isFinite(best.weekly.usedPercent)
+    ) {
+      const resetsAtMs =
+        typeof best.weekly.resetsAtMs === "number" &&
+        Number.isFinite(best.weekly.resetsAtMs) &&
+        best.weekly.resetsAtMs > 0
+          ? normalizeMuseTimestampMs(best.weekly.resetsAtMs)
+          : 0;
+      windows.push({
+        id: "weekly",
+        kind: "weekly",
+        label: "Weekly",
+        used_percent: Math.max(0, Math.min(100, best.weekly.usedPercent)),
+        duration_mins: MUSE_WEEKLY_WINDOW_MINS,
+        ...(resetsAtMs > 0 ? { resets_at_ms: resetsAtMs } : {}),
+      });
+    }
+
+    if (windows.length === 0) {
+      return museUnavailable(
+        q,
+        "unsupported",
+        "No Muse subscription usage state found.",
+        nowMs,
+      );
+    }
+
+    const plan = typeof best.tier === "string" ? best.tier.trim() : "";
+    return {
+      provider: "muse",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      ...(plan ? { plan } : {}),
+      source: "local-state",
+      observedAtMs: nowMs,
+      windows,
+    };
+  }
+}
+
+const MUSE_WEEKLY_WINDOW_MINS = 10080;
+
+interface MuseSubscriptionUsage {
+  observedAtMs?: number;
+  tier?: string;
+  window?: {
+    usedPercent?: number;
+    windowDurationMins?: number;
+    resetsAtMs?: number;
+  };
+  weekly?: {
+    usedPercent?: number;
+    resetsAtMs?: number;
+  };
+}
+
+interface MuseEnvelope extends MuseSubscriptionUsage {
+  method?: string;
+  type?: string;
+  event?: string;
+  params?: MuseSubscriptionUsage;
+  data?: MuseSubscriptionUsage;
+  subscriptionUsage?: MuseSubscriptionUsage;
+}
+
+function museUnavailable(
+  q: QuotaQuery,
+  reason: LimitUnavailableReason,
+  message: string,
+  observedAtMs: number,
+): ProviderUsageLimits {
+  return {
+    provider: "muse",
+    profile: q.profile,
+    ...(q.displayName ? { displayName: q.displayName } : {}),
+    source: "local-state",
+    observedAtMs,
+    windows: [],
+    unavailable: { reason, message },
+  };
+}
+
+function collectMuseUsageFiles(
+  root: string,
+  signal?: AbortSignal,
+): Array<{ path: string; lowerName: string; mtimeMs: number }> {
+  const out: Array<{ path: string; lowerName: string; mtimeMs: number }> = [];
+  const stack: string[] = [root];
+
+  while (stack.length > 0) {
+    if (signal?.aborted) break;
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile()) {
+        const lowerName = ent.name.toLowerCase();
+        if (!lowerName.endsWith(".json") && !lowerName.endsWith(".jsonl")) {
+          continue;
+        }
+        try {
+          const st = lstatSync(full);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            out.push({ path: full, lowerName, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // Ignore disappearing files.
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+function scanMuseUsageFile(
+  filePath: string,
+  lowerName: string,
+): MuseSubscriptionUsage | null {
+  if (!isSafeRegularFile(filePath)) {
+    return null;
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+
+  if (lowerName.endsWith(".json")) {
+    return extractMuseSubscriptionUsage(raw);
+  }
+
+  let best: MuseSubscriptionUsage | null = null;
+  let bestTs = 0;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (
+      !trimmed.includes("usage/changed") &&
+      !trimmed.includes("subscriptionUsage")
+    ) {
+      continue;
+    }
+    const candidate = extractMuseSubscriptionUsage(trimmed);
+    if (!candidate) continue;
+    const ts =
+      typeof candidate.observedAtMs === "number" &&
+      Number.isFinite(candidate.observedAtMs)
+        ? candidate.observedAtMs
+        : 0;
+    if (best === null || ts >= bestTs) {
+      best = candidate;
+      bestTs = ts;
+    }
+  }
+  return best;
+}
+
+function isValidMuseUsage(u: MuseSubscriptionUsage | undefined): boolean {
+  if (!u || typeof u !== "object") return false;
+  const hasWindow =
+    u.window != null &&
+    typeof u.window.usedPercent === "number" &&
+    Number.isFinite(u.window.usedPercent);
+  const hasWeekly =
+    u.weekly != null &&
+    typeof u.weekly.usedPercent === "number" &&
+    Number.isFinite(u.weekly.usedPercent);
+  return hasWindow || hasWeekly;
+}
+
+function extractMuseSubscriptionUsage(
+  raw: string,
+): MuseSubscriptionUsage | null {
+  let envelope: MuseEnvelope;
+  try {
+    envelope = JSON.parse(raw) as MuseEnvelope;
+  } catch {
+    return null;
+  }
+  if (!envelope || typeof envelope !== "object") {
+    return null;
+  }
+
+  if (isValidMuseUsage(envelope.subscriptionUsage)) {
+    return envelope.subscriptionUsage!;
+  }
+  if (
+    envelope.method === "usage/changed" ||
+    envelope.type === "usage/changed" ||
+    envelope.event === "usage/changed"
+  ) {
+    if (isValidMuseUsage(envelope.params)) {
+      return envelope.params!;
+    }
+    if (isValidMuseUsage(envelope.data)) {
+      return envelope.data!;
+    }
+  }
+  if (isValidMuseUsage(envelope)) {
+    return envelope;
+  }
+  return null;
 }
