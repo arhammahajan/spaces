@@ -1,0 +1,358 @@
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use spaces_types::rpc::rpc_methods;
+use spaces_types::{DaemonPingResult, DaemonStatusResult};
+
+use crate::endpoint::{load_endpoint, resolve_spaces_dir};
+use crate::rpc::RpcClient;
+
+/// Arguments for `spaces daemon`.
+#[derive(Debug, Args, Clone)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub subcommand: DaemonCommand,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum DaemonCommand {
+    /// Start spacesd in the background (or foreground with --foreground)
+    Start {
+        /// Run spacesd attached to the current terminal
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Ensure spacesd is running (no-op if already healthy)
+    Ensure,
+    /// Stop the running spacesd daemon via SIGTERM
+    Stop,
+    /// Restart the spacesd daemon
+    Restart,
+    /// Show spacesd daemon status
+    Status,
+    /// Print recent lines from spacesd.log
+    Logs {
+        /// Number of trailing lines to print
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+}
+
+pub async fn run(spaces_dir_override: Option<&Path>, args: DaemonArgs, json: bool) -> Result<()> {
+    let spaces_dir = resolve_spaces_dir(spaces_dir_override);
+    match args.subcommand {
+        DaemonCommand::Start { foreground } => {
+            start_daemon(&spaces_dir, foreground, false, json).await
+        }
+        DaemonCommand::Ensure => start_daemon(&spaces_dir, false, true, json).await,
+        DaemonCommand::Stop => stop_daemon(&spaces_dir, json).await,
+        DaemonCommand::Restart => {
+            let _ = stop_daemon(&spaces_dir, false).await;
+            start_daemon(&spaces_dir, false, false, json).await
+        }
+        DaemonCommand::Status => status_daemon(&spaces_dir, json).await,
+        DaemonCommand::Logs { lines } => show_logs(&spaces_dir, lines),
+    }
+}
+
+async fn is_daemon_healthy(spaces_dir: &Path) -> Option<DaemonPingResult> {
+    let ep = load_endpoint(spaces_dir).ok()?;
+    let client = RpcClient::connect(&ep).await.ok()?;
+    client
+        .call::<_, DaemonPingResult>(rpc_methods::DAEMON_PING, ())
+        .await
+        .ok()
+        .filter(|r| r.ok)
+}
+
+/// Locates `packages/spacesd/src/index.ts` relative to `$SPACESD_ENTRY`, the
+/// current executable's ancestor repo root, or the current working directory.
+pub fn resolve_spacesd_entry() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("SPACESD_ENTRY") {
+        let p = PathBuf::from(override_path.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(Path::to_path_buf);
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(Path::to_path_buf);
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+
+    for root in roots {
+        let candidate = root.join("packages/spacesd/src/index.ts");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_bun_bin() -> Option<PathBuf> {
+    if let Ok(bun) = std::env::var("BUN_BIN") {
+        let p = PathBuf::from(bun.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("bun");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = PathBuf::from(home).join(".bun/bin/bun");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn start_daemon(
+    spaces_dir: &Path,
+    foreground: bool,
+    quiet_if_running: bool,
+    json: bool,
+) -> Result<()> {
+    if let Some(ping) = is_daemon_healthy(spaces_dir).await {
+        if !quiet_if_running {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_running",
+                        "boot_id": ping.boot_id,
+                    }))?
+                );
+            } else {
+                println!("spacesd already running (boot_id={})", ping.boot_id);
+            }
+        }
+        return Ok(());
+    }
+
+    let bun = resolve_bun_bin()
+        .context("could not find `bun` binary on PATH or ~/.bun/bin/bun (set BUN_BIN)")?;
+    let entry = resolve_spacesd_entry()
+        .context("could not locate packages/spacesd/src/index.ts (set SPACESD_ENTRY)")?;
+
+    fs::create_dir_all(spaces_dir)
+        .with_context(|| format!("failed to create {}", spaces_dir.display()))?;
+
+    if foreground {
+        let status = Command::new(&bun)
+            .arg("run")
+            .arg(&entry)
+            .env("SPACES_DIR", spaces_dir)
+            .status()
+            .context("failed to run spacesd in foreground")?;
+        if !status.success() {
+            bail!("spacesd exited with status {status}");
+        }
+        return Ok(());
+    }
+
+    let log_path = spaces_dir.join("spacesd.log");
+    let log_out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open {}", log_path.display()))?;
+    let log_err = log_out.try_clone()?;
+
+    let child = Command::new(&bun)
+        .arg("run")
+        .arg(&entry)
+        .env("SPACES_DIR", spaces_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .context("failed to spawn spacesd")?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(ping) = is_daemon_healthy(spaces_dir).await {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "started",
+                        "pid": child.id(),
+                        "boot_id": ping.boot_id,
+                        "log": log_path,
+                    }))?
+                );
+            } else if !quiet_if_running {
+                println!(
+                    "started spacesd (pid={}, boot_id={})",
+                    child.id(),
+                    ping.boot_id
+                );
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    bail!(
+        "spacesd did not become ready within 5s (see {})",
+        log_path.display()
+    );
+}
+
+async fn stop_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
+    let ep = match load_endpoint(spaces_dir) {
+        Ok(ep) => ep,
+        Err(_) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "status": "not_running" }))?
+                );
+            } else {
+                println!("spacesd is not running");
+            }
+            return Ok(());
+        }
+    };
+
+    let pid = Pid::from_raw(ep.pid as i32);
+    let _ = kill(pid, Signal::SIGTERM);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if is_daemon_healthy(spaces_dir).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "stopped",
+                "pid": ep.pid,
+            }))?
+        );
+    } else {
+        println!("stopped spacesd (pid={})", ep.pid);
+    }
+    Ok(())
+}
+
+async fn status_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
+    let ep = match load_endpoint(spaces_dir) {
+        Ok(ep) => ep,
+        Err(_) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "running": false }))?
+                );
+            } else {
+                println!("spacesd: stopped");
+            }
+            return Ok(());
+        }
+    };
+
+    let client = match RpcClient::connect(&ep).await {
+        Ok(c) => c,
+        Err(_) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "running": false }))?
+                );
+            } else {
+                println!("spacesd: stopped (stale endpoint)");
+            }
+            return Ok(());
+        }
+    };
+
+    let res: DaemonStatusResult = client
+        .call(rpc_methods::DAEMON_STATUS, ())
+        .await
+        .context("daemon.status RPC failed")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!("spacesd: running");
+        println!("boot_id: {}", res.boot_id);
+        println!("pid: {}", res.pid);
+        println!("uptime_ms: {}", res.uptime_ms);
+        println!("active_threads: {}", res.active_threads);
+        println!("active_ptys: {}", res.active_ptys);
+        println!("connected_clients: {}", res.connected_clients);
+    }
+    Ok(())
+}
+
+fn show_logs(spaces_dir: &Path, lines: usize) -> Result<()> {
+    let log_path = spaces_dir.join("spacesd.log");
+    let raw = fs::read_to_string(&log_path)
+        .with_context(|| format!("failed to read {}", log_path.display()))?;
+    let all: Vec<&str> = raw.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    for line in &all[start..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn show_logs_prints_tail_without_panic() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spaces-daemon-log-test-{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("spacesd.log"), "l1\nl2\nl3\nl4\n").unwrap();
+        show_logs(&dir, 2).expect("show_logs");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_and_stop_handle_missing_endpoint_cleanly() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spaces-daemon-empty-{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        status_daemon(&dir, false).await.expect("status");
+        stop_daemon(&dir, true).await.expect("stop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

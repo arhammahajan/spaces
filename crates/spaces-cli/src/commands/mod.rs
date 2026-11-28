@@ -1,13 +1,17 @@
 pub mod agent;
 pub mod attach;
+pub mod daemon;
 pub mod doctor;
 pub mod handoff;
+pub mod hooks;
 pub mod ls;
 pub mod next;
 pub mod panes;
 pub mod prompt;
+pub mod resurrect;
 pub mod search;
 pub mod shell_init;
+pub mod shim;
 pub mod space;
 pub mod spawn;
 pub mod status;

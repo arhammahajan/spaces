@@ -12,12 +12,16 @@ use spaces_types::rpc::rpc_methods;
 
 use crate::commands::agent::AgentArgs;
 use crate::commands::attach::AttachArgs;
+use crate::commands::daemon::DaemonArgs;
 use crate::commands::handoff::HandoffArgs;
+use crate::commands::hooks::SpaceHooksArgs;
 use crate::commands::ls::LsArgs;
 use crate::commands::panes::PanesArgs;
 use crate::commands::prompt::{PromptArgs, ReadArgs};
+use crate::commands::resurrect::ResurrectArgs;
 use crate::commands::search::SearchArgs;
 use crate::commands::shell_init::ShellInitArgs;
+use crate::commands::shim::ShimArgs;
 use crate::commands::space::SpaceArgs;
 use crate::commands::spawn::SpawnArgs;
 use crate::commands::status::StatusArgs;
@@ -79,6 +83,10 @@ pub enum Command {
     Read(ReadArgs),
     /// Check tmux, spacesd daemon, server, and session health
     Doctor,
+    /// Manage the spacesd background daemon (start, ensure, stop, restart, status, logs)
+    Daemon(DaemonArgs),
+    /// Save, restore, and list persisted space snapshots
+    Resurrect(ResurrectArgs),
     /// Print an idempotent interactive shell hook for zsh, bash, or fish
     #[command(name = "shell-init")]
     ShellInit(ShellInitArgs),
@@ -100,6 +108,12 @@ pub enum Command {
     Worktrees,
     /// Shorthand for `spaces tui --view usage`
     Usage,
+    /// Internal pane-side launcher wrapper invoked by spacesd
+    #[command(name = "__shim", hide = true)]
+    Shim(ShimArgs),
+    /// Internal hook/outcome emitter invoked by agent hooks and shell-init
+    #[command(name = "__space-hooks", hide = true)]
+    SpaceHooks(SpaceHooksArgs),
     /// Internal PTY host process spawned by spacesd
     #[command(name = "__pty-host", hide = true)]
     PtyHost,
@@ -114,6 +128,13 @@ async fn main() -> Result<()> {
 async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         Command::PtyHost => return spaces_pty::run_host(cli.spaces_dir).await,
+        Command::Shim(args) => return commands::shim::run(cli.spaces_dir.as_deref(), args).await,
+        Command::SpaceHooks(args) => {
+            return commands::hooks::run(cli.spaces_dir.as_deref(), args).await;
+        }
+        Command::Daemon(args) => {
+            return commands::daemon::run(cli.spaces_dir.as_deref(), args, cli.json).await;
+        }
         Command::Doctor => {
             return commands::doctor::run(cli.spaces_dir.as_deref(), cli.json).await;
         }
@@ -200,7 +221,11 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Command::Agent(args) => commands::agent::run(client, args).await,
         Command::Prompt(args) => commands::prompt::run_prompt(client, args).await,
         Command::Read(args) => commands::prompt::run_read(client, args).await,
+        Command::Resurrect(args) => commands::resurrect::run(client, args, cli.json).await,
         Command::PtyHost
+        | Command::Shim(_)
+        | Command::SpaceHooks(_)
+        | Command::Daemon(_)
         | Command::Doctor
         | Command::ShellInit(_)
         | Command::Tui(_)
@@ -475,6 +500,25 @@ mod tests {
             ])
             .is_ok()
         );
+        assert!(Cli::try_parse_from(["spaces", "daemon", "ensure"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "daemon", "logs", "-n", "25"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "resurrect", "autosave", "--force"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "resurrect", "auto-restore"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "resurrect", "restore", "dev"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "spaces",
+                "__shim",
+                "--profile",
+                "work",
+                "claude",
+                "claude",
+                "--resume",
+                "abc"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["spaces", "__space-hooks", "--record-outcome", "{}"]).is_ok());
     }
 
     #[test]

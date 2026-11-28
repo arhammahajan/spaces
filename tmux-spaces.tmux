@@ -137,22 +137,19 @@ case "$right$left" in
 	*) tmux set-option -gqa status-right " #($BIN status-bar)" ;;
 esac
 
-# Persist running spaces on detach and auto-restore on fresh tmux server start via spacesd.
-SPACES_DIR_RESOLVED="${SPACES_DIR:-$HOME/.spaces}"
-SPACESD_CLI="$CURRENT_DIR/packages/spacesd/src/client/cli.ts"
-BUN_BIN="$(command -v bun 2>/dev/null || ([ -x "$HOME/.bun/bin/bun" ] && printf '%s' "$HOME/.bun/bin/bun") || true)"
-if [ -n "$BUN_BIN" ] && [ -f "$SPACESD_CLI" ]; then
-	AUTOSAVE_CMD="if [ -S \"$SPACES_DIR_RESOLVED/daemon.sock\" ]; then \"$BUN_BIN\" run \"$SPACESD_CLI\" resurrect autosave --force; fi"
-	AUTORESTORE_CMD="if [ -S \"$SPACES_DIR_RESOLVED/daemon.sock\" ]; then \"$BUN_BIN\" run \"$SPACESD_CLI\" resurrect auto-restore; fi"
+# Ensure spacesd is running in the background and persist/restore spaces via `spaces resurrect`.
+"$BIN" daemon ensure >/dev/null 2>&1 || true
 
-	tmux set-hook -g "client-detached[90]" "run-shell -b '$AUTOSAVE_CMD'" 2>/dev/null || true
+AUTOSAVE_CMD="\"$BIN\" resurrect autosave --force"
+AUTORESTORE_CMD="\"$BIN\" resurrect auto-restore"
 
-	AUTO_RESTORE="$(get_tmux_option "@spaces-auto-restore" "on")"
-	if [ "$AUTO_RESTORE" = "on" ] || [ "$AUTO_RESTORE" = "1" ] || [ "$AUTO_RESTORE" = "true" ]; then
-		RESTORED_STATE="$(tmux show-option -gqv "@spaces_restored" 2>/dev/null || true)"
-		if [ -z "$RESTORED_STATE" ]; then
-			tmux set-option -gq "@spaces_restored" "pending" 2>/dev/null || true
-			tmux run-shell -b "$AUTORESTORE_CMD" 2>/dev/null || true
-		fi
+tmux set-hook -g "client-detached[90]" "run-shell -b '$AUTOSAVE_CMD'" 2>/dev/null || true
+
+AUTO_RESTORE="$(get_tmux_option "@spaces-auto-restore" "on")"
+if [ "$AUTO_RESTORE" = "on" ] || [ "$AUTO_RESTORE" = "1" ] || [ "$AUTO_RESTORE" = "true" ]; then
+	RESTORED_STATE="$(tmux show-option -gqv "@spaces_restored" 2>/dev/null || true)"
+	if [ -z "$RESTORED_STATE" ]; then
+		tmux set-option -gq "@spaces_restored" "pending" 2>/dev/null || true
+		tmux run-shell -b "$AUTORESTORE_CMD" 2>/dev/null || true
 	fi
 fi
