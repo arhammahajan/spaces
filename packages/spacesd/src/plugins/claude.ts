@@ -1,6 +1,7 @@
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -8,9 +9,24 @@ import {
   statSync,
 } from "node:fs";
 import * as path from "node:path";
-import { SPACES_CONFIG_DIR_NAME, type TurnUsage } from "@spaces/types";
+import {
+  SPACES_CONFIG_DIR_NAME,
+  type ResetCredits,
+  type TokenUsage,
+  type TurnUsage,
+  type UsageLimitWindow,
+} from "@spaces/types";
 import { ClaudeHeadlessExecutor } from "../executors/claude";
 import type { VendorSessionLookup } from "../resurrect/capture";
+import {
+  isSafeRegularFile,
+  resolveProfileEnv,
+  resolveProfileHome,
+  safeLimitFetch,
+  sanitizeAndRedact,
+  scanJsonlFileIncremental,
+  sha256Fingerprint,
+} from "../telemetry/helpers";
 import { parseJsonOrJsonlLog } from "./helpers/json-store";
 import {
   defaultSpacesDir,
@@ -33,10 +49,27 @@ import type {
   InteractiveLaunchSpec,
   ParsedDiskTurn,
   ParsedLogMessage,
+  ProviderUsageLimits,
+  QuotaQuery,
+  SessionMetrics,
+  SessionTelemetryQuery,
   StopAndFlushOptions,
+  UsageRecordInput,
+  UsageScanOptions,
 } from "./types";
 
 const MAX_DERIVED_TITLE_LEN = 120;
+const CLAUDE_SYNTHETIC_MODEL = "<synthetic>";
+const CLAUDE_TELEMETRY_MAX_HISTORY = 64;
+const CLAUDE_TIER2_MAX_FILES = 32;
+const CLAUDE_TIER2_DEFAULT_LIMIT = 2_500_000;
+const CLAUDE_TIER2_BLOCK_HOURS = 5;
+const CLAUDE_SESSION_WINDOW_MINS = 300;
+const CLAUDE_WEEKLY_WINDOW_MINS = 10080;
+const CLAUDE_USAGE_API_URL =
+  "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
+const CLAUDE_GRANT_ID_RE = /^[a-z0-9_-]{1,40}$/;
+const CLAUDE_NON_ALNUM_RE = /[^a-z0-9]+/g;
 
 const BOILERPLATE_USER_PREFIXES = [
   "<local-command-caveat>",
@@ -1228,4 +1261,1147 @@ export class ClaudePlugin implements HarnessPlugin {
   parseLog(sourcePath: string): ParsedLogMessage[] {
     return parseJsonOrJsonlLog(sourcePath);
   }
+
+  private readonly telemetryCache = new Map<string, ClaudeTranscriptCacheEntry>();
+
+  readUsage(opts: UsageScanOptions): UsageRecordInput[] {
+    if (opts.signal?.aborted) return [];
+    const homeDir = opts.homeDir.trim();
+    if (!homeDir) return [];
+
+    const roots = new Set<string>([path.join(homeDir, ".claude", "projects")]);
+    const envConfigDir = (
+      opts.env?.CLAUDE_CONFIG_DIR ??
+      (opts.isRealHome ? process.env.CLAUDE_CONFIG_DIR : undefined) ??
+      ""
+    ).trim();
+    if (envConfigDir) {
+      roots.add(path.join(expandClaudeHomePath(envConfigDir, homeDir), "projects"));
+    }
+    if (!opts.isRealHome && isDirectory(path.join(homeDir, "projects"))) {
+      roots.add(path.join(homeDir, "projects"));
+    }
+
+    const seenDedupe = new Set<string>();
+    const all: UsageRecordInput[] = [];
+
+    for (const root of roots) {
+      if (opts.signal?.aborted) break;
+      if (!isDirectory(root)) continue;
+      const files: string[] = [];
+      walkClaudeJsonlFiles(root, files, opts.signal);
+      for (const filePath of files) {
+        if (opts.signal?.aborted) break;
+        const fileStem = path.basename(filePath, path.extname(filePath));
+        const scanned = scanJsonlFileIncremental<Record<string, never>>({
+          filePath,
+          provider: "claude",
+          sinceMs: opts.sinceMs,
+          cache: opts.cache,
+          initialState: () => ({}),
+          parseLine: (line, _state, emit) => {
+            if (!line.includes('"usage"')) return false;
+            const rec = parseClaudeUsageLine(line, filePath, fileStem, opts.profile);
+            if (rec) emit(rec);
+            return false;
+          },
+        });
+
+        for (const rec of scanned) {
+          if (opts.sinceMs && rec.tsMs < opts.sinceMs) continue;
+          if (rec.dedupeKey) {
+            if (seenDedupe.has(rec.dedupeKey)) continue;
+            seenDedupe.add(rec.dedupeKey);
+          }
+          all.push(opts.profile && !rec.profile ? { ...rec, profile: opts.profile } : rec);
+        }
+      }
+    }
+
+    return all;
+  }
+
+  readSessionTelemetry(q: SessionTelemetryQuery): SessionMetrics | null {
+    if (q.signal?.aborted) return null;
+    const homeDir = q.homeDir.trim() || realHomeDir(this.homeDir);
+
+    const located = locateClaudeTranscript(q, homeDir);
+    if (!located.transcriptPath || !isSafeRegularFile(located.transcriptPath)) {
+      return null;
+    }
+
+    const entry = updateClaudeTelemetryCache(
+      this.telemetryCache,
+      located.transcriptPath,
+      located.configRoot,
+    );
+    if (!entry) return null;
+
+    const cwd = located.cwd || q.cwd;
+    const sessionId =
+      located.sessionId || path.basename(located.transcriptPath, path.extname(located.transcriptPath));
+    const configuredModel = readClaudeConfiguredModel(cwd, entry.configRoot, homeDir);
+    const effort = readClaudeEffortLevel(cwd, entry.configRoot, homeDir);
+    const contextWindow = claudeContextWindowForModel(
+      entry.model,
+      configuredModel,
+      entry.maxContextTokens,
+    );
+    const projectDir = path.dirname(located.transcriptPath);
+    const { files: memoryFiles, lines: memoryLines } = readClaudeMemoryStatus(
+      path.join(projectDir, "memory"),
+    );
+
+    return {
+      sessionId,
+      ...(entry.model ? { model: entry.model } : {}),
+      ...(configuredModel ? { configuredModel } : {}),
+      ...(effort ? { effort } : {}),
+      ...(entry.summary ? { summary: entry.summary } : {}),
+      ...(entry.currentTask ? { currentTask: entry.currentTask } : {}),
+      usage: { ...entry.usage },
+      contextTokens: entry.lastContextTokens,
+      contextWindow,
+      turnCount: entry.turnCount,
+      compactions: entry.compactionCount,
+      memoryFiles,
+      memoryLines,
+      tokenHistory: entry.tokenHistory.slice(),
+      contextHistory: entry.contextHistory.slice(),
+    };
+  }
+
+  async readQuota(q: QuotaQuery): Promise<ProviderUsageLimits | null> {
+    const nowMs = Date.now();
+    const homeDir = resolveProfileHome(q);
+    const configDir =
+      resolveProfileEnv(q, "CLAUDE_CONFIG_DIR") ||
+      (homeDir ? path.join(homeDir, ".claude") : "");
+
+    const unavailable = (
+      reason: "unsupported" | "missing_credentials" | "probe_failed" | "rate_limited",
+      message: string,
+    ): ProviderUsageLimits => ({
+      provider: "claude",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      source: "api",
+      observedAtMs: nowMs,
+      windows: [],
+      unavailable: { reason, message },
+    });
+
+    if (!configDir) {
+      return unavailable("unsupported", "Claude configuration directory not found.");
+    }
+
+    const creds = readJsonRecord(path.join(configDir, ".credentials.json"));
+    let acctCfg = readJsonRecord(path.join(configDir, ".claude.json"));
+    if ((!acctCfg || !isRecord(acctCfg.oauthAccount)) && q.isDefault && homeDir) {
+      acctCfg = readJsonRecord(path.join(homeDir, ".claude.json"));
+    }
+
+    const oauth = creds && isRecord(creds.claudeAiOauth) ? creds.claudeAiOauth : undefined;
+    const acct = acctCfg && isRecord(acctCfg.oauthAccount) ? acctCfg.oauthAccount : undefined;
+
+    const accessToken = strField(oauth, "accessToken");
+    let plan = strField(oauth, "subscriptionType");
+    const email = strField(acct, "emailAddress");
+    if (!plan) {
+      plan = strField(acct, "billingType");
+    }
+
+    if (q.mode !== "localOnly" && accessToken) {
+      let resp;
+      try {
+        resp = await safeLimitFetch(CLAUDE_USAGE_API_URL, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-cli/2.1.0 (external, cli)",
+          },
+          fetchFn: q.fetchFn,
+          signal: q.signal,
+        });
+      } catch {
+        return unavailable("probe_failed", "Could not read Claude usage limits.");
+      }
+
+      if (resp.status === 429) {
+        return unavailable("rate_limited", "Claude usage endpoint rate limited.");
+      }
+      if (!resp.ok) {
+        return unavailable("probe_failed", `Claude usage endpoint returned HTTP ${resp.status}.`);
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(resp.bodyText);
+      } catch {
+        return unavailable("probe_failed", "Could not decode Claude usage response.");
+      }
+      if (!isRecord(payload)) {
+        return unavailable("probe_failed", "Could not decode Claude usage response.");
+      }
+
+      const windows = parseClaudeUsageWindows(payload);
+      const resetCredits = parseClaudeCedarEmber(payload.cedar_ember, nowMs);
+
+      return {
+        provider: "claude",
+        profile: q.profile,
+        ...(q.displayName ? { displayName: q.displayName } : {}),
+        ...(email ? { email } : {}),
+        ...(plan ? { plan } : {}),
+        source: "api",
+        observedAtMs: nowMs,
+        credentialFingerprint: sha256Fingerprint("claude", accessToken),
+        windows,
+        ...(resetCredits ? { resetCredits } : {}),
+      };
+    }
+
+    // Local fallback: {spaces,abtop}-rate-limits.json, then Tier-2 5h local JSONL estimator.
+    const localLimits = readClaudeLocalRateLimits(configDir, q, email, plan, nowMs);
+    if (localLimits) {
+      return localLimits;
+    }
+
+    const estimated = estimateClaudeTier2Quota(configDir, q, email, plan, nowMs);
+    if (estimated) {
+      return estimated;
+    }
+
+    if (q.mode === "localOnly") {
+      return null;
+    }
+
+    return unavailable("unsupported", "Claude OAuth credentials not found.");
+  }
+
+  normalizeQuotaWindows(windows: UsageLimitWindow[]): UsageLimitWindow[] {
+    const sevenDay = windows.find((w) => w.id === "seven_day");
+    if (!sevenDay || sevenDay.used_percent < 100) {
+      return windows;
+    }
+    return windows.map((w) => {
+      if (w.kind !== "session") return w;
+      return {
+        ...w,
+        used_percent: 100,
+        ...(sevenDay.resets_at_ms !== undefined ? { resets_at_ms: sevenDay.resets_at_ms } : {}),
+      };
+    });
+  }
+}
+
+interface ClaudeTranscriptCacheEntry {
+  dev: bigint;
+  ino: bigint;
+  offset: number;
+  usage: TokenUsage;
+  lastContextTokens: number;
+  maxContextTokens: number;
+  prevContextTokens: number;
+  prevCacheRead: number;
+  compactionCount: number;
+  turnCount: number;
+  tokenHistory: number[];
+  contextHistory: number[];
+  model: string;
+  summary: string;
+  currentTask: string;
+  configRoot: string;
+}
+
+function expandClaudeHomePath(raw: string, homeDir: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/")) return path.join(homeDir, trimmed.slice(2));
+  return trimmed;
+}
+
+function claudeNonNegInt(val: unknown): number {
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) return 0;
+  return Math.trunc(val);
+}
+
+function clampPercent(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  if (val < 0) return 0;
+  if (val > 100) return 100;
+  return val;
+}
+
+function appendCappedNum(arr: number[], value: number, maxLen: number): void {
+  arr.push(value);
+  if (arr.length > maxLen) {
+    arr.splice(0, arr.length - maxLen);
+  }
+}
+
+function walkClaudeJsonlFiles(
+  dir: string,
+  out: string[],
+  signal?: AbortSignal,
+  depth = 0,
+): void {
+  if (depth > 8 || signal?.aborted) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (signal?.aborted) return;
+    if (entry.isSymbolicLink()) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkClaudeJsonlFiles(full, out, signal, depth + 1);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")) {
+      out.push(full);
+    }
+  }
+}
+
+function parseClaudeUsageLine(
+  line: string,
+  filePath: string,
+  fallbackSessionId: string,
+  profile?: string,
+): UsageRecordInput | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw) || raw.type !== "assistant") return null;
+  const msg = isRecord(raw.message) ? raw.message : undefined;
+  const u = msg && isRecord(msg.usage) ? msg.usage : undefined;
+  if (!msg || !u) return null;
+
+  const model = strField(msg, "model");
+  if (model === CLAUDE_SYNTHETIC_MODEL) return null;
+
+  const tsMs = parseTimestampMs(raw.timestamp);
+  if (!tsMs || tsMs <= 0) return null;
+
+  const uncachedInput = claudeNonNegInt(u.input_tokens);
+  const cachedInput = claudeNonNegInt(u.cache_read_input_tokens);
+  const cacheCreation = claudeNonNegInt(u.cache_creation_input_tokens);
+  const outputTokens = claudeNonNegInt(u.output_tokens);
+  const hasTokens = uncachedInput + cachedInput + cacheCreation + outputTokens > 0;
+
+  if (!model && !hasTokens) return null;
+
+  const rawCost = finiteNumber(raw.costUSD);
+  const reportedCostUsd = rawCost !== undefined && rawCost >= 0 ? rawCost : undefined;
+  if (!hasTokens && reportedCostUsd === undefined) return null;
+
+  const speed = strField(u, "speed") === "fast" ? "fast" : "standard";
+
+  const msgId = strField(msg, "id");
+  const reqId = strField(raw, "requestId");
+  const dedupeKey = msgId && reqId ? `claude:${msgId}:${reqId}` : undefined;
+
+  const sessionId = strField(raw, "sessionId") || fallbackSessionId;
+  const cwd = strField(raw, "cwd");
+  const tools = extractClaudeToolNames(msg.content);
+
+  return {
+    filePath,
+    ...(dedupeKey ? { dedupeKey } : {}),
+    provider: "claude",
+    ...(profile ? { profile } : {}),
+    sessionId,
+    ...(cwd ? { cwd } : {}),
+    model,
+    speed,
+    tsMs,
+    uncachedInput,
+    cachedInput,
+    cacheCreation,
+    outputTokens,
+    reasoningTokens: 0,
+    ...(reportedCostUsd !== undefined ? { reportedCostUsd } : {}),
+    ...(tools.length > 0 ? { tools } : {}),
+  };
+}
+
+function extractClaudeToolNames(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  const tools: string[] = [];
+  for (const item of content) {
+    if (!isRecord(item)) continue;
+    if (strField(item, "type") === "tool_use") {
+      const name = strField(item, "name");
+      if (name) tools.push(name);
+    }
+  }
+  return tools;
+}
+
+function readJsonRecord(filePath: string): Record<string, unknown> | null {
+  if (!isSafeRegularFile(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function updateClaudeTelemetryCache(
+  cache: Map<string, ClaudeTranscriptCacheEntry>,
+  filePath: string,
+  configRoot: string,
+): ClaudeTranscriptCacheEntry | null {
+  let st;
+  try {
+    st = lstatSync(filePath, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return null;
+
+  const size = Number(st.size);
+  let entry = cache.get(filePath);
+  if (!entry || entry.dev !== st.dev || entry.ino !== st.ino || size < entry.offset) {
+    entry = {
+      dev: st.dev,
+      ino: st.ino,
+      offset: 0,
+      usage: emptyUsage(),
+      lastContextTokens: 0,
+      maxContextTokens: 0,
+      prevContextTokens: 0,
+      prevCacheRead: 0,
+      compactionCount: 0,
+      turnCount: 0,
+      tokenHistory: [],
+      contextHistory: [],
+      model: "",
+      summary: "",
+      currentTask: "",
+      configRoot,
+    };
+    cache.set(filePath, entry);
+  }
+  if (configRoot) entry.configRoot = configRoot;
+  if (size === entry.offset) return entry;
+
+  const chunk = readBytesSlice(filePath, entry.offset, size - entry.offset);
+  const text = chunk.toString("utf8");
+  const endsWithNewline = text.endsWith("\n");
+  const lines = text.split("\n");
+  let consumedBytes = entry.offset;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const isLast = i === lines.length - 1;
+    if (isLast && !endsWithNewline) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) break;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        break;
+      }
+      if (isRecord(parsed)) {
+        parseClaudeTelemetryLine(parsed, entry);
+      }
+      consumedBytes += Buffer.byteLength(rawLine, "utf8");
+      break;
+    }
+
+    const lineBytes = Buffer.byteLength(rawLine, "utf8") + (isLast ? 0 : 1);
+    const trimmed = rawLine.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (isRecord(parsed)) {
+          parseClaudeTelemetryLine(parsed, entry);
+        }
+      } catch {
+        // Ignore malformed complete line.
+      }
+    }
+    consumedBytes += lineBytes;
+  }
+
+  entry.offset = consumedBytes;
+  return entry;
+}
+
+function parseClaudeTelemetryLine(
+  val: Record<string, unknown>,
+  entry: ClaudeTranscriptCacheEntry,
+): void {
+  const typ = strField(val, "type");
+  if (typ === "summary") {
+    const sum = sanitizeAndRedact(strField(val, "summary"), 160);
+    if (sum) entry.summary = sum;
+    return;
+  }
+
+  if (typ === "assistant") {
+    entry.turnCount += 1;
+    entry.currentTask = "";
+    const msg = isRecord(val.message) ? val.message : undefined;
+    if (!msg) return;
+    const m = strField(msg, "model");
+    if (m) entry.model = m;
+
+    const u = isRecord(msg.usage) ? msg.usage : undefined;
+    if (u) {
+      const inp = claudeNonNegInt(u.input_tokens);
+      const out = claudeNonNegInt(u.output_tokens);
+      const cr = claudeNonNegInt(u.cache_read_input_tokens);
+      const cc = claudeNonNegInt(u.cache_creation_input_tokens);
+
+      entry.usage.input_tokens += inp;
+      entry.usage.output_tokens += out;
+      entry.usage.cache_read_tokens += cr;
+      entry.usage.cache_write_tokens += cc;
+
+      const curCtx = cr === 0 && cc > 0 ? inp + cc : inp + cr;
+      if (
+        entry.prevContextTokens > 0 &&
+        curCtx < entry.prevContextTokens * 0.7 &&
+        entry.prevCacheRead > 1000 &&
+        cr < entry.prevCacheRead / 5
+      ) {
+        entry.compactionCount += 1;
+      }
+
+      entry.lastContextTokens = curCtx;
+      if (curCtx > entry.maxContextTokens) {
+        entry.maxContextTokens = curCtx;
+      }
+      entry.prevContextTokens = curCtx;
+      entry.prevCacheRead = cr;
+
+      appendCappedNum(entry.tokenHistory, inp + out + cr + cc, CLAUDE_TELEMETRY_MAX_HISTORY);
+      appendCappedNum(entry.contextHistory, curCtx, CLAUDE_TELEMETRY_MAX_HISTORY);
+    }
+
+    if (Array.isArray(msg.content)) {
+      for (const item of msg.content) {
+        if (!isRecord(item) || strField(item, "type") !== "tool_use") continue;
+        const toolName = strField(item, "name") || "?";
+        const inputObj = isRecord(item.input) ? item.input : undefined;
+        const arg =
+          strField(inputObj, "file_path") ||
+          strField(inputObj, "command").split("\n")[0] ||
+          strField(inputObj, "pattern");
+        const task = arg ? `${toolName} ${arg}` : toolName;
+        entry.currentTask = sanitizeAndRedact(task, 120);
+      }
+    }
+    return;
+  }
+
+  if (typ === "user") {
+    if (val.isMeta === true) return;
+    const msg = isRecord(val.message) ? val.message : undefined;
+    if (!msg) return;
+    if (Array.isArray(msg.content) && msg.content.length > 0) {
+      const allToolResults = msg.content.every(
+        (item) => isRecord(item) && strField(item, "type") === "tool_result",
+      );
+      if (allToolResults) return;
+    }
+    const text = extractTextFromContent(msg.content);
+    if (!text || isBoilerplateUserMessage(text)) return;
+    const cleaned = sanitizeAndRedact(text, 120);
+    if (!cleaned) return;
+    if (!entry.summary) entry.summary = cleaned;
+    entry.currentTask = cleaned;
+  }
+}
+
+function locateClaudeTranscript(
+  q: SessionTelemetryQuery,
+  homeDir: string,
+): { transcriptPath: string; sessionId: string; cwd: string; configRoot: string } {
+  // 1. Check openFiles for *.jsonl under a .claude*/projects/ directory (excluding /subagents/).
+  for (const f of q.openFiles) {
+    const slashed = f.replace(/\\/g, "/");
+    if (!slashed.endsWith(".jsonl")) continue;
+    const idx = slashed.indexOf("/projects/");
+    if (idx < 0) continue;
+    if (slashed.slice(idx).includes("/subagents/")) continue;
+    const baseRoot = slashed.slice(0, idx);
+    const baseName = path.basename(baseRoot);
+    if (baseName !== ".claude" && !baseName.startsWith(".claude-")) continue;
+    if (isSafeRegularFile(f)) {
+      return {
+        transcriptPath: f,
+        sessionId: path.basename(f, ".jsonl"),
+        cwd: q.cwd,
+        configRoot: baseRoot,
+      };
+    }
+  }
+
+  const configDirs = collectClaudeTelemetryConfigDirs(q.configRoots, homeDir);
+
+  // 2. Check <configDir>/sessions/<pid>.json.
+  const candidatePids: number[] = [];
+  if (q.agentPid > 0) candidatePids.push(q.agentPid);
+  if (q.pid > 0 && q.pid !== q.agentPid) candidatePids.push(q.pid);
+  for (const pid of candidatePids) {
+    for (const cfgDir of configDirs) {
+      const sfPath = path.join(cfgDir, "sessions", `${pid}.json`);
+      const sf = readJsonRecord(sfPath);
+      if (!sf) continue;
+      const origSid = strField(sf, "sessionId");
+      if (!origSid) continue;
+      const sfCwd = strField(sf, "cwd");
+      const startedAt = finiteNumber(sf.startedAt) ?? 0;
+      const projDir = resolveClaudeTelemetryProjectDir(
+        path.join(cfgDir, "projects"),
+        sfCwd,
+        origSid,
+      );
+      if (!projDir) continue;
+      const sid = findClaudeLiveSessionId(projDir, startedAt) || origSid;
+      const tp = path.join(projDir, `${sid}.jsonl`);
+      if (isSafeRegularFile(tp)) {
+        return { transcriptPath: tp, sessionId: sid, cwd: sfCwd || q.cwd, configRoot: cfgDir };
+      }
+    }
+  }
+
+  // 3. Fallback: q.sessionId across config dirs.
+  const qSid = (q.sessionId ?? "").trim();
+  if (qSid) {
+    for (const cfgDir of configDirs) {
+      const projDir = resolveClaudeTelemetryProjectDir(
+        path.join(cfgDir, "projects"),
+        q.cwd,
+        qSid,
+      );
+      if (!projDir) continue;
+      const tp = path.join(projDir, `${qSid}.jsonl`);
+      if (isSafeRegularFile(tp)) {
+        return { transcriptPath: tp, sessionId: qSid, cwd: q.cwd, configRoot: cfgDir };
+      }
+    }
+  }
+
+  // 4. Fallback: newest non-symlink .jsonl in encoded q.cwd project dir.
+  const cwdClean = q.cwd.trim();
+  if (cwdClean) {
+    const slugs = dedupeStrings([encodeClaudeProjectSlug(cwdClean), encodeClaudeCwdPath(cwdClean)]);
+    let bestPath = "";
+    let bestCfg = "";
+    let bestMtime = 0;
+    for (const cfgDir of configDirs) {
+      for (const slug of slugs) {
+        if (!slug) continue;
+        const projDir = path.join(cfgDir, "projects", slug);
+        if (!isDirectory(projDir)) continue;
+        let entries;
+        try {
+          entries = readdirSync(projDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const e of entries) {
+          if (e.isDirectory() || e.isSymbolicLink() || !e.name.endsWith(".jsonl")) continue;
+          const full = path.join(projDir, e.name);
+          if (!isSafeRegularFile(full)) continue;
+          try {
+            const mtime = statSync(full).mtimeMs;
+            if (mtime > bestMtime) {
+              bestMtime = mtime;
+              bestPath = full;
+              bestCfg = cfgDir;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    if (bestPath) {
+      return {
+        transcriptPath: bestPath,
+        sessionId: path.basename(bestPath, ".jsonl"),
+        cwd: cwdClean,
+        configRoot: bestCfg,
+      };
+    }
+  }
+
+  return { transcriptPath: "", sessionId: "", cwd: "", configRoot: "" };
+}
+
+function encodeClaudeCwdPath(cwd: string): string {
+  return cwd.replace(/[/\\:_.]/g, "-");
+}
+
+function collectClaudeTelemetryConfigDirs(extraRoots: readonly string[], homeDir: string): string[] {
+  const dirs: string[] = [];
+  const add = (dir: string) => {
+    const trimmed = dir.trim();
+    if (trimmed && isDirectory(trimmed)) dirs.push(path.resolve(trimmed));
+  };
+  for (const r of extraRoots) add(r);
+  if (process.env.CLAUDE_CONFIG_DIR) add(process.env.CLAUDE_CONFIG_DIR);
+  if (homeDir) {
+    add(path.join(homeDir, ".claude"));
+    try {
+      for (const e of readdirSync(homeDir, { withFileTypes: true })) {
+        if (e.isDirectory() && e.name.startsWith(".claude-")) {
+          add(path.join(homeDir, e.name));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return dedupeStrings(dirs);
+}
+
+function resolveClaudeTelemetryProjectDir(
+  projectsDir: string,
+  cwd: string,
+  originalSid: string,
+): string {
+  const jsonlName = `${originalSid}.jsonl`;
+  if (cwd) {
+    for (const slug of dedupeStrings([encodeClaudeProjectSlug(cwd), encodeClaudeCwdPath(cwd)])) {
+      if (!slug) continue;
+      const primary = path.join(projectsDir, slug);
+      if (originalSid && isSafeRegularFile(path.join(primary, jsonlName))) {
+        return primary;
+      }
+      if (!originalSid && isDirectory(primary)) {
+        return primary;
+      }
+    }
+  }
+  if (originalSid && isDirectory(projectsDir)) {
+    try {
+      for (const e of readdirSync(projectsDir, { withFileTypes: true })) {
+        if (e.isSymbolicLink() || !e.isDirectory()) continue;
+        const candDir = path.join(projectsDir, e.name);
+        if (isSafeRegularFile(path.join(candDir, jsonlName))) {
+          return candDir;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return "";
+}
+
+function findClaudeLiveSessionId(projectDir: string, startedAtMs: number): string {
+  let entries;
+  try {
+    entries = readdirSync(projectDir, { withFileTypes: true });
+  } catch {
+    return "";
+  }
+  const minMtime = startedAtMs > 5000 ? startedAtMs - 5000 : 0;
+  let bestSid = "";
+  let bestMtime = 0;
+  for (const e of entries) {
+    if (e.isDirectory() || e.isSymbolicLink() || !e.name.endsWith(".jsonl")) continue;
+    const full = path.join(projectDir, e.name);
+    if (!isSafeRegularFile(full)) continue;
+    try {
+      const mtime = statSync(full).mtimeMs;
+      if (minMtime > 0 && mtime < minMtime) continue;
+      if (mtime > bestMtime) {
+        bestMtime = mtime;
+        bestSid = e.name.slice(0, -".jsonl".length);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return bestSid;
+}
+
+function claudeSettingsCandidates(cwd: string, configRoot: string, homeDir: string): string[] {
+  const out: string[] = [];
+  if (cwd) {
+    out.push(path.join(cwd, ".claude", "settings.local.json"));
+    out.push(path.join(cwd, ".claude", "settings.json"));
+  }
+  if (configRoot) {
+    out.push(path.join(configRoot, "settings.local.json"));
+    out.push(path.join(configRoot, "settings.json"));
+  }
+  if (homeDir) {
+    out.push(path.join(homeDir, ".claude", "settings.local.json"));
+    out.push(path.join(homeDir, ".claude", "settings.json"));
+  }
+  return dedupeStrings(out.map((p) => path.resolve(p)));
+}
+
+function readClaudeConfiguredModel(cwd: string, configRoot: string, homeDir: string): string {
+  for (const p of claudeSettingsCandidates(cwd, configRoot, homeDir)) {
+    const doc = readJsonRecord(p);
+    const m = strField(doc ?? undefined, "model");
+    if (m) return m;
+  }
+  return (process.env.CLAUDE_CODE_MODEL ?? "").trim();
+}
+
+function readClaudeEffortLevel(cwd: string, configRoot: string, homeDir: string): string {
+  for (const p of claudeSettingsCandidates(cwd, configRoot, homeDir)) {
+    const doc = readJsonRecord(p);
+    const lvl = strField(doc ?? undefined, "effortLevel");
+    if (lvl) return lvl;
+  }
+  return (process.env.CLAUDE_CODE_EFFORT_LEVEL ?? "").trim();
+}
+
+function claudeContextWindowForModel(
+  model: string,
+  configuredModel: string,
+  maxObserved: number,
+): number {
+  const combined = `${model} ${configuredModel}`.toLowerCase();
+  if (combined.includes("[1m]") || combined.includes("1m") || maxObserved > 200_000) {
+    return 1_000_000;
+  }
+  return 200_000;
+}
+
+function readClaudeMemoryStatus(memoryDir: string): { files: number; lines: number } {
+  let files = 0;
+  let lines = 0;
+  try {
+    for (const e of readdirSync(memoryDir, { withFileTypes: true })) {
+      if (!e.isDirectory()) files += 1;
+    }
+  } catch {
+    // ignore
+  }
+  const memFile = path.join(memoryDir, "MEMORY.md");
+  if (isSafeRegularFile(memFile)) {
+    try {
+      const content = readFileSync(memFile, "utf8").replace(/\n$/, "");
+      if (content) {
+        lines = content.split("\n").length;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { files, lines };
+}
+
+function parseClaudeUsageWindows(payload: Record<string, unknown>): UsageLimitWindow[] {
+  const rl = isRecord(payload.rate_limits) ? payload.rate_limits : undefined;
+  const fiveHour = (isRecord(payload.five_hour) ? payload.five_hour : undefined) ??
+    (rl && isRecord(rl.five_hour) ? rl.five_hour : undefined);
+  const sevenDay = (isRecord(payload.seven_day) ? payload.seven_day : undefined) ??
+    (rl && isRecord(rl.seven_day) ? rl.seven_day : undefined);
+  const modelScopedRaw = Array.isArray(payload.model_scoped)
+    ? payload.model_scoped
+    : rl && Array.isArray(rl.model_scoped)
+      ? rl.model_scoped
+      : [];
+
+  const windows: UsageLimitWindow[] = [];
+  const extractPct = (w: Record<string, unknown>): number | undefined =>
+    finiteNumber(w.utilization) ?? finiteNumber(w.used_percentage) ?? finiteNumber(w.pct);
+
+  if (fiveHour) {
+    const pct = extractPct(fiveHour);
+    if (pct !== undefined) {
+      const resetsMs = parseTimestampMs(fiveHour.resets_at);
+      const mins = finiteNumber(fiveHour.window_minutes);
+      windows.push({
+        id: "five_hour",
+        kind: "session",
+        label: "Session",
+        used_percent: clampPercent(pct),
+        duration_mins: mins && mins > 0 ? Math.trunc(mins) : CLAUDE_SESSION_WINDOW_MINS,
+        ...(resetsMs ? { resets_at_ms: resetsMs } : {}),
+      });
+    }
+  }
+
+  if (sevenDay) {
+    const pct = extractPct(sevenDay);
+    if (pct !== undefined) {
+      const resetsMs = parseTimestampMs(sevenDay.resets_at);
+      const mins = finiteNumber(sevenDay.window_minutes);
+      windows.push({
+        id: "seven_day",
+        kind: "weekly",
+        label: "Weekly",
+        used_percent: clampPercent(pct),
+        duration_mins: mins && mins > 0 ? Math.trunc(mins) : CLAUDE_WEEKLY_WINDOW_MINS,
+        ...(resetsMs ? { resets_at_ms: resetsMs } : {}),
+      });
+    }
+  }
+
+  const seenIds = new Set(windows.map((w) => w.id));
+
+  for (const item of modelScopedRaw) {
+    if (!isRecord(item)) continue;
+    const name = strField(item, "display_name");
+    const pct = extractPct(item);
+    if (!name || pct === undefined) continue;
+    const slug = name.toLowerCase().replace(CLAUDE_NON_ALNUM_RE, "_").replace(/^_+|_+$/g, "");
+    const id = `seven_day_${slug}`;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    const resetsMs = parseTimestampMs(item.resets_at);
+    windows.push({
+      id,
+      kind: "weekly",
+      label: `Weekly · ${name}`,
+      used_percent: clampPercent(pct),
+      duration_mins: CLAUDE_WEEKLY_WINDOW_MINS,
+      ...(resetsMs ? { resets_at_ms: resetsMs } : {}),
+    });
+  }
+
+  // Also support top-level seven_day_* keys (e.g. seven_day_sonnet, seven_day_opus).
+  for (const sourceObj of [payload, rl]) {
+    if (!sourceObj) continue;
+    for (const [key, val] of Object.entries(sourceObj)) {
+      if (!key.startsWith("seven_day_") || seenIds.has(key) || !isRecord(val)) continue;
+      const pct = extractPct(val);
+      if (pct === undefined) continue;
+      seenIds.add(key);
+      const suffix = key.slice("seven_day_".length).replace(/_/g, " ");
+      const labelName = suffix.charAt(0).toUpperCase() + suffix.slice(1);
+      const resetsMs = parseTimestampMs(val.resets_at);
+      windows.push({
+        id: key,
+        kind: "weekly",
+        label: `Weekly · ${labelName}`,
+        used_percent: clampPercent(pct),
+        duration_mins: CLAUDE_WEEKLY_WINDOW_MINS,
+        ...(resetsMs ? { resets_at_ms: resetsMs } : {}),
+      });
+    }
+  }
+
+  return windows;
+}
+
+function parseClaudeCedarEmber(raw: unknown, nowMs: number): ResetCredits | undefined {
+  if (!isRecord(raw) || raw.eligible !== true) return undefined;
+  const grants = Array.isArray(raw.grants) ? raw.grants : [];
+  const nextGrantId = strField(raw, "next_grant_id");
+
+  interface LiveGrant {
+    id: string;
+    resetsLeft: number;
+    endsAtMs?: number;
+  }
+  const live: LiveGrant[] = [];
+  for (const item of grants) {
+    if (!isRecord(item)) continue;
+    const id = strField(item, "id");
+    if (!CLAUDE_GRANT_ID_RE.test(id)) continue;
+    const resetsLeft = finiteNumber(item.resets_left);
+    if (resetsLeft === undefined || resetsLeft < 0) continue;
+    if (item.paused === true || item.usable_now !== true) continue;
+    const endsAtRaw = strField(item, "ends_at");
+    let endsAtMs: number | undefined;
+    if (endsAtRaw) {
+      endsAtMs = parseTimestampMs(endsAtRaw);
+      if (!endsAtMs || endsAtMs <= nowMs) continue;
+    }
+    live.push({ id, resetsLeft: Math.trunc(resetsLeft), endsAtMs });
+  }
+
+  const next = live.find((g) => g.id === nextGrantId);
+  if (!next) {
+    return { available_count: 0 };
+  }
+  const total = live.reduce((acc, g) => acc + g.resetsLeft, 0);
+  return {
+    available_count: total,
+    ...(next.endsAtMs ? { next_expires_at_ms: next.endsAtMs } : {}),
+    next_credit_id: next.id,
+  };
+}
+
+function readClaudeLocalRateLimits(
+  configDir: string,
+  q: QuotaQuery,
+  email: string,
+  plan: string,
+  nowMs: number,
+): ProviderUsageLimits | null {
+  for (const name of ["spaces-rate-limits.json", "abtop-rate-limits.json"]) {
+    const filePath = path.join(configDir, name);
+    const payload = readJsonRecord(filePath);
+    if (!payload) continue;
+    const windows = parseClaudeUsageWindows(payload);
+    if (windows.length === 0) continue;
+    const resetCredits = parseClaudeCedarEmber(payload.cedar_ember, nowMs);
+    return {
+      provider: "claude",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      ...(email ? { email } : {}),
+      ...(plan || strField(payload, "plan_type")
+        ? { plan: plan || strField(payload, "plan_type") }
+        : {}),
+      source: "local-state",
+      observedAtMs: nowMs,
+      windows,
+      ...(resetCredits ? { resetCredits } : {}),
+    };
+  }
+  return null;
+}
+
+function estimateClaudeTier2Quota(
+  configDir: string,
+  q: QuotaQuery,
+  email: string,
+  plan: string,
+  nowMs: number,
+): ProviderUsageLimits | null {
+  const windowMs = CLAUDE_TIER2_BLOCK_HOURS * 60 * 60 * 1000;
+  const cutoffMs = nowMs - windowMs;
+  const projectsDir = path.join(configDir, "projects");
+  if (!isDirectory(projectsDir)) return null;
+
+  const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
+  try {
+    for (const pe of readdirSync(projectsDir, { withFileTypes: true })) {
+      if (pe.isSymbolicLink() || !pe.isDirectory()) continue;
+      const pDir = path.join(projectsDir, pe.name);
+      let entries;
+      try {
+        entries = readdirSync(pDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (e.isDirectory() || e.isSymbolicLink() || !e.name.endsWith(".jsonl")) continue;
+        const full = path.join(pDir, e.name);
+        if (!isSafeRegularFile(full)) continue;
+        try {
+          const st = statSync(full);
+          if (st.mtimeMs >= cutoffMs) {
+            candidates.push({ filePath: full, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const topFiles = candidates.slice(0, CLAUDE_TIER2_MAX_FILES);
+
+  const calls: Array<{ tsMs: number; activeTokens: number }> = [];
+  for (const cf of topFiles) {
+    let raw: string;
+    try {
+      raw = readFileSync(cf.filePath, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.includes('"usage"')) continue;
+      let doc: unknown;
+      try {
+        doc = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isRecord(doc) || doc.type !== "assistant") continue;
+      const tsMs = parseTimestampMs(doc.timestamp);
+      if (!tsMs || tsMs <= 0) continue;
+      const msg = isRecord(doc.message) ? doc.message : undefined;
+      const u = msg && isRecord(msg.usage) ? msg.usage : undefined;
+      if (!u) continue;
+      const active =
+        claudeNonNegInt(u.input_tokens) +
+        claudeNonNegInt(u.output_tokens) +
+        claudeNonNegInt(u.cache_creation_input_tokens);
+      if (active > 0) {
+        calls.push({ tsMs, activeTokens: active });
+      }
+    }
+  }
+
+  if (calls.length === 0) return null;
+  calls.sort((a, b) => a.tsMs - b.tsMs);
+
+  let hasBlock = false;
+  let blockStartMs = 0;
+  let lastEntryMs = 0;
+  let totalTokens = 0;
+  const hourMs = 60 * 60 * 1000;
+
+  for (const c of calls) {
+    if (!hasBlock) {
+      hasBlock = true;
+      blockStartMs = Math.floor(c.tsMs / hourMs) * hourMs;
+      lastEntryMs = c.tsMs;
+      totalTokens = c.activeTokens;
+      continue;
+    }
+    if (c.tsMs - blockStartMs >= windowMs || c.tsMs - lastEntryMs >= windowMs) {
+      blockStartMs = Math.floor(c.tsMs / hourMs) * hourMs;
+      lastEntryMs = c.tsMs;
+      totalTokens = c.activeTokens;
+    } else {
+      lastEntryMs = c.tsMs;
+      totalTokens += c.activeTokens;
+    }
+  }
+
+  const blockEndMs = blockStartMs + windowMs;
+  if (!hasBlock || nowMs < blockStartMs || nowMs > blockEndMs || nowMs - lastEntryMs >= windowMs) {
+    return null;
+  }
+
+  const limitEnv = resolveProfileEnv(q, "SPACES_CLAUDE_5H_TOKEN_LIMIT");
+  const parsedLimit = limitEnv ? Number(limitEnv) : NaN;
+  const limit =
+    Number.isFinite(parsedLimit) && parsedLimit > 0
+      ? Math.trunc(parsedLimit)
+      : CLAUDE_TIER2_DEFAULT_LIMIT;
+  const usedPct = clampPercent((totalTokens / limit) * 100);
+
+  return {
+    provider: "claude",
+    profile: q.profile,
+    ...(q.displayName ? { displayName: q.displayName } : {}),
+    ...(email ? { email } : {}),
+    ...(plan ? { plan } : {}),
+    source: "estimated_5h",
+    observedAtMs: nowMs,
+    windows: [
+      {
+        id: "five_hour",
+        kind: "session",
+        label: "5h (est)",
+        used_percent: usedPct,
+        duration_mins: CLAUDE_SESSION_WINDOW_MINS,
+        resets_at_ms: blockEndMs,
+      },
+    ],
+  };
 }

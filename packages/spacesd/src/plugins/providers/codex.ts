@@ -1,6 +1,7 @@
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -8,9 +9,26 @@ import {
   statSync,
 } from "node:fs";
 import * as path from "node:path";
-import { SPACES_CONFIG_DIR_NAME, type TurnUsage } from "@spaces/types";
+import {
+  SPACES_CONFIG_DIR_NAME,
+  type LiveMCPServer,
+  type LiveMCPThread,
+  type ResetCredits,
+  type TokenUsage,
+  type TurnUsage,
+  type UsageLimitWindow,
+} from "@spaces/types";
 import { CodexHeadlessExecutor } from "../../executors/codex";
 import type { VendorSessionLookup } from "../../resurrect/capture";
+import {
+  isSafeRegularFile,
+  resolveProfileEnv,
+  resolveProfileHome,
+  safeLimitFetch,
+  sanitizeAndRedact,
+  scanJsonlFileIncremental,
+  sha256Fingerprint,
+} from "../../telemetry/helpers";
 import {
   defaultSpacesDir,
   loadProfileConfig,
@@ -32,13 +50,29 @@ import type {
   InteractiveLaunchSpec,
   ParsedDiskTurn,
   ParsedLogMessage,
+  ProcessInfoLite,
+  ProcessSnapshotLike,
+  ProviderUsageLimits,
+  QuotaQuery,
+  SessionMetrics,
+  SessionTelemetryQuery,
   StopAndFlushOptions,
+  UsageRecordInput,
+  UsageScanOptions,
 } from "../types";
 
 const MAX_DERIVED_TITLE_LEN = 120;
 const ROLLOUT_FILE_PREFIX = "rollout-";
 const UUID_SUFFIX_RE =
   /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const CODEX_FORK_BURST_WINDOW_MS = 1000;
+const CODEX_TELEMETRY_MAX_HISTORY = 64;
+const CODEX_MCP_ACTIVE_MTIME_SECS = 30 * 60;
+const CODEX_SESSION_WINDOW_MINS = 300;
+const CODEX_WEEKLY_WINDOW_MINS = 10080;
+const CODEX_MONTHLY_WINDOW_MINS = 43200;
+const CODEX_USAGE_API_URL = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_WHAM_ORIGINATOR = "codex_cli_rs";
 
 const BOILERPLATE_USER_PREFIXES = [
   "<environment_context>",
@@ -1369,4 +1403,1311 @@ export class CodexPlugin implements HarnessPlugin {
 
     return cursorSessionPath ?? "";
   }
+
+  private readonly telemetryCache = new Map<string, CodexRolloutTelemetryCacheEntry>();
+  private readonly rateLimitCache = new Map<string, CodexCachedRateLimit>();
+
+  readUsage(opts: UsageScanOptions): UsageRecordInput[] {
+    if (opts.signal?.aborted) return [];
+    const homeDir = opts.homeDir.trim();
+    if (!homeDir) return [];
+
+    const roots = new Set<string>([
+      path.join(homeDir, ".codex", "sessions"),
+      path.join(homeDir, ".codex", "archived_sessions"),
+    ]);
+    const envCodexHome = (
+      opts.env?.CODEX_HOME ??
+      (opts.isRealHome ? process.env.CODEX_HOME : undefined) ??
+      ""
+    ).trim();
+    if (envCodexHome) {
+      const expanded = expandCodexHomePath(envCodexHome, homeDir);
+      roots.add(path.join(expanded, "sessions"));
+      roots.add(path.join(expanded, "archived_sessions"));
+    }
+    if (!opts.isRealHome) {
+      if (isDirectory(path.join(homeDir, "sessions"))) {
+        roots.add(path.join(homeDir, "sessions"));
+      }
+      if (isDirectory(path.join(homeDir, "archived_sessions"))) {
+        roots.add(path.join(homeDir, "archived_sessions"));
+      }
+    }
+
+    const all: UsageRecordInput[] = [];
+    for (const root of roots) {
+      if (opts.signal?.aborted) break;
+      if (!isDirectory(root)) continue;
+      const files: string[] = [];
+      walkCodexJsonlFiles(root, files, opts.signal);
+      for (const filePath of files) {
+        if (opts.signal?.aborted) break;
+        const scanned = scanJsonlFileIncremental<CodexUsageScanState>({
+          filePath,
+          provider: "codex",
+          sinceMs: opts.sinceMs,
+          cache: opts.cache,
+          initialState: () => ({
+            sessionId: "",
+            cwd: "",
+            model: "",
+            speed: "standard",
+            sawSessionMeta: false,
+            isFork: false,
+            suppressingForkCopies: false,
+            hasForkAnchor: false,
+            forkAnchorMs: 0,
+            lastUsageSignature: "",
+            prevTotal: null,
+            pendingTools: [],
+          }),
+          parseLine: (line, state, emit) => {
+            const rec = parseCodexUsageLine(line, filePath, state, opts.profile);
+            if (rec) emit(rec);
+            return false;
+          },
+        });
+
+        for (const rec of scanned) {
+          if (opts.sinceMs && rec.tsMs < opts.sinceMs) continue;
+          all.push(opts.profile && !rec.profile ? { ...rec, profile: opts.profile } : rec);
+        }
+      }
+    }
+
+    return all;
+  }
+
+  readSessionTelemetry(q: SessionTelemetryQuery): SessionMetrics | null {
+    if (q.signal?.aborted) return null;
+    const homeDir = q.homeDir.trim() || realHomeDir(this.homeDir);
+
+    const { rolloutPath, configRoot } = locateCodexTelemetryRollout(q, homeDir);
+    if (!rolloutPath || !isSafeRegularFile(rolloutPath)) return null;
+
+    const entry = updateCodexTelemetryCache(this.telemetryCache, rolloutPath);
+    if (!entry) return null;
+
+    if (entry.rateLimit) {
+      const cacheKey = configRoot || path.join(homeDir, ".codex");
+      const existing = this.rateLimitCache.get(cacheKey);
+      if (!existing || entry.rateLimit.observedAtMs >= existing.observedAtMs) {
+        this.rateLimitCache.set(cacheKey, entry.rateLimit);
+      }
+    }
+
+    const sessionId = entry.sessionId || (q.sessionId ?? "").trim() || extractSessionIdFromFilename(rolloutPath);
+    const contextWindow =
+      entry.contextWindow > 0
+        ? entry.contextWindow
+        : codexContextWindowForModel(entry.model, entry.maxContextTokens);
+
+    return {
+      sessionId,
+      ...(entry.model ? { model: entry.model } : {}),
+      ...(entry.effort ? { effort: entry.effort } : {}),
+      ...(entry.summary ? { summary: entry.summary } : {}),
+      ...(entry.currentTask ? { currentTask: entry.currentTask } : {}),
+      usage: { ...entry.usage },
+      contextTokens: entry.lastContextTokens,
+      contextWindow,
+      turnCount: entry.turnCount,
+      compactions: entry.compactionCount,
+      tokenHistory: entry.tokenHistory.slice(),
+      contextHistory: entry.contextHistory.slice(),
+    };
+  }
+
+  async readQuota(q: QuotaQuery): Promise<ProviderUsageLimits | null> {
+    const nowMs = Date.now();
+    const homeDir = resolveProfileHome(q);
+    const codexHome =
+      resolveProfileEnv(q, "CODEX_HOME") || (homeDir ? path.join(homeDir, ".codex") : "");
+
+    const unavailable = (
+      reason: "unsupported" | "missing_credentials" | "probe_failed" | "rate_limited",
+      message: string,
+    ): ProviderUsageLimits => ({
+      provider: "codex",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      source: "api",
+      observedAtMs: nowMs,
+      windows: [],
+      unavailable: { reason, message },
+    });
+
+    if (!codexHome) {
+      return unavailable("unsupported", "Codex home directory not found.");
+    }
+
+    const authPath = path.join(codexHome, "auth.json");
+    const authExists = isSafeRegularFile(authPath);
+    let authDoc: Record<string, unknown> | null = null;
+    if (authExists) {
+      try {
+        const parsed = JSON.parse(readFileSync(authPath, "utf8")) as unknown;
+        if (isRecord(parsed)) authDoc = parsed;
+      } catch {
+        if (q.mode !== "localOnly") {
+          return unavailable("probe_failed", "Could not read Codex auth.json.");
+        }
+      }
+    }
+
+    const authMode = strField(authDoc ?? undefined, "auth_mode").toLowerCase();
+    if (authMode === "api_key") {
+      return unavailable("unsupported", "Codex usage limits require ChatGPT OAuth authentication.");
+    }
+
+    if (q.mode === "localOnly") {
+      return this.readLocalCodexQuota(codexHome, homeDir, q, nowMs);
+    }
+
+    if (!authExists || !authDoc) {
+      return unavailable("missing_credentials", "Codex auth.json not found.");
+    }
+
+    const tokensObj = isRecord(authDoc.tokens) ? authDoc.tokens : undefined;
+    const accessToken = strField(tokensObj, "access_token");
+    if (!accessToken) {
+      return unavailable("unsupported", "Codex usage limits require ChatGPT OAuth authentication.");
+    }
+
+    const idToken = strField(tokensObj, "id_token");
+    const claims = decodeCodexJwtClaims(idToken || accessToken);
+    const accountId =
+      strField(tokensObj, "account_id") ||
+      strField(tokensObj, "chatgpt_account_id") ||
+      strField(authDoc, "account_id") ||
+      claims.accountId;
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${accessToken}`,
+      originator: CODEX_WHAM_ORIGINATOR,
+    };
+    if (accountId) {
+      headers["ChatGPT-Account-Id"] = accountId;
+    }
+
+    let resp;
+    try {
+      resp = await safeLimitFetch(CODEX_USAGE_API_URL, {
+        method: "GET",
+        headers,
+        fetchFn: q.fetchFn,
+        signal: q.signal,
+      });
+    } catch {
+      return unavailable("probe_failed", "Could not read Codex usage limits.");
+    }
+
+    if (resp.status === 429) {
+      return unavailable("rate_limited", "Codex usage endpoint rate limited.");
+    }
+    if (!resp.ok) {
+      return unavailable("probe_failed", `Codex usage endpoint returned HTTP ${resp.status}.`);
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(resp.bodyText);
+    } catch {
+      return unavailable("probe_failed", "Could not decode Codex usage response.");
+    }
+    if (!isRecord(payload)) {
+      return unavailable("probe_failed", "Could not decode Codex usage response.");
+    }
+
+    const plan = strField(payload, "plan_type") || claims.plan;
+    const windows = parseCodexWhamWindows(payload, plan, nowMs);
+    const resetCredits = parseCodexResetCredits(payload);
+
+    return {
+      provider: "codex",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      ...(claims.email ? { email: claims.email } : {}),
+      ...(plan ? { plan } : {}),
+      source: "api",
+      observedAtMs: nowMs,
+      credentialFingerprint: sha256Fingerprint("codex", accessToken),
+      windows,
+      ...(resetCredits ? { resetCredits } : {}),
+    };
+  }
+
+  normalizeQuotaWindows(windows: UsageLimitWindow[]): UsageLimitWindow[] {
+    const weekly = windows.find((w) => w.kind === "weekly" && w.used_percent >= 100);
+    if (!weekly) return windows;
+    return windows.map((w) => {
+      if (w.kind !== "session") return w;
+      return {
+        ...w,
+        used_percent: 100,
+        ...(weekly.resets_at_ms !== undefined ? { resets_at_ms: weekly.resets_at_ms } : {}),
+      };
+    });
+  }
+
+  collectLiveMcp(snapshot: ProcessSnapshotLike): LiveMCPServer[] {
+    if (!snapshot || snapshot.processes.size === 0) return [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const servers: LiveMCPServer[] = [];
+
+    for (const proc of snapshot.processes.values()) {
+      if (!isCodexMcpServerProcess(proc)) continue;
+
+      const parentCli = resolveMcpParentCli(proc.ppid, snapshot.processes);
+      const profile = parseCodexMcpProfile(proc.cmdline);
+      const memKb = sumProcessTreeRssKb(proc.pid, snapshot);
+      const openFiles = snapshot.getOpenFiles(proc.pid);
+
+      const seenRollouts = new Set<string>();
+      const threads: LiveMCPThread[] = [];
+      let activeCount = 0;
+      let lastActivity = 0;
+
+      for (const f of openFiles) {
+        if (!isCodexRolloutPath(f) || seenRollouts.has(f)) continue;
+        seenRollouts.add(f);
+
+        let updatedAt = 0;
+        let sizeBytes = 0;
+        let active = false;
+        try {
+          const st = statSync(f);
+          updatedAt = Math.floor(st.mtimeMs / 1000);
+          sizeBytes = st.size;
+          const ageSec = nowSec - updatedAt;
+          if (ageSec >= 0 && ageSec < CODEX_MCP_ACTIVE_MTIME_SECS) {
+            active = true;
+            activeCount += 1;
+          }
+          if (updatedAt > lastActivity) {
+            lastActivity = updatedAt;
+          }
+        } catch {
+          // File may have been deleted; keep zeroed metadata.
+        }
+
+        threads.push({
+          path: f,
+          updated_at: updatedAt,
+          size_bytes: sizeBytes,
+          active,
+        });
+      }
+
+      threads.sort((a, b) => b.updated_at - a.updated_at);
+
+      servers.push({
+        agent: "codex",
+        pid: proc.pid,
+        ppid: proc.ppid,
+        parent_cli: parentCli,
+        profile,
+        command: proc.cmdline.join(" "),
+        mem_kb: memKb,
+        active_threads: activeCount,
+        total_threads: threads.length,
+        last_activity_at: lastActivity,
+        threads,
+      });
+    }
+
+    servers.sort((a, b) => {
+      if (a.parent_cli !== b.parent_cli) {
+        return a.parent_cli < b.parent_cli ? -1 : 1;
+      }
+      return a.pid - b.pid;
+    });
+
+    return servers;
+  }
+
+  private readLocalCodexQuota(
+    codexHome: string,
+    homeDir: string,
+    q: QuotaQuery,
+    nowMs: number,
+  ): ProviderUsageLimits | null {
+    let best: CodexCachedRateLimit | null = null;
+    const mem = this.rateLimitCache.get(codexHome) ?? this.rateLimitCache.get(path.resolve(codexHome));
+    if (mem) {
+      best = mem;
+    }
+
+    const diskCandidates: string[] = [];
+    if (homeDir) {
+      diskCandidates.push(
+        path.join(homeDir, ".cache", "spaces", "codex-rate-limits.json"),
+        path.join(homeDir, ".cache", "abtop", "codex-rate-limits.json"),
+      );
+    }
+    diskCandidates.push(path.join(codexHome, "rate-limits.json"));
+
+    for (const filePath of diskCandidates) {
+      const parsed = readCodexDiskRateLimitCache(filePath);
+      if (!parsed) continue;
+      if (!best || parsed.observedAtMs > best.observedAtMs) {
+        best = parsed;
+      }
+    }
+
+    if (!best || best.windows.length === 0) return null;
+
+    return {
+      provider: "codex",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      ...(best.plan ? { plan: best.plan } : {}),
+      source: best.source,
+      observedAtMs: best.observedAtMs || nowMs,
+      windows: best.windows.map((w) => ({ ...w })),
+    };
+  }
+}
+
+interface CodexTokenSnapshot {
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+}
+
+interface CodexUsageScanState {
+  sessionId: string;
+  cwd: string;
+  model: string;
+  speed: "standard" | "fast" | "ultrafast";
+  sawSessionMeta: boolean;
+  isFork: boolean;
+  suppressingForkCopies: boolean;
+  hasForkAnchor: boolean;
+  forkAnchorMs: number;
+  lastUsageSignature: string;
+  prevTotal: CodexTokenSnapshot | null;
+  pendingTools: string[];
+}
+
+interface CodexCachedRateLimit {
+  source: string;
+  plan?: string;
+  observedAtMs: number;
+  windows: UsageLimitWindow[];
+}
+
+interface CodexRolloutTelemetryCacheEntry {
+  dev: bigint;
+  ino: bigint;
+  offset: number;
+  sessionId: string;
+  cwd: string;
+  model: string;
+  effort: string;
+  contextWindow: number;
+  usage: TokenUsage;
+  lastContextTokens: number;
+  maxContextTokens: number;
+  prevContextTokens: number;
+  prevCacheRead: number;
+  compactionCount: number;
+  turnCount: number;
+  tokenHistory: number[];
+  contextHistory: number[];
+  summary: string;
+  currentTask: string;
+  rateLimit: CodexCachedRateLimit | null;
+}
+
+function expandCodexHomePath(raw: string, homeDir: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/")) return path.join(homeDir, trimmed.slice(2));
+  return trimmed;
+}
+
+function codexNonNegInt(val: unknown): number {
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) return 0;
+  return Math.trunc(val);
+}
+
+function codexClampPct(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  if (val < 0) return 0;
+  if (val > 100) return 100;
+  return val;
+}
+
+function codexAppendCapped(arr: number[], value: number, maxLen: number): void {
+  arr.push(value);
+  if (arr.length > maxLen) {
+    arr.splice(0, arr.length - maxLen);
+  }
+}
+
+function walkCodexJsonlFiles(
+  dir: string,
+  out: string[],
+  signal?: AbortSignal,
+  depth = 0,
+): void {
+  if (depth > 8 || signal?.aborted) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (signal?.aborted) return;
+    if (entry.isSymbolicLink()) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkCodexJsonlFiles(full, out, signal, depth + 1);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")) {
+      out.push(full);
+    }
+  }
+}
+
+function toCodexTokenSnapshot(raw: Record<string, unknown>): CodexTokenSnapshot {
+  return {
+    inputTokens: codexNonNegInt(raw.input_tokens),
+    cachedInputTokens: codexNonNegInt(raw.cached_input_tokens),
+    cacheWriteInputTokens: codexNonNegInt(raw.cache_write_input_tokens),
+    outputTokens: codexNonNegInt(raw.output_tokens),
+    reasoningOutputTokens: codexNonNegInt(raw.reasoning_output_tokens),
+  };
+}
+
+function codexSnapSignature(s: CodexTokenSnapshot): string {
+  return `${s.inputTokens}:${s.cachedInputTokens}:${s.cacheWriteInputTokens}:${s.outputTokens}:${s.reasoningOutputTokens}`;
+}
+
+function codexSnapsEqual(a: CodexTokenSnapshot, b: CodexTokenSnapshot): boolean {
+  return (
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheWriteInputTokens === b.cacheWriteInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningOutputTokens === b.reasoningOutputTokens
+  );
+}
+
+function normalizeCodexSpeed(tier: string): "standard" | "fast" | "ultrafast" {
+  const low = tier.trim().toLowerCase();
+  if (low === "priority" || low === "fast") return "fast";
+  if (low === "ultrafast") return "ultrafast";
+  return "standard";
+}
+
+function normalizeCodexToolName(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "exec_command" || trimmed === "shell") return "Bash";
+  if (trimmed === "apply_patch") return "Edit";
+  return trimmed;
+}
+
+function isCodexForkMeta(payload: Record<string, unknown>): boolean {
+  if (strField(payload, "forked_from_id")) return true;
+  const source = isRecord(payload.source) ? payload.source : undefined;
+  const subagent = source && isRecord(source.subagent) ? source.subagent : undefined;
+  const spawn = subagent && isRecord(subagent.thread_spawn) ? subagent.thread_spawn : undefined;
+  return Boolean(strField(spawn, "parent_thread_id"));
+}
+
+function parseCodexUsageLine(
+  line: string,
+  filePath: string,
+  state: CodexUsageScanState,
+  profile?: string,
+): UsageRecordInput | null {
+  if (
+    !line.includes('"token_count"') &&
+    !line.includes('"turn_context"') &&
+    !line.includes('"thread_settings_applied"') &&
+    !line.includes('"service_tier"') &&
+    !line.includes('"session_meta"') &&
+    !line.includes('"function_call"')
+  ) {
+    return null;
+  }
+
+  let rec: unknown;
+  try {
+    rec = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isRecord(rec) || !isRecord(rec.payload)) return null;
+
+  const recType = strField(rec, "type");
+  const payload = rec.payload;
+  const payloadType = strField(payload, "type");
+
+  if (recType === "session_meta") {
+    if (state.sawSessionMeta) return null;
+    state.sawSessionMeta = true;
+    const sid = strField(payload, "id") || strField(payload, "session_id");
+    if (sid) state.sessionId = sid;
+    const cwd = strField(payload, "cwd");
+    if (cwd) state.cwd = cwd;
+    const model = strField(payload, "model");
+    if (model) state.model = model;
+    if (isCodexForkMeta(payload)) {
+      state.isFork = true;
+      state.suppressingForkCopies = true;
+    }
+    return null;
+  }
+
+  if (recType === "turn_context") {
+    const model = strField(payload, "model");
+    if (model) state.model = model;
+    if (!state.cwd) {
+      const cwd = strField(payload, "cwd");
+      if (cwd) state.cwd = cwd;
+    }
+    const tier = strField(payload, "service_tier");
+    if (tier) state.speed = normalizeCodexSpeed(tier);
+    return null;
+  }
+
+  if (recType === "response_item") {
+    if (payloadType === "function_call") {
+      const tool = normalizeCodexToolName(strField(payload, "name"));
+      if (tool) state.pendingTools.push(tool);
+    }
+    return null;
+  }
+
+  if (payloadType === "thread_settings_applied" || recType === "thread_settings_applied") {
+    const tsObj = isRecord(payload.thread_settings) ? payload.thread_settings : undefined;
+    const tier = strField(tsObj, "service_tier") || strField(payload, "service_tier");
+    state.speed = normalizeCodexSpeed(tier);
+    return null;
+  }
+
+  if (payloadType !== "token_count" || !isRecord(payload.info)) return null;
+
+  const tsMs = parseTimestampMs(rec.timestamp);
+  if (!tsMs || tsMs <= 0 || !state.model) return null;
+
+  const info = payload.info;
+  const curTotal = isRecord(info.total_token_usage)
+    ? toCodexTokenSnapshot(info.total_token_usage)
+    : null;
+  const lastRaw = isRecord(info.last_token_usage) ? info.last_token_usage : null;
+
+  let snap: CodexTokenSnapshot | null = null;
+  if (lastRaw) {
+    const lastSnap = toCodexTokenSnapshot(lastRaw);
+    const sig = codexSnapSignature(lastSnap);
+    if (sig === state.lastUsageSignature) return null;
+    if (curTotal && state.prevTotal && codexSnapsEqual(curTotal, state.prevTotal)) return null;
+    state.lastUsageSignature = sig;
+    if (curTotal) state.prevTotal = { ...curTotal };
+    snap = lastSnap;
+  } else if (curTotal) {
+    if (state.prevTotal && codexSnapsEqual(curTotal, state.prevTotal)) return null;
+    if (state.prevTotal) {
+      snap = {
+        inputTokens: Math.max(0, curTotal.inputTokens - state.prevTotal.inputTokens),
+        cachedInputTokens: Math.max(0, curTotal.cachedInputTokens - state.prevTotal.cachedInputTokens),
+        cacheWriteInputTokens: Math.max(
+          0,
+          curTotal.cacheWriteInputTokens - state.prevTotal.cacheWriteInputTokens,
+        ),
+        outputTokens: Math.max(0, curTotal.outputTokens - state.prevTotal.outputTokens),
+        reasoningOutputTokens: Math.max(
+          0,
+          curTotal.reasoningOutputTokens - state.prevTotal.reasoningOutputTokens,
+        ),
+      };
+    } else {
+      snap = { ...curTotal };
+    }
+    state.prevTotal = { ...curTotal };
+  }
+
+  if (!snap) return null;
+
+  if (state.isFork && state.suppressingForkCopies) {
+    if (!state.hasForkAnchor) {
+      state.hasForkAnchor = true;
+      state.forkAnchorMs = tsMs;
+      return null;
+    }
+    if (tsMs - state.forkAnchorMs < CODEX_FORK_BURST_WINDOW_MS) {
+      return null;
+    }
+    state.suppressingForkCopies = false;
+  }
+
+  const uncachedInput = Math.max(
+    0,
+    snap.inputTokens - snap.cachedInputTokens - snap.cacheWriteInputTokens,
+  );
+  const outputTokens = snap.outputTokens;
+  const reasoningTokens = Math.min(snap.reasoningOutputTokens, outputTokens);
+
+  if (
+    uncachedInput +
+      snap.cachedInputTokens +
+      snap.cacheWriteInputTokens +
+      outputTokens <=
+    0
+  ) {
+    return null;
+  }
+
+  const tools = state.pendingTools.length > 0 ? state.pendingTools.slice() : undefined;
+  state.pendingTools = [];
+
+  return {
+    filePath,
+    provider: "codex",
+    ...(profile ? { profile } : {}),
+    sessionId: state.sessionId,
+    ...(state.cwd ? { cwd: state.cwd } : {}),
+    model: state.model,
+    speed: state.speed || "standard",
+    tsMs,
+    uncachedInput,
+    cachedInput: snap.cachedInputTokens,
+    cacheCreation: snap.cacheWriteInputTokens,
+    outputTokens,
+    reasoningTokens,
+    ...(tools ? { tools } : {}),
+  };
+}
+
+function isCodexRolloutPath(p: string): boolean {
+  const base = path.basename(p);
+  return base.startsWith(ROLLOUT_FILE_PREFIX) && base.endsWith(".jsonl");
+}
+
+function codexConfigRootFromRollout(p: string): string {
+  const slashed = p.replace(/\\/g, "/");
+  const idx = slashed.indexOf("/sessions/");
+  return idx > 0 ? slashed.slice(0, idx) : "";
+}
+
+function locateCodexTelemetryRollout(
+  q: SessionTelemetryQuery,
+  homeDir: string,
+): { rolloutPath: string; configRoot: string } {
+  for (const f of q.openFiles) {
+    if (isCodexRolloutPath(f) && isSafeRegularFile(f)) {
+      return { rolloutPath: f, configRoot: codexConfigRootFromRollout(f) };
+    }
+  }
+
+  const sessionDirs: string[] = [];
+  const seen = new Set<string>();
+  const addRoot = (root: string) => {
+    const trimmed = root.trim();
+    if (!trimmed) return;
+    const sd = path.resolve(trimmed, "sessions");
+    if (seen.has(sd)) return;
+    if (isDirectory(sd)) {
+      seen.add(sd);
+      sessionDirs.push(sd);
+    }
+  };
+  for (const r of q.configRoots) addRoot(r);
+  if (homeDir) addRoot(path.join(homeDir, ".codex"));
+
+  if (sessionDirs.length === 0) return { rolloutPath: "", configRoot: "" };
+
+  const cands: Array<{ filePath: string; cfgRoot: string; mtimeMs: number }> = [];
+  for (const sd of sessionDirs) {
+    const cfgRoot = path.dirname(sd);
+    const files: string[] = [];
+    walkRolloutFiles(sd, files);
+    for (const f of files) {
+      if (!isSafeRegularFile(f)) continue;
+      try {
+        cands.push({ filePath: f, cfgRoot, mtimeMs: statSync(f).mtimeMs });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  cands.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const qSid = (q.sessionId ?? "").trim();
+  if (qSid) {
+    for (const c of cands) {
+      if (path.basename(c.filePath).includes(qSid)) {
+        return { rolloutPath: c.filePath, configRoot: c.cfgRoot };
+      }
+    }
+    for (const c of cands) {
+      const meta = peekCodexSessionMeta(c.filePath);
+      if (meta.sessionId === qSid) {
+        return { rolloutPath: c.filePath, configRoot: c.cfgRoot };
+      }
+    }
+  }
+
+  const qCwd = normalizeCwd(q.cwd);
+  if (qCwd) {
+    for (const c of cands) {
+      const meta = peekCodexSessionMeta(c.filePath);
+      if (meta.cwd && normalizeCwd(meta.cwd) === qCwd) {
+        return { rolloutPath: c.filePath, configRoot: c.cfgRoot };
+      }
+    }
+  }
+
+  return { rolloutPath: "", configRoot: "" };
+}
+
+function peekCodexSessionMeta(filePath: string): { sessionId: string; cwd: string } {
+  try {
+    const head = readFileSync(filePath, "utf8").slice(0, 16_384);
+    for (const line of head.split(/\r?\n/).slice(0, 8)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const doc = JSON.parse(trimmed) as unknown;
+        if (isRecord(doc) && strField(doc, "type") === "session_meta" && isRecord(doc.payload)) {
+          return {
+            sessionId: strField(doc.payload, "id"),
+            cwd: strField(doc.payload, "cwd"),
+          };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { sessionId: "", cwd: "" };
+}
+
+function updateCodexTelemetryCache(
+  cache: Map<string, CodexRolloutTelemetryCacheEntry>,
+  filePath: string,
+): CodexRolloutTelemetryCacheEntry | null {
+  let st;
+  try {
+    st = lstatSync(filePath, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return null;
+
+  const size = Number(st.size);
+  let entry = cache.get(filePath);
+  if (!entry || entry.dev !== st.dev || entry.ino !== st.ino || size < entry.offset) {
+    entry = {
+      dev: st.dev,
+      ino: st.ino,
+      offset: 0,
+      sessionId: "",
+      cwd: "",
+      model: "",
+      effort: "",
+      contextWindow: 0,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_usd: 0,
+        cost_priced: false,
+      },
+      lastContextTokens: 0,
+      maxContextTokens: 0,
+      prevContextTokens: 0,
+      prevCacheRead: 0,
+      compactionCount: 0,
+      turnCount: 0,
+      tokenHistory: [],
+      contextHistory: [],
+      summary: "",
+      currentTask: "",
+      rateLimit: null,
+    };
+    cache.set(filePath, entry);
+  }
+  if (size === entry.offset) return entry;
+
+  const chunk = readBytesSlice(filePath, entry.offset, size - entry.offset);
+  const text = chunk.toString("utf8");
+  const endsWithNewline = text.endsWith("\n");
+  const lines = text.split("\n");
+  let consumedBytes = entry.offset;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const isLast = i === lines.length - 1;
+    if (isLast && !endsWithNewline) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) break;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (isRecord(parsed)) parseCodexTelemetryLine(parsed, entry);
+      } catch {
+        break;
+      }
+      consumedBytes += Buffer.byteLength(rawLine, "utf8");
+      break;
+    }
+
+    const lineBytes = Buffer.byteLength(rawLine, "utf8") + (isLast ? 0 : 1);
+    const trimmed = rawLine.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (isRecord(parsed)) parseCodexTelemetryLine(parsed, entry);
+      } catch {
+        // ignore
+      }
+    }
+    consumedBytes += lineBytes;
+  }
+
+  entry.offset = consumedBytes;
+  return entry;
+}
+
+function parseCodexTelemetryLine(
+  val: Record<string, unknown>,
+  entry: CodexRolloutTelemetryCacheEntry,
+): void {
+  const payload = isRecord(val.payload) ? val.payload : undefined;
+  if (!payload) return;
+  const tsMs = parseTimestampMs(val.timestamp) ?? Date.now();
+  const typ = strField(val, "type");
+
+  if (typ === "session_meta") {
+    const id = strField(payload, "id");
+    if (id) entry.sessionId = id;
+    const cwd = strField(payload, "cwd");
+    if (cwd) entry.cwd = cwd;
+    return;
+  }
+
+  if (typ === "turn_context") {
+    const m = strField(payload, "model");
+    if (m) entry.model = m;
+    const e = strField(payload, "effort");
+    if (e) entry.effort = e;
+    const cw = codexNonNegInt(payload.model_context_window);
+    if (cw > 0) entry.contextWindow = cw;
+    return;
+  }
+
+  if (typ === "event_msg") {
+    const evType = strField(payload, "type");
+    if (evType === "task_started") {
+      const cw = codexNonNegInt(payload.model_context_window);
+      if (cw > 0) entry.contextWindow = cw;
+      const m = strField(payload, "model");
+      if (m) entry.model = m;
+      return;
+    }
+    if (evType === "user_message") {
+      const msg = sanitizeAndRedact(strField(payload, "message"), 120);
+      if (msg) {
+        if (!entry.summary) entry.summary = msg;
+        entry.currentTask = msg;
+      }
+      return;
+    }
+    if (evType === "agent_message") {
+      entry.turnCount += 1;
+      return;
+    }
+    if (evType === "item_completed" && isRecord(payload.item)) {
+      const itemType = strField(payload.item, "type");
+      if (itemType === "AgentMessage") {
+        entry.turnCount += 1;
+      } else if (itemType === "UserMessage") {
+        const txt = sanitizeAndRedact(extractTextFromContent(payload.item.content), 120);
+        if (txt) {
+          if (!entry.summary) entry.summary = txt;
+          entry.currentTask = txt;
+        }
+      }
+      return;
+    }
+    if (evType === "token_count") {
+      if (isRecord(payload.info)) {
+        const info = payload.info;
+        if (isRecord(info.total_token_usage)) {
+          const t = info.total_token_usage;
+          const inp = codexNonNegInt(t.input_tokens);
+          const out = codexNonNegInt(t.output_tokens);
+          const reasoning = codexNonNegInt(t.reasoning_output_tokens);
+          const cache =
+            codexNonNegInt(t.cached_input_tokens) || codexNonNegInt(t.cache_read_input_tokens);
+          entry.usage.input_tokens = Math.max(0, inp - cache);
+          entry.usage.output_tokens = out;
+          entry.usage.reasoning_tokens = reasoning;
+          entry.usage.cache_read_tokens = cache;
+        }
+        if (isRecord(info.last_token_usage)) {
+          const l = info.last_token_usage;
+          const inp = codexNonNegInt(l.input_tokens);
+          const out = codexNonNegInt(l.output_tokens);
+          const cr =
+            codexNonNegInt(l.cached_input_tokens) || codexNonNegInt(l.cache_read_input_tokens);
+          if (
+            entry.prevContextTokens > 0 &&
+            inp > 0 &&
+            inp < entry.prevContextTokens * 0.7
+          ) {
+            if (entry.prevCacheRead > 1000) {
+              if (cr < entry.prevCacheRead / 5) entry.compactionCount += 1;
+            } else if (entry.prevContextTokens > 10_000) {
+              entry.compactionCount += 1;
+            }
+          }
+          entry.lastContextTokens = inp;
+          if (inp > entry.maxContextTokens) entry.maxContextTokens = inp;
+          entry.prevContextTokens = inp;
+          entry.prevCacheRead = cr;
+          codexAppendCapped(entry.tokenHistory, inp + out, CODEX_TELEMETRY_MAX_HISTORY);
+          codexAppendCapped(entry.contextHistory, inp, CODEX_TELEMETRY_MAX_HISTORY);
+        }
+        const cw = codexNonNegInt(info.model_context_window);
+        if (cw > 0) entry.contextWindow = cw;
+      }
+
+      if (isRecord(payload.rate_limits)) {
+        const rl = parseCodexEmbeddedRateLimits(payload.rate_limits, tsMs);
+        if (rl && (!entry.rateLimit || rl.observedAtMs >= entry.rateLimit.observedAtMs)) {
+          entry.rateLimit = rl;
+        }
+      }
+      return;
+    }
+    return;
+  }
+
+  if (typ === "response_item") {
+    const itemType = strField(payload, "type");
+    if (itemType === "function_call" || itemType === "custom_tool_call") {
+      const name = strField(payload, "name");
+      if (name) {
+        entry.currentTask = sanitizeAndRedact(name, 120);
+      }
+    }
+  }
+}
+
+function codexContextWindowForModel(model: string, maxObserved: number): number {
+  const low = model.toLowerCase();
+  let base = 200_000;
+  if (low.includes("gpt-5") || low.includes("codex")) {
+    base = 272_000;
+  }
+  if (maxObserved > base) {
+    return maxObserved > 400_000 ? 1_000_000 : Math.max(base, maxObserved);
+  }
+  return base;
+}
+
+function codexKindForDuration(mins: number): "session" | "weekly" | "monthly" {
+  if (mins >= CODEX_MONTHLY_WINDOW_MINS) return "monthly";
+  if (mins >= CODEX_WEEKLY_WINDOW_MINS) return "weekly";
+  return "session";
+}
+
+function codexLabelForKind(kind: "session" | "weekly" | "monthly"): string {
+  if (kind === "session") return "Session";
+  if (kind === "weekly") return "Weekly";
+  return "Monthly";
+}
+
+function parseCodexEmbeddedRateLimits(
+  rl: Record<string, unknown>,
+  tsMs: number,
+): CodexCachedRateLimit | null {
+  const limitId = strField(rl, "limit_id");
+  if (limitId && limitId !== "codex") return null;
+
+  const windows: UsageLimitWindow[] = [];
+  for (const slot of ["primary", "secondary"] as const) {
+    const w = isRecord(rl[slot]) ? rl[slot] : undefined;
+    if (!w) continue;
+    const pct = finiteNumber(w.used_percent) ?? finiteNumber(w.used_percentage);
+    if (pct === undefined) continue;
+    const mins =
+      codexNonNegInt(w.window_minutes) ||
+      (slot === "primary" ? CODEX_SESSION_WINDOW_MINS : CODEX_WEEKLY_WINDOW_MINS);
+    const kind = codexKindForDuration(mins);
+    const resetsMs = parseTimestampMs(w.resets_at) ?? parseTimestampMs(w.reset_at);
+    windows.push({
+      id: slot,
+      kind,
+      label: codexLabelForKind(kind),
+      used_percent: codexClampPct(pct),
+      duration_mins: mins,
+      ...(resetsMs ? { resets_at_ms: resetsMs } : {}),
+    });
+  }
+  if (windows.length === 0) return null;
+  return {
+    source: "rollout",
+    observedAtMs: tsMs,
+    windows,
+  };
+}
+
+function readCodexDiskRateLimitCache(filePath: string): CodexCachedRateLimit | null {
+  if (!isSafeRegularFile(filePath)) return null;
+  let doc: unknown;
+  try {
+    doc = JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!isRecord(doc)) return null;
+
+  const windows: UsageLimitWindow[] = [];
+  const parseWin = (
+    raw: unknown,
+    id: string,
+    defaultMins: number,
+  ) => {
+    if (!isRecord(raw)) return;
+    const pct = finiteNumber(raw.used_percentage) ?? finiteNumber(raw.used_percent) ?? finiteNumber(raw.pct);
+    if (pct === undefined) return;
+    const mins = codexNonNegInt(raw.window_minutes) || defaultMins;
+    const kind = codexKindForDuration(mins);
+    const resetsMs = parseTimestampMs(raw.resets_at) ?? parseTimestampMs(raw.reset_at);
+    windows.push({
+      id,
+      kind,
+      label: codexLabelForKind(kind),
+      used_percent: codexClampPct(pct),
+      duration_mins: mins,
+      ...(resetsMs ? { resets_at_ms: resetsMs } : {}),
+    });
+  };
+
+  parseWin(doc.five_hour ?? doc.primary, "primary", CODEX_SESSION_WINDOW_MINS);
+  parseWin(doc.seven_day ?? doc.secondary, "secondary", CODEX_WEEKLY_WINDOW_MINS);
+  if (windows.length === 0) return null;
+
+  const observedAtMs =
+    parseTimestampMs(doc.updated_at) ??
+    (() => {
+      try {
+        return Math.trunc(statSync(filePath).mtimeMs);
+      } catch {
+        return Date.now();
+      }
+    })();
+
+  return {
+    source: strField(doc, "source") || "local-cache",
+    ...(strField(doc, "plan_type") ? { plan: strField(doc, "plan_type") } : {}),
+    observedAtMs,
+    windows,
+  };
+}
+
+function decodeCodexJwtClaims(token: string): { email: string; plan: string; accountId: string } {
+  const parts = token.trim().split(".");
+  if (parts.length < 2 || !parts[1]) return { email: "", plan: "", accountId: "" };
+  try {
+    const raw = Buffer.from(parts[1], "base64url").toString("utf8");
+    const claims = JSON.parse(raw) as unknown;
+    if (!isRecord(claims)) return { email: "", plan: "", accountId: "" };
+    const email = strField(claims, "email");
+    const auth = isRecord(claims["https://api.openai.com/auth"])
+      ? (claims["https://api.openai.com/auth"] as Record<string, unknown>)
+      : undefined;
+    const plan = strField(auth, "chatgpt_plan_type");
+    const accountId = strField(auth, "chatgpt_account_id");
+    return { email, plan, accountId };
+  } catch {
+    return { email: "", plan: "", accountId: "" };
+  }
+}
+
+function parseCodexWhamWindows(
+  payload: Record<string, unknown>,
+  plan: string,
+  nowMs: number,
+): UsageLimitWindow[] {
+  const rl = isRecord(payload.rate_limit) ? payload.rate_limit : undefined;
+  if (!rl) return [];
+
+  const isMonthlyPlan =
+    plan.toLowerCase() === "free" || plan.toLowerCase() === "go";
+  const slots: Array<{ id: string; w: unknown; fallbackMins: number }> = [
+    {
+      id: "primary",
+      w: rl.primary_window,
+      fallbackMins: isMonthlyPlan ? CODEX_MONTHLY_WINDOW_MINS : CODEX_SESSION_WINDOW_MINS,
+    },
+    {
+      id: "secondary",
+      w: rl.secondary_window,
+      fallbackMins: CODEX_WEEKLY_WINDOW_MINS,
+    },
+  ];
+
+  const windows: UsageLimitWindow[] = [];
+  for (const slot of slots) {
+    if (!isRecord(slot.w)) continue;
+    const pct = finiteNumber(slot.w.used_percent);
+    if (pct === undefined) continue;
+    const winSecs = finiteNumber(slot.w.limit_window_seconds);
+    const mins =
+      winSecs !== undefined && winSecs > 0
+        ? Math.trunc(winSecs / 60)
+        : slot.fallbackMins;
+    const kind = codexKindForDuration(mins);
+
+    let resetsAtMs: number | undefined;
+    const resetAt = finiteNumber(slot.w.reset_at) ?? finiteNumber(slot.w.resets_at);
+    const resetAfter = finiteNumber(slot.w.reset_after_seconds);
+    if (resetAt !== undefined && resetAt > 0) {
+      resetsAtMs = normalizeNumericTimestamp(resetAt);
+    } else if (resetAfter !== undefined && resetAfter > 0) {
+      resetsAtMs = Math.trunc(nowMs + resetAfter * 1000);
+    }
+
+    windows.push({
+      id: slot.id,
+      kind,
+      label: codexLabelForKind(kind),
+      used_percent: codexClampPct(pct),
+      duration_mins: mins,
+      ...(resetsAtMs ? { resets_at_ms: resetsAtMs } : {}),
+    });
+  }
+
+  return windows;
+}
+
+function parseCodexResetCredits(payload: Record<string, unknown>): ResetCredits | undefined {
+  for (const raw of [payload.reset_credits, payload.resetCredits, payload.credits]) {
+    if (!isRecord(raw)) continue;
+    const count = finiteNumber(raw.available_count) ?? finiteNumber(raw.availableCount);
+    if (count === undefined) continue;
+    const avail = Math.max(0, Math.trunc(count));
+    let earliestMs = 0;
+    const credits = Array.isArray(raw.credits) ? raw.credits : [];
+    for (const c of credits) {
+      if (!isRecord(c) || strField(c, "status") !== "available") continue;
+      const exp = finiteNumber(c.expires_at) ?? finiteNumber(c.expiresAt);
+      if (exp === undefined || exp <= 0) continue;
+      const expMs = normalizeNumericTimestamp(exp);
+      if (expMs > 0 && (earliestMs === 0 || expMs < earliestMs)) {
+        earliestMs = expMs;
+      }
+    }
+    return {
+      available_count: avail,
+      ...(earliestMs > 0 ? { next_expires_at_ms: earliestMs } : {}),
+    };
+  }
+  return undefined;
+}
+
+function normalizeCommandToken(raw: string): string {
+  const base = path.basename(raw.trim()).toLowerCase();
+  return base.replace(/\.exe$/u, "");
+}
+
+function isCodexMcpServerProcess(proc: ProcessInfoLite): boolean {
+  const joined = proc.cmdline.join(" ").toLowerCase();
+  if (joined.includes("grep") || joined.includes("app-server")) return false;
+  if (!joined.includes("mcp-server")) return false;
+  return proc.cmdline.some((arg) => normalizeCommandToken(arg) === "codex");
+}
+
+function resolveMcpParentCli(
+  ppid: number,
+  procs: ReadonlyMap<number, ProcessInfoLite>,
+): string {
+  const known = new Set([
+    "claude",
+    "codex",
+    "opencode",
+    "cursor",
+    "kilo",
+    "kimi",
+    "muse",
+    "antigravity",
+  ]);
+  let cur = ppid;
+  for (let depth = 0; depth < 4 && cur > 1; depth += 1) {
+    const p = procs.get(cur);
+    if (!p) break;
+    for (const arg of p.cmdline) {
+      const norm = normalizeCommandToken(arg);
+      if (known.has(norm)) return norm;
+    }
+    if (p.ppid === cur) break;
+    cur = p.ppid;
+  }
+  return "?";
+}
+
+function parseCodexMcpProfile(args: readonly string[]): string {
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i]!.trim();
+    if (tok === "--profile" && i + 1 < args.length) {
+      const val = args[i + 1]!.trim().replace(/^["']|["']$/g, "");
+      if (val) return val;
+    }
+    if (tok.startsWith("--profile=")) {
+      const val = tok.slice("--profile=".length).trim().replace(/^["']|["']$/g, "");
+      if (val) return val;
+    }
+    if (tok === "-c" && i + 1 < args.length) {
+      const next = args[i + 1]!.trim();
+      if (next.startsWith("profile=")) {
+        const val = next.slice("profile=".length).trim().replace(/^["']|["']$/g, "");
+        if (val) return val;
+      }
+    }
+    const idx = tok.indexOf("profile=");
+    if (idx >= 0) {
+      const tail = tok.slice(idx + "profile=".length).split(/\s+/)[0] ?? "";
+      const val = tail.replace(/^["']|["']$/g, "");
+      if (val) return val;
+    }
+  }
+  return "";
+}
+
+function sumProcessTreeRssKb(rootPid: number, snapshot: ProcessSnapshotLike): number {
+  const visited = new Set<number>();
+  const queue: number[] = [rootPid];
+  let total = 0;
+  while (queue.length > 0) {
+    const pid = queue.shift()!;
+    if (visited.has(pid)) continue;
+    visited.add(pid);
+    const proc = snapshot.processes.get(pid);
+    if (proc && Number.isFinite(proc.rssKb) && proc.rssKb > 0) {
+      total += proc.rssKb;
+    }
+    const children = snapshot.childrenByPid.get(pid);
+    if (children) {
+      for (const childPid of children) {
+        if (!visited.has(childPid)) queue.push(childPid);
+      }
+    }
+  }
+  return total;
 }
