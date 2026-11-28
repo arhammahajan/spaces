@@ -1,8 +1,17 @@
 import type { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { TokenUsage, UsageLimitWindow } from "@spaces/types";
 import type { VendorSessionLookup } from "../../resurrect/capture";
+import {
+  isSafeRegularFile,
+  resolveProfileEnv,
+  resolveProfileHome,
+  safeLimitFetch,
+  sanitizeAndRedact,
+  sha256Fingerprint,
+} from "../../telemetry/helpers";
 import {
   listJsonStoreConversations,
   parseJsonOrJsonlLog,
@@ -33,10 +42,21 @@ import type {
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   ParsedLogMessage,
+  ProviderUsageLimits,
+  QuotaQuery,
+  SessionMetrics,
+  SessionTelemetryQuery,
   StopAndFlushOptions,
+  UsageRecordInput,
+  UsageScanOptions,
 } from "../types";
 
 const MAX_DERIVED_TITLE_LEN = 120;
+const TELEMETRY_MAX_HISTORY = 64;
+const SESSION_WINDOW_MINS = 300;
+const WEEKLY_WINDOW_MINS = 10080;
+const OPENCODE_USAGE_API_URL = "https://opencode.ai/zen/go/v1/usage";
+const OPENCODE_DB_NAME_RE = /^opencode(?:-[a-zA-Z0-9_-]+)?\.db$/;
 
 const OPENCODE_DB_REL = path.join(".local", "share", "opencode", "opencode.db");
 const OPENCODE_JSON_SPEC: JsonStoreScanSpec = {
@@ -646,4 +666,724 @@ export class OpenCodePlugin implements HarnessPlugin {
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
   }
+
+  readUsage(opts: UsageScanOptions): UsageRecordInput[] {
+    if (opts.signal?.aborted) return [];
+    const homeDir = opts.homeDir.trim();
+    if (!homeDir) return [];
+
+    const roots = resolveOpenCodeUsageDirs(homeDir, opts.isRealHome, opts.env);
+    const seenDedupe = new Set<string>();
+    const all: UsageRecordInput[] = [];
+
+    for (const root of roots) {
+      if (opts.signal?.aborted) break;
+      try {
+        if (!statSync(root).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+
+      // 1. Scan opencode*.db SQLite databases (opencode.db first).
+      let dbNames: string[] = [];
+      try {
+        const entries = readdirSync(root, { withFileTypes: true });
+        dbNames = entries
+          .filter((e) => !e.isDirectory() && OPENCODE_DB_NAME_RE.test(e.name))
+          .map((e) => e.name)
+          .sort((a, b) => {
+            if (a === "opencode.db") return -1;
+            if (b === "opencode.db") return 1;
+            return a < b ? -1 : a > b ? 1 : 0;
+          });
+      } catch {
+        dbNames = [];
+      }
+
+      for (const name of dbNames) {
+        if (opts.signal?.aborted) break;
+        const dbPath = path.join(root, name);
+        if (!isSafeRegularFile(dbPath)) continue;
+        const recs = scanOpenCodeSqliteUsage(dbPath, opts, seenDedupe);
+        all.push(...recs);
+      }
+
+      // 2. Scan legacy <root>/storage/message/**/*.json files.
+      const legacyRoot = path.join(root, "storage", "message");
+      if (existsSync(legacyRoot)) {
+        const jsonFiles: string[] = [];
+        walkOpenCodeJsonFiles(legacyRoot, jsonFiles, opts.signal);
+        for (const filePath of jsonFiles) {
+          if (opts.signal?.aborted) break;
+          if (!isSafeRegularFile(filePath)) continue;
+          const id = path.basename(filePath, path.extname(filePath));
+          if (id && seenDedupe.has(`opencode:${id}`)) continue;
+          if (opts.sinceMs) {
+            try {
+              const st = statSync(filePath);
+              if (st.mtimeMs < opts.sinceMs) continue;
+            } catch {
+              continue;
+            }
+          }
+          let raw: string;
+          try {
+            raw = readFileSync(filePath, "utf8");
+          } catch {
+            continue;
+          }
+          const rec = parseOpenCodeUsageMessage(raw, {
+            id,
+            sessionId: "",
+            tsMs: 0,
+            directory: "",
+            filePath,
+            profile: opts.profile,
+          });
+          if (!rec) continue;
+          if (opts.sinceMs && rec.tsMs < opts.sinceMs) continue;
+          if (rec.dedupeKey) {
+            if (seenDedupe.has(rec.dedupeKey)) continue;
+            seenDedupe.add(rec.dedupeKey);
+          }
+          all.push(rec);
+        }
+      }
+    }
+
+    return all;
+  }
+
+  readSessionTelemetry(q: SessionTelemetryQuery): SessionMetrics | null {
+    if (q.signal?.aborted) return null;
+    const dbPath = resolveOpenCodeTelemetryDbPath(q);
+    if (!dbPath || !isSafeRegularFile(dbPath)) return null;
+
+    return withReadOnlySqlite<SessionMetrics | null>(dbPath, (db) => {
+      const sessionTable = ["session_v2", "session"].find((t) => sqliteTableExists(db, t));
+      if (!sessionTable) return null;
+
+      const cols = sqliteTableColumns(db, sessionTable);
+      const colExpr = (name: string): string => (cols.has(name.toLowerCase()) ? name : "NULL");
+      const selectClause = `SELECT ${colExpr("id")} AS id, ${colExpr("title")} AS title, ${colExpr("directory")} AS directory, ${colExpr("model")} AS model FROM ${sessionTable}`;
+
+      let sessionRow:
+        | { id: string | null; title: string | null; directory: string | null; model: string | null }
+        | null
+        | undefined = null;
+
+      const sid = (q.sessionId ?? "").trim();
+      const cwd = (q.cwd ?? "").trim();
+      if (sid) {
+        sessionRow = db
+          .query<
+            { id: string | null; title: string | null; directory: string | null; model: string | null },
+            [string]
+          >(`${selectClause} WHERE id = ? LIMIT 1`)
+          .get(sid);
+      } else if (cwd) {
+        const orderCol = cols.has("time_updated") ? "time_updated" : "time_created";
+        sessionRow = db
+          .query<
+            { id: string | null; title: string | null; directory: string | null; model: string | null },
+            [string]
+          >(`${selectClause} WHERE directory = ? ORDER BY ${orderCol} DESC LIMIT 1`)
+          .get(cwd);
+      } else {
+        return null;
+      }
+
+      if (!sessionRow) return null;
+      const sessionId = (sessionRow.id ?? "").trim();
+      if (!sessionId) return null;
+
+      const usage: TokenUsage = {
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_usd: 0,
+        cost_priced: false,
+      };
+      let model = parseSqliteModel(sessionRow.model);
+      const summary = sanitizeAndRedact(sessionRow.title ?? "", 160);
+      let turnCount = 0;
+      let contextTokens = 0;
+      let maxContextTokens = 0;
+      const tokenHistory: number[] = [];
+      const contextHistory: number[] = [];
+
+      if (sqliteTableExists(db, "message")) {
+        try {
+          const rows = db
+            .query<{ data: string | null }, [string]>(
+              `SELECT data FROM message WHERE session_id = ? ORDER BY time_created ASC`,
+            )
+            .all(sessionId);
+
+          let latestModel = "";
+          let latestProvider = "";
+          for (const row of rows) {
+            if (!row.data) continue;
+            let doc: unknown;
+            try {
+              doc = JSON.parse(row.data);
+            } catch {
+              continue;
+            }
+            if (!doc || typeof doc !== "object" || Array.isArray(doc)) continue;
+            const rec = doc as Record<string, unknown>;
+            if (typeof rec.role === "string" && rec.role.trim().toLowerCase() !== "assistant") {
+              continue;
+            }
+
+            turnCount += 1;
+
+            if (typeof rec.modelID === "string" && rec.modelID.trim()) {
+              latestModel = rec.modelID.trim();
+            } else if (rec.model && typeof rec.model === "object" && !Array.isArray(rec.model)) {
+              const mObj = rec.model as Record<string, unknown>;
+              const m = String(mObj.modelID ?? mObj.id ?? "").trim();
+              if (m) latestModel = m;
+              if (typeof mObj.providerID === "string" && mObj.providerID.trim()) {
+                latestProvider = mObj.providerID.trim();
+              }
+            }
+            if (typeof rec.providerID === "string" && rec.providerID.trim()) {
+              latestProvider = rec.providerID.trim();
+            }
+
+            if (typeof rec.cost === "number" && Number.isFinite(rec.cost) && rec.cost > 0) {
+              usage.cost_usd += rec.cost;
+            }
+
+            if (rec.tokens && typeof rec.tokens === "object" && !Array.isArray(rec.tokens)) {
+              const toks = rec.tokens as Record<string, unknown>;
+              const inp = ocNonNegInt(toks.input);
+              const out = ocNonNegInt(toks.output);
+              const reasoning = ocNonNegInt(toks.reasoning);
+              let cacheRead = 0;
+              let cacheWrite = 0;
+              if (toks.cache && typeof toks.cache === "object" && !Array.isArray(toks.cache)) {
+                const c = toks.cache as Record<string, unknown>;
+                cacheRead = ocNonNegInt(c.read);
+                cacheWrite = ocNonNegInt(c.write);
+              }
+
+              usage.input_tokens += inp;
+              usage.output_tokens += out;
+              usage.reasoning_tokens += reasoning;
+              usage.cache_read_tokens += cacheRead;
+              usage.cache_write_tokens += cacheWrite;
+
+              const turnTotal = inp + out + reasoning + cacheRead + cacheWrite;
+              if (turnTotal > 0) {
+                appendCapped(tokenHistory, turnTotal, TELEMETRY_MAX_HISTORY);
+              }
+
+              let turnCtx = inp + cacheRead;
+              if (turnCtx === 0 && cacheWrite > 0) turnCtx = inp + cacheWrite;
+              if (turnCtx === 0) turnCtx = inp + out;
+              if (turnCtx > 0) {
+                contextTokens = turnCtx;
+                if (turnCtx > maxContextTokens) maxContextTokens = turnCtx;
+                appendCapped(contextHistory, turnCtx, TELEMETRY_MAX_HISTORY);
+              }
+            }
+          }
+
+          if (latestProvider && latestModel) {
+            model = `${latestProvider}/${latestModel}`;
+          } else if (latestModel) {
+            model = latestModel;
+          }
+        } catch {
+          // Ignore query failure.
+        }
+      }
+
+      if (contextTokens === 0 && usage.input_tokens + usage.output_tokens > 0) {
+        contextTokens = usage.input_tokens + usage.output_tokens;
+      }
+      if (usage.cost_usd > 0) {
+        usage.cost_priced = true;
+      }
+
+      return {
+        sessionId,
+        ...(model ? { model } : {}),
+        ...(summary ? { summary } : {}),
+        usage,
+        contextTokens,
+        contextWindow: estimateContextWindow(model, maxContextTokens),
+        turnCount,
+        compactions: 0,
+        ...(usage.cost_usd > 0 ? { costUsd: usage.cost_usd } : {}),
+        tokenHistory,
+        contextHistory,
+      };
+    });
+  }
+
+  async readQuota(q: QuotaQuery): Promise<ProviderUsageLimits | null> {
+    const nowMs = Date.now();
+    const unavailable = (
+      reason: "unsupported" | "missing_credentials" | "probe_failed" | "rate_limited",
+      message: string,
+    ): ProviderUsageLimits => ({
+      provider: "opencode",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      source: "api",
+      observedAtMs: nowMs,
+      windows: [],
+      unavailable: { reason, message },
+    });
+
+    let apiKey = "";
+    try {
+      apiKey = resolveOpenCodeQuotaApiKey(q);
+    } catch {
+      return unavailable("probe_failed", "Could not read OpenCode credentials.");
+    }
+
+    if (!apiKey) {
+      return unavailable("missing_credentials", "OpenCode Go credentials not found.");
+    }
+    if (q.mode === "localOnly") {
+      return null;
+    }
+
+    let resp;
+    try {
+      resp = await safeLimitFetch(OPENCODE_USAGE_API_URL, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        fetchFn: q.fetchFn,
+        signal: q.signal,
+      });
+    } catch {
+      return unavailable("probe_failed", "OpenCode Go could not read usage.");
+    }
+
+    if (resp.status === 403) {
+      return unavailable("unsupported", "OpenCode Go subscription is not active.");
+    }
+    if (resp.status === 429) {
+      return unavailable("rate_limited", "OpenCode Go usage endpoint rate limited.");
+    }
+    if (!resp.ok) {
+      return unavailable("probe_failed", `OpenCode Go usage endpoint returned HTTP ${resp.status}.`);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(resp.bodyText);
+    } catch {
+      return unavailable("probe_failed", "OpenCode Go returned invalid usage payload.");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return unavailable("probe_failed", "OpenCode Go returned invalid usage payload.");
+    }
+    const usageObj = (parsed as Record<string, unknown>).usage;
+    if (!usageObj || typeof usageObj !== "object" || Array.isArray(usageObj)) {
+      return unavailable("probe_failed", "OpenCode Go returned invalid usage payload.");
+    }
+    const u = usageObj as Record<string, unknown>;
+
+    const windows: UsageLimitWindow[] = [];
+    const addWindow = (
+      raw: unknown,
+      id: string,
+      kind: "session" | "weekly" | "monthly",
+      label: string,
+      durationMins?: number,
+    ) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      const w = raw as Record<string, unknown>;
+      if (typeof w.percent !== "number" || !Number.isFinite(w.percent)) return;
+      const resetsAtMs =
+        typeof w.resetsAt === "string" && w.resetsAt.trim()
+          ? Date.parse(w.resetsAt.trim())
+          : undefined;
+      windows.push({
+        id,
+        label,
+        kind,
+        used_percent: Math.max(0, Math.min(100, w.percent)),
+        ...(durationMins !== undefined ? { duration_mins: durationMins } : {}),
+        ...(resetsAtMs !== undefined && Number.isFinite(resetsAtMs) && resetsAtMs > 0
+          ? { resets_at_ms: resetsAtMs }
+          : {}),
+      });
+    };
+
+    addWindow(u.rolling, "go_rolling", "session", "Go · Session", SESSION_WINDOW_MINS);
+    addWindow(u.weekly, "go_weekly", "weekly", "Go · Weekly", WEEKLY_WINDOW_MINS);
+    addWindow(u.monthly, "go_monthly", "monthly", "Go · Monthly");
+
+    return {
+      provider: "opencode",
+      profile: q.profile,
+      ...(q.displayName ? { displayName: q.displayName } : {}),
+      plan: "Go",
+      source: "api",
+      observedAtMs: nowMs,
+      credentialFingerprint: sha256Fingerprint("opencode-go", apiKey),
+      windows,
+    };
+  }
+}
+
+function ocNonNegInt(val: unknown): number {
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) return 0;
+  return Math.trunc(val);
+}
+
+function appendCapped(arr: number[], value: number, maxLen: number): void {
+  arr.push(value);
+  if (arr.length > maxLen) {
+    arr.splice(0, arr.length - maxLen);
+  }
+}
+
+function estimateContextWindow(model: string, maxObserved: number): number {
+  const low = model.toLowerCase();
+  let base = 200_000;
+  if (low.includes("1m") || low.includes("gemini-2") || low.includes("gemini-1.5")) {
+    base = 1_000_000;
+  } else if (low.includes("gpt-5") || low.includes("codex")) {
+    base = 272_000;
+  }
+  if (maxObserved > base) {
+    return maxObserved > 400_000 ? 1_000_000 : Math.max(base, maxObserved);
+  }
+  return base;
+}
+
+function expandOpenCodeHomePath(raw: string, homeDir: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/")) return path.join(homeDir, trimmed.slice(2));
+  return trimmed;
+}
+
+function resolveOpenCodeUsageDirs(
+  homeDir: string,
+  isRealHome: boolean,
+  env?: Record<string, string | undefined>,
+): string[] {
+  const dirs = new Set<string>();
+  const dataDirEnv = (
+    env?.OPENCODE_DATA_DIR ??
+    (isRealHome ? process.env.OPENCODE_DATA_DIR : undefined) ??
+    ""
+  ).trim();
+  if (dataDirEnv) {
+    for (const part of dataDirEnv.split(",")) {
+      const expanded = expandOpenCodeHomePath(part, homeDir);
+      if (expanded) dirs.add(expanded);
+    }
+  }
+  const xdgEnv = (
+    env?.XDG_DATA_HOME ??
+    (isRealHome ? process.env.XDG_DATA_HOME : undefined) ??
+    ""
+  ).trim();
+  if (xdgEnv && path.isAbsolute(xdgEnv)) {
+    dirs.add(path.join(xdgEnv, "opencode"));
+  }
+  dirs.add(path.join(homeDir, ".local", "share", "opencode"));
+  if (!isRealHome && existsSync(path.join(homeDir, "opencode"))) {
+    dirs.add(path.join(homeDir, "opencode"));
+  }
+  return Array.from(dirs);
+}
+
+function walkOpenCodeJsonFiles(dir: string, out: string[], signal?: AbortSignal, depth = 0): void {
+  if (depth > 8 || signal?.aborted) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (signal?.aborted) return;
+    if (entry.isSymbolicLink()) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkOpenCodeJsonFiles(full, out, signal, depth + 1);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".json")) {
+      out.push(full);
+    }
+  }
+}
+
+function scanOpenCodeSqliteUsage(
+  dbPath: string,
+  opts: UsageScanOptions,
+  seenDedupe: Set<string>,
+): UsageRecordInput[] {
+  const out = withReadOnlySqlite<UsageRecordInput[]>(dbPath, (db) => {
+    const sessionDirs = new Map<string, string>();
+    for (const table of ["session", "session_v2"]) {
+      if (!sqliteTableExists(db, table)) continue;
+      const cols = sqliteTableColumns(db, table);
+      if (!cols.has("id")) continue;
+      const dirCol = cols.has("directory")
+        ? "directory"
+        : cols.has("cwd")
+          ? "cwd"
+          : cols.has("project_dir")
+            ? "project_dir"
+            : "";
+      if (!dirCol) continue;
+      try {
+        const rows = db
+          .query<{ id: string | null; dir: string | null }, []>(
+            `SELECT id, ${dirCol} AS dir FROM ${table}`,
+          )
+          .all();
+        for (const r of rows) {
+          const sid = (r.id ?? "").trim();
+          const d = (r.dir ?? "").trim();
+          if (sid && d && !sessionDirs.has(sid)) {
+            sessionDirs.set(sid, d);
+          }
+        }
+      } catch {
+        // Ignore query error.
+      }
+    }
+
+    const records: UsageRecordInput[] = [];
+    for (const table of ["message", "session_message"]) {
+      if (!sqliteTableExists(db, table)) continue;
+      const cols = sqliteTableColumns(db, table);
+      if (!cols.has("data")) continue;
+
+      const idExpr = cols.has("id") ? "id" : "''";
+      const sessionExpr = cols.has("session_id") ? "session_id" : "''";
+      const createdExpr = cols.has("time_created") ? "time_created" : "NULL";
+
+      const where: string[] = [];
+      const params: Array<string | number> = [];
+      if (table === "session_message" && cols.has("type")) {
+        where.push("type = 'assistant'");
+      }
+      if (cols.has("time_created") && opts.sinceMs && opts.sinceMs > 0) {
+        where.push("time_created >= ?");
+        params.push(opts.sinceMs);
+      }
+
+      const sql = `SELECT ${idExpr} AS id, ${sessionExpr} AS session_id, data, ${createdExpr} AS time_created FROM ${table}${
+        where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""
+      }`;
+
+      try {
+        const rows = db
+          .query<
+            {
+              id: string | null;
+              session_id: string | null;
+              data: string | null;
+              time_created: unknown;
+            },
+            Array<string | number>
+          >(sql)
+          .all(...params);
+
+        for (const row of rows) {
+          if (opts.signal?.aborted) break;
+          if (!row.data) continue;
+          const sid = (row.session_id ?? "").trim();
+          const rec = parseOpenCodeUsageMessage(row.data, {
+            id: (row.id ?? "").trim(),
+            sessionId: sid,
+            tsMs: normalizeEpochMs(row.time_created),
+            directory: sessionDirs.get(sid) ?? "",
+            filePath: dbPath,
+            profile: opts.profile,
+          });
+          if (!rec) continue;
+          if (opts.sinceMs && rec.tsMs < opts.sinceMs) continue;
+          if (rec.dedupeKey) {
+            if (seenDedupe.has(rec.dedupeKey)) continue;
+            seenDedupe.add(rec.dedupeKey);
+          }
+          records.push(rec);
+        }
+      } catch {
+        // Ignore table query error.
+      }
+    }
+
+    return records;
+  });
+
+  return out ?? [];
+}
+
+function parseOpenCodeUsageMessage(
+  raw: string,
+  fb: {
+    id: string;
+    sessionId: string;
+    tsMs: number;
+    directory: string;
+    filePath: string;
+    profile?: string;
+  },
+): UsageRecordInput | null {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+  const msg = doc as Record<string, unknown>;
+
+  if (typeof msg.role === "string" && msg.role.trim() !== "" && msg.role.trim() !== "assistant") {
+    return null;
+  }
+  if (!msg.tokens || typeof msg.tokens !== "object" || Array.isArray(msg.tokens)) {
+    return null;
+  }
+  const toks = msg.tokens as Record<string, unknown>;
+
+  let model = "";
+  if (msg.model && typeof msg.model === "object" && !Array.isArray(msg.model)) {
+    const m = msg.model as Record<string, unknown>;
+    model = String(m.id ?? m.modelID ?? "").trim();
+  }
+  if (!model && typeof msg.modelID === "string") {
+    model = msg.modelID.trim();
+  }
+  if (!model) return null;
+
+  let tsMs = 0;
+  if (msg.time && typeof msg.time === "object" && !Array.isArray(msg.time)) {
+    tsMs = normalizeEpochMs((msg.time as Record<string, unknown>).created);
+  }
+  if (tsMs <= 0) tsMs = fb.tsMs;
+  if (tsMs <= 0) return null;
+
+  let cachedInput = 0;
+  let cacheCreation = 0;
+  if (toks.cache && typeof toks.cache === "object" && !Array.isArray(toks.cache)) {
+    const c = toks.cache as Record<string, unknown>;
+    cachedInput = ocNonNegInt(c.read);
+    cacheCreation = ocNonNegInt(c.write);
+  }
+  const uncachedInput = ocNonNegInt(toks.input);
+  const reasoningTokens = ocNonNegInt(toks.reasoning);
+  const outputTokens = ocNonNegInt(toks.output) + reasoningTokens;
+
+  if (uncachedInput + cachedInput + cacheCreation + outputTokens <= 0) {
+    return null;
+  }
+
+  const id = fb.id || (typeof msg.id === "string" ? msg.id.trim() : "");
+  const dedupeKey = id ? `opencode:${id}` : undefined;
+  const sessionId = fb.sessionId || (typeof msg.sessionID === "string" ? msg.sessionID.trim() : "");
+
+  let cwd = fb.directory;
+  if (!cwd && typeof msg.directory === "string") cwd = msg.directory.trim();
+  if (!cwd && typeof msg.cwd === "string") cwd = msg.cwd.trim();
+  if (!cwd && msg.path && typeof msg.path === "object" && !Array.isArray(msg.path)) {
+    const p = msg.path as Record<string, unknown>;
+    cwd = String(p.cwd ?? p.root ?? "").trim();
+  }
+
+  const reportedCostUsd =
+    typeof msg.cost === "number" && Number.isFinite(msg.cost) && msg.cost > 0
+      ? msg.cost
+      : undefined;
+
+  return {
+    filePath: fb.filePath,
+    ...(dedupeKey ? { dedupeKey } : {}),
+    provider: "opencode",
+    ...(fb.profile ? { profile: fb.profile } : {}),
+    sessionId,
+    ...(cwd ? { cwd } : {}),
+    model,
+    speed: "standard",
+    tsMs,
+    uncachedInput,
+    cachedInput,
+    cacheCreation,
+    outputTokens,
+    reasoningTokens,
+    ...(reportedCostUsd !== undefined ? { reportedCostUsd } : {}),
+  };
+}
+
+function resolveOpenCodeTelemetryDbPath(q: SessionTelemetryQuery): string {
+  const candidates: string[] = [];
+  if (q.homeDir.trim()) {
+    candidates.push(path.join(q.homeDir.trim(), ".local", "share", "opencode", "opencode.db"));
+  }
+  for (const r of q.configRoots) {
+    const trimmed = r.trim();
+    if (trimmed) {
+      candidates.push(path.join(trimmed, "opencode.db"));
+      candidates.push(path.join(trimmed, "opencode", "opencode.db"));
+    }
+  }
+  const xdg = (process.env.XDG_DATA_HOME ?? "").trim();
+  if (xdg) {
+    candidates.push(path.join(xdg, "opencode", "opencode.db"));
+  }
+  for (const c of candidates) {
+    if (isSafeRegularFile(c)) return c;
+  }
+  return "";
+}
+
+function resolveOpenCodeQuotaApiKey(q: QuotaQuery): string {
+  let authDoc: Record<string, unknown> | null = null;
+  const rawAuthContent = resolveProfileEnv(q, "OPENCODE_AUTH_CONTENT");
+  if (rawAuthContent) {
+    const parsed = JSON.parse(rawAuthContent) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      authDoc = parsed as Record<string, unknown>;
+    }
+  } else {
+    let dataHome = resolveProfileEnv(q, "XDG_DATA_HOME");
+    if (!dataHome) {
+      const homeDir = resolveProfileHome(q);
+      if (homeDir) {
+        dataHome = path.join(homeDir, ".local", "share");
+      }
+    }
+    if (dataHome) {
+      const authPath = path.join(dataHome, "opencode", "auth.json");
+      if (isSafeRegularFile(authPath)) {
+        const raw = readFileSync(authPath, "utf8");
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          authDoc = parsed as Record<string, unknown>;
+        }
+      }
+    }
+  }
+
+  if (authDoc) {
+    const go = authDoc["opencode-go"];
+    if (go && typeof go === "object" && !Array.isArray(go)) {
+      const goObj = go as Record<string, unknown>;
+      if (goObj.type === "api" && typeof goObj.key === "string" && goObj.key.trim()) {
+        return goObj.key.trim();
+      }
+    }
+  }
+
+  return resolveProfileEnv(q, "OPENCODE_API_KEY");
 }
