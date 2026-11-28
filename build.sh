@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the unified Spaces Rust CLI/TUI binary and verify TypeScript workspaces.
+# Build the unified Spaces Rust CLI/TUI binary and symlink it at ./spaces.
 set -euo pipefail
 
 cd "$(dirname "$0")"
