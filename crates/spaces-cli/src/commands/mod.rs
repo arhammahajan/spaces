@@ -1,8 +1,16 @@
 pub mod attach;
+#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
+pub mod doctor;
 pub mod handoff;
 pub mod ls;
+#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
+pub mod prompt;
 pub mod search;
+#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
+pub mod shell_init;
 pub mod spawn;
+#[allow(dead_code)] // Wired in main.rs after Step 12 Track A + B merge
+pub mod status;
 pub mod status_bar;
 pub mod tui;
 
