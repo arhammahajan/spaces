@@ -12,6 +12,36 @@ use spaces_types::{ConversationEntry, ConversationSearchHit, SnippetSpan};
 use crate::theme;
 use crate::widgets::chrome::{self, TextInput};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SearchScope {
+    #[default]
+    All,
+    User,
+    Titles,
+}
+
+impl SearchScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::User => "user",
+            Self::Titles => "titles",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::User,
+            Self::User => Self::Titles,
+            Self::Titles => Self::All,
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationsAction {
@@ -20,6 +50,10 @@ pub enum ConversationsAction {
     RunSearch {
         query: String,
         agent: Option<String>,
+        scope: SearchScope,
+    },
+    Reindex {
+        force: bool,
     },
     Refresh,
     Back,
@@ -32,6 +66,10 @@ pub struct ConversationsViewState {
     pub search_query: String,
     pub search_active: bool,
     pub agent_filter: Option<String>,
+    pub scope: SearchScope,
+    pub indexed_messages: u32,
+    pub pending_sources: u32,
+    pub reindexing: bool,
     pub selected: usize,
     pub list_state: ListState,
     pub loading: bool,
@@ -59,6 +97,12 @@ impl ConversationsViewState {
         self.searching = false;
         self.selected = 0;
         self.clamp_selection();
+    }
+
+    pub fn set_index_stats(&mut self, indexed_messages: u32, pending_sources: u32) {
+        self.indexed_messages = indexed_messages;
+        self.pending_sources = pending_sources;
+        self.reindexing = false;
     }
 
     pub fn showing_search_results(&self) -> bool {
@@ -194,6 +238,24 @@ impl ConversationsViewState {
                 self.cycle_agent_filter();
                 ConversationsAction::None
             }
+            KeyCode::Char('s') => {
+                self.scope = self.scope.next();
+                let query = self.search_query.trim().to_owned();
+                if !query.is_empty() {
+                    self.searching = true;
+                    ConversationsAction::RunSearch {
+                        query,
+                        agent: self.agent_filter.clone(),
+                        scope: self.scope,
+                    }
+                } else {
+                    ConversationsAction::None
+                }
+            }
+            KeyCode::Char('R') => {
+                self.reindexing = true;
+                ConversationsAction::Reindex { force: true }
+            }
             KeyCode::Char('r') => ConversationsAction::Refresh,
             KeyCode::Esc => {
                 if !self.search_hits.is_empty() || !self.search_query.is_empty() {
@@ -228,6 +290,7 @@ impl ConversationsViewState {
                     ConversationsAction::RunSearch {
                         query,
                         agent: self.agent_filter.clone(),
+                        scope: self.scope,
                     }
                 }
             }
@@ -281,15 +344,31 @@ pub fn render_conversations(frame: &mut Frame, area: Rect, state: &mut Conversat
         .map(|a| format!("agent: {a}"))
         .unwrap_or_else(|| "agent: all".to_owned());
 
-    let mut right_header = vec![Span::styled(
-        format!(" {agent_label} "),
-        if state.agent_filter.is_some() {
-            theme::active_pill()
-        } else {
-            theme::inactive_pill()
-        },
-    )];
-    if state.searching {
+    let mut right_header = vec![
+        Span::styled(
+            format!("[scope: {}]", state.scope.label()),
+            if state.scope != SearchScope::All {
+                theme::active_pill()
+            } else {
+                theme::inactive_pill()
+            },
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" {agent_label} "),
+            if state.agent_filter.is_some() {
+                theme::active_pill()
+            } else {
+                theme::inactive_pill()
+            },
+        ),
+    ];
+    if state.reindexing {
+        right_header.push(Span::styled(
+            " reindexing… ",
+            Style::default().fg(theme::YELLOW),
+        ));
+    } else if state.searching {
         right_header.push(Span::styled(
             " searching… ",
             Style::default().fg(theme::YELLOW),
@@ -298,15 +377,25 @@ pub fn render_conversations(frame: &mut Frame, area: Rect, state: &mut Conversat
         right_header.push(Span::styled(" loading… ", theme::muted()));
     }
 
-    chrome::render_header_bar(
-        frame,
-        header_area,
-        vec![
-            Span::styled(" Conversations ", theme::accent()),
-            Span::styled(format!("({})", state.entries.len()), theme::muted()),
-        ],
-        right_header,
-    );
+    let mut left_header = vec![
+        Span::styled(" Conversations ", theme::accent()),
+        Span::styled(format!("({})", state.entries.len()), theme::muted()),
+    ];
+    if state.indexed_messages > 0 || state.pending_sources > 0 {
+        left_header.push(Span::styled(" · ", theme::muted()));
+        left_header.push(Span::styled(
+            format!("{} msgs", state.indexed_messages),
+            theme::subtext(),
+        ));
+        if state.pending_sources > 0 {
+            left_header.push(Span::styled(
+                format!(" · {} pending", state.pending_sources),
+                Style::default().fg(theme::YELLOW),
+            ));
+        }
+    }
+
+    chrome::render_header_bar(frame, header_area, left_header, right_header);
 
     let search_input = TextInput::new(&state.search_query);
     let count_label = if state.showing_search_results() {
@@ -383,8 +472,10 @@ pub fn render_conversations(frame: &mut Frame, area: Rect, state: &mut Conversat
             ("j/k", "move"),
             ("Enter", "resume"),
             ("/", "search"),
+            ("s", "scope"),
             ("a", "agent"),
             ("r", "refresh"),
+            ("R", "reindex"),
             ("Esc/q", "back"),
         ]
     };
@@ -715,10 +806,34 @@ mod tests {
             ConversationsAction::RunSearch {
                 query: "rpc".into(),
                 agent: Some("codex".into()),
+                scope: SearchScope::All,
             }
         );
         assert!(!state.search_active);
         assert!(state.searching);
+
+        // 's' cycles scope and re-runs active search query
+        let rerun = state.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(state.scope, SearchScope::User);
+        assert_eq!(
+            rerun,
+            ConversationsAction::RunSearch {
+                query: "rpc".into(),
+                agent: Some("codex".into()),
+                scope: SearchScope::User,
+            }
+        );
+
+        let rerun_titles = state.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(state.scope, SearchScope::Titles);
+        assert_eq!(
+            rerun_titles,
+            ConversationsAction::RunSearch {
+                query: "rpc".into(),
+                agent: Some("codex".into()),
+                scope: SearchScope::Titles,
+            }
+        );
 
         // Esc clears search query first, second Esc returns Back
         assert_eq!(
@@ -726,6 +841,25 @@ mod tests {
             ConversationsAction::None
         );
         assert!(state.search_query.is_empty());
+
+        // 's' without active query cycles scope without emitting RunSearch
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('s'))),
+            ConversationsAction::None
+        );
+        assert_eq!(state.scope, SearchScope::All);
+
+        // 'R' emits force Reindex
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('R'))),
+            ConversationsAction::Reindex { force: true }
+        );
+        assert!(state.reindexing);
+        state.set_index_stats(420, 3);
+        assert!(!state.reindexing);
+        assert_eq!(state.indexed_messages, 420);
+        assert_eq!(state.pending_sources, 3);
+
         assert_eq!(
             state.handle_key(key(KeyCode::Esc)),
             ConversationsAction::Back
@@ -740,8 +874,9 @@ mod tests {
     fn renders_entries_and_search_hits_on_test_backend() {
         let mut state = ConversationsViewState::new();
         state.set_entries(sample_entries());
+        state.set_index_stats(256, 2);
 
-        let backend = TestBackend::new(90, 20);
+        let backend = TestBackend::new(110, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| state.render(frame, frame.area()))
@@ -749,10 +884,13 @@ mod tests {
 
         let buf = terminal.backend().buffer();
         let text: String = (0..20)
-            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Conversations"));
+        assert!(text.contains("256 msgs"));
+        assert!(text.contains("2 pending"));
+        assert!(text.contains("[scope: all]"));
         assert!(text.contains("Refactor daemon RPC"));
         assert!(text.contains("[claude]"));
 
@@ -771,7 +909,7 @@ mod tests {
             .unwrap();
         let buf = terminal.backend().buffer();
         let hit_text: String = (0..20)
-            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(hit_text.contains("1 hits"));

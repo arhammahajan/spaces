@@ -1,6 +1,7 @@
 pub mod attach;
 pub mod handoff;
 pub mod ls;
+pub mod search;
 pub mod spawn;
 pub mod status_bar;
 pub mod tui;

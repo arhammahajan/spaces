@@ -15,7 +15,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
-use spaces_types::rpc::rpc_methods;
+use spaces_types::rpc::{BackendConversationsReindexResult, rpc_methods};
 use spaces_types::{
     BackendVerb, BackendVerbResult, ConversationEntry, ConversationSearchHit,
     ConversationSearchRequest, ExitedSpace, HarnessEntry, HookDetail, HookRemoveOutcomeParams,
@@ -118,8 +118,13 @@ pub enum AppMessage {
     },
     HarnessesLoaded(Vec<HarnessEntry>),
     SharedLoaded(SharedSnapshot),
-    ConversationsLoaded(Vec<ConversationEntry>),
+    ConversationsLoaded {
+        entries: Vec<ConversationEntry>,
+        indexed_messages: u32,
+        pending_sources: u32,
+    },
     ConversationSearchLoaded(Vec<ConversationSearchHit>),
+    ReindexFinished(BackendConversationsReindexResult),
     WorktreeContextLoaded(WorktreeContext),
     WorktreeSuggestionLoaded(WorktreeNameSuggestion),
     TelemetryLoaded(TelemetrySnapshot),
@@ -302,11 +307,25 @@ impl App {
             AppMessage::SharedLoaded(snapshot) => {
                 self.shared.set_snapshot(snapshot);
             }
-            AppMessage::ConversationsLoaded(entries) => {
+            AppMessage::ConversationsLoaded {
+                entries,
+                indexed_messages,
+                pending_sources,
+            } => {
                 self.conversations.set_entries(entries);
+                self.conversations
+                    .set_index_stats(indexed_messages, pending_sources);
             }
             AppMessage::ConversationSearchLoaded(hits) => {
                 self.conversations.set_search_hits(hits);
+            }
+            AppMessage::ReindexFinished(res) => {
+                self.conversations
+                    .set_index_stats(res.indexed_messages, res.pending_sources);
+                self.toast = Some(format!(
+                    "Reindexed {} sources ({} msgs, {} pending)",
+                    res.indexed_sources, res.indexed_messages, res.pending_sources
+                ));
             }
             AppMessage::WorktreeContextLoaded(ctx) => {
                 self.worktrees.set_context(ctx);
@@ -347,6 +366,9 @@ impl App {
                 }
             }
             AppMessage::Error(err) => {
+                self.conversations.loading = false;
+                self.conversations.searching = false;
+                self.conversations.reindexing = false;
                 self.toast = Some(format!("error: {err}"));
             }
         }
@@ -901,7 +923,11 @@ impl App {
                     None,
                 );
             }
-            ConversationsAction::RunSearch { query, agent } => {
+            ConversationsAction::RunSearch {
+                query,
+                agent,
+                scope,
+            } => {
                 self.conversations.searching = true;
                 let c = Arc::clone(client);
                 let tx = tx.clone();
@@ -909,6 +935,7 @@ impl App {
                     let req = ConversationSearchRequest {
                         query,
                         agent: agent.unwrap_or_default(),
+                        scope: scope.as_str().to_owned(),
                         include_archived: false,
                         limit: 100,
                         ..Default::default()
@@ -916,6 +943,28 @@ impl App {
                     match c.search_conversations(req).await {
                         Ok(res) => {
                             let _ = tx.send(AppMessage::ConversationSearchLoaded(res.hits));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppMessage::Error(e.to_string()));
+                        }
+                    }
+                });
+            }
+            ConversationsAction::Reindex { force } => {
+                self.conversations.reindexing = true;
+                let c = Arc::clone(client);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    match c.reindex_conversations(force).await {
+                        Ok(res) => {
+                            let _ = tx.send(AppMessage::ReindexFinished(res));
+                            if let Ok(loaded) = c.load_conversations(true, false).await {
+                                let _ = tx.send(AppMessage::ConversationsLoaded {
+                                    entries: loaded.snapshot.conversations,
+                                    indexed_messages: loaded.snapshot.indexed_messages,
+                                    pending_sources: loaded.snapshot.pending_sources,
+                                });
+                            }
                         }
                         Err(e) => {
                             let _ = tx.send(AppMessage::Error(e.to_string()));
@@ -1393,7 +1442,11 @@ fn spawn_load_conversations(
     tokio::spawn(async move {
         match c.load_conversations(refresh, false).await {
             Ok(res) => {
-                let _ = tx.send(AppMessage::ConversationsLoaded(res.snapshot.conversations));
+                let _ = tx.send(AppMessage::ConversationsLoaded {
+                    entries: res.snapshot.conversations,
+                    indexed_messages: res.snapshot.indexed_messages,
+                    pending_sources: res.snapshot.pending_sources,
+                });
             }
             Err(e) => {
                 let _ = tx.send(AppMessage::Error(e.to_string()));

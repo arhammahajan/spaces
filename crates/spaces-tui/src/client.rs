@@ -6,7 +6,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use spaces_types::rpc::rpc_methods;
+use spaces_types::conversations::ConversationTitleQuery;
+use spaces_types::rpc::{
+    BackendConversationsReindexParams, BackendConversationsReindexResult,
+    BackendConversationsTitlesParams, BackendConversationsTitlesResult, rpc_methods,
+};
 use spaces_types::rpc_core::{
     RpcAuthParams, RpcAuthResult, RpcClientKind, RpcFrame, RpcId, RpcRequest, RpcResponse,
 };
@@ -277,6 +281,28 @@ impl TuiRpcClient {
         self.call(
             rpc_methods::BACKEND_CONVERSATIONS_SEARCH,
             BackendConversationsSearchParams { request },
+        )
+        .await
+    }
+
+    pub async fn reindex_conversations(
+        &self,
+        force: bool,
+    ) -> Result<BackendConversationsReindexResult> {
+        self.call(
+            rpc_methods::BACKEND_CONVERSATIONS_REINDEX,
+            BackendConversationsReindexParams { force },
+        )
+        .await
+    }
+
+    pub async fn resolve_conversation_titles(
+        &self,
+        queries: Vec<ConversationTitleQuery>,
+    ) -> Result<BackendConversationsTitlesResult> {
+        self.call(
+            rpc_methods::BACKEND_CONVERSATIONS_TITLES,
+            BackendConversationsTitlesParams { queries },
         )
         .await
     }

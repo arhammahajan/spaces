@@ -199,8 +199,7 @@ async fn tui_rpc_client_hydrates_all_views_and_renders_cleanly() {
         .load_conversations(false, false)
         .await
         .expect("load_conversations")
-        .snapshot
-        .conversations;
+        .snapshot;
     let telemetry = client
         .load_telemetry(false)
         .await
@@ -222,7 +221,11 @@ async fn tui_rpc_client_hydrates_all_views_and_renders_cleanly() {
     app.apply_message(AppMessage::OutcomesLoaded(outcomes));
     app.apply_message(AppMessage::HarnessesLoaded(harnesses));
     app.apply_message(AppMessage::SharedLoaded(shared));
-    app.apply_message(AppMessage::ConversationsLoaded(conversations));
+    app.apply_message(AppMessage::ConversationsLoaded {
+        entries: conversations.conversations,
+        indexed_messages: conversations.indexed_messages,
+        pending_sources: conversations.pending_sources,
+    });
     app.apply_message(AppMessage::TelemetryLoaded(telemetry));
     app.apply_message(AppMessage::UsageLoaded(usage));
     app.apply_message(AppMessage::LimitsLoaded(limits));
