@@ -111,7 +111,7 @@ describe("BackendService", () => {
     expect(store.getOpenState()?.spaces).not.toContain("demo2");
   });
 
-  test("LaunchAgent builds __shim argv with and without profile", async () => {
+  test("LaunchAgent builds spaces spawn --attach argv with and without profile", async () => {
     const { runner, service } = setup();
 
     // Without profile: uses agent binary name (`cursor-agent` for `cursor`)
@@ -126,14 +126,18 @@ describe("BackendService", () => {
       (c) => c[0] === "new-window" && c.includes("cursor-agent"),
     );
     expect(noProfileCall).toBeDefined();
-    expect(noProfileCall?.slice(-4)).toEqual([
+    expect(noProfileCall?.slice(-8)).toEqual([
       "/usr/local/bin/spaces",
-      "__shim",
-      "cursor",
+      "spawn",
       "cursor-agent",
+      "--attach",
+      "--space",
+      "main",
+      "--cwd",
+      "/repo",
     ]);
 
-    // With profile: uses `--profile <P> <agent>` and labels window with profile
+    // With profile: uses `--profile <P>` and labels window with profile
     await service.execVerb({
       verb: "launch_agent",
       session: "main",
@@ -145,12 +149,17 @@ describe("BackendService", () => {
     expect(profileCall).toBeDefined();
     expect(profileCall).toContain("-n");
     expect(profileCall).toContain("work");
-    expect(profileCall?.slice(-5)).toEqual([
+    expect(profileCall?.slice(-10)).toEqual([
       "/usr/local/bin/spaces",
-      "__shim",
+      "spawn",
+      "claude",
+      "--attach",
       "--profile",
       "work",
-      "claude",
+      "--space",
+      "main",
+      "--cwd",
+      "/repo",
     ]);
   });
 

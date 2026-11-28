@@ -235,6 +235,52 @@ function appendResumeArgs(
   return out.concat(resumeArgs);
 }
 
+export interface SpawnAttachCommandOptions {
+  profile?: string;
+  space?: string;
+  cwd?: string;
+  args?: string[];
+}
+
+/**
+ * Builds the unified `spaces spawn <agent> --attach ...` command vector so every
+ * launched or resurrected agent runs inside Rust `spaces-pty` (with 1 MiB replay
+ * ring, OSC 7501/7577 scanning, HMAC tokens, and lease-based handoff).
+ */
+export function buildSpawnAttachCommand(
+  selfPath: string,
+  agent: string,
+  opts: SpawnAttachCommandOptions = {},
+): string[] {
+  const self = selfPath && selfPath !== "" ? selfPath : "spaces";
+  const cmd = [self, "spawn", agent, "--attach"];
+  const profile = (opts.profile ?? "").trim();
+  if (profile !== "") {
+    cmd.push("--profile", profile);
+  }
+  const space = (opts.space ?? "").trim();
+  if (space !== "") {
+    cmd.push("--space", space);
+  }
+  const cwd = (opts.cwd ?? "").trim();
+  if (cwd !== "") {
+    cmd.push("--cwd", cwd);
+  }
+  const extra = opts.args ?? [];
+  if (extra.length > 0) {
+    cmd.push("--", ...extra);
+  }
+  return cmd;
+}
+
+function stripLeadingAgentBinary(agent: string, argv: string[]): string[] {
+  if (argv.length === 0) return [];
+  if (canonicalAgent(argv[0]!) === agent) {
+    return argv.slice(1);
+  }
+  return argv;
+}
+
 /**
  * Decides the command vector (if any) to run when recreating `pane`:
  * 1. `duplicatePane` -> `null` (plain shell)
@@ -251,7 +297,7 @@ export function buildPaneCommand(
     return null;
   }
 
-  const self = opts.selfPath && opts.selfPath !== "" ? opts.selfPath : "tmux-spaces";
+  const self = opts.selfPath && opts.selfPath !== "" ? opts.selfPath : "spaces";
   const skipResume = Boolean(opts.skipResume);
   const rawAgent = (pane.agent ?? "").trim();
   const agent = rawAgent !== "" ? canonicalAgent(rawAgent) || rawAgent : "";
@@ -264,12 +310,10 @@ export function buildPaneCommand(
     });
     if (checked.ok) {
       if (agent !== "") {
-        const cmd = [self, "__shim"];
-        if (profile !== "") {
-          cmd.push("--profile", profile);
-        }
-        cmd.push(agent, ...checked.argv);
-        return cmd;
+        return buildSpawnAttachCommand(self, agent, {
+          profile,
+          args: stripLeadingAgentBinary(agent, checked.argv),
+        });
       }
       return checked.argv;
     }
@@ -286,30 +330,33 @@ export function buildPaneCommand(
     if (launch.ok) {
       const cmdWithResume = appendResumeArgs(fullCmd, agent, sid, skipResume, opts.resumePolicy);
       const parsed = harnessLaunchArgs(cmdWithResume);
-      const cmd = [self, "__shim"];
-      if (profile !== "") {
-        cmd.push("--profile", profile);
-      }
-      cmd.push(agent);
-      return cmd.concat(harnessResumeCommand(self, parsed.level, ...parsed.args));
+      return buildSpawnAttachCommand(self, agent, {
+        profile,
+        args: stripLeadingAgentBinary(agent, parsed.args),
+      });
     }
 
     // Case 2: Profiled agent pane.
     if (profile !== "") {
-      const cmd = [self, "__shim", "--profile", profile, agent];
-      const args = harnessProfileCommand(agent, profile, ...resumeArgs);
-      return cmd.concat(harnessResumeCommand(self, "", ...args));
+      return buildSpawnAttachCommand(self, agent, {
+        profile,
+        args: resumeArgs,
+      });
     }
 
     // Case 3: Direct agent invocation captured in full_command.
     if (fullCmd.length > 0 && canonicalAgent(fullCmd[0]!) === agent) {
       const cmdWithResume = appendResumeArgs(fullCmd, agent, sid, skipResume, opts.resumePolicy);
-      return [self, "__shim", agent, ...cmdWithResume];
+      return buildSpawnAttachCommand(self, agent, {
+        args: stripLeadingAgentBinary(agent, cmdWithResume),
+      });
     }
 
-    // Case 4: Fallback to plugin binary name.
+    // Case 4: Fallback to plugin binary name / canonical agent.
     const bin = agentBinaryName(agent, opts.resumePolicy) || agent;
-    return [self, "__shim", agent, bin, ...resumeArgs];
+    return buildSpawnAttachCommand(self, bin, {
+      args: resumeArgs,
+    });
   }
 
   // Case 5: Non-agent panes only restart allowlisted interactive TUIs.

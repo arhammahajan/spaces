@@ -920,11 +920,12 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
       ),
     ).toEqual([
       "/bin/tmux-spaces",
-      "__shim",
+      "spawn",
+      "claude",
+      "--attach",
       "--profile",
       "work",
-      "claude",
-      "claude",
+      "--",
       "--resume",
       "s-osc",
     ]);
@@ -959,9 +960,9 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
           resumePolicy: TEST_RESUME_POLICY,
         },
       ),
-    ).toEqual(["/bin/tmux-spaces", "__shim", "claude", "claude", "--resume", "s-42"]);
+    ).toEqual(["/bin/tmux-spaces", "spawn", "claude", "--attach", "--", "--resume", "s-42"]);
 
-    // 3. Go precedence: harnessLaunchArgs (with dedup) -> profile -> direct cmd -> fallback binary
+    // 3. Precedence: harnessLaunchArgs (with dedup) -> profile -> direct cmd -> fallback binary
     expect(
       buildPaneCommand(
         {
@@ -976,14 +977,12 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
       ),
     ).toEqual([
       "/bin/tmux-spaces",
-      "__shim",
+      "spawn",
+      "antigravity",
+      "--attach",
       "--profile",
       "saucerf166",
-      "antigravity",
-      "/bin/tmux-spaces",
-      "__resume-access",
-      "sandboxed",
-      "agy",
+      "--",
       "profile",
       "saucerf166",
       "--conversation",
@@ -997,16 +996,12 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
       ),
     ).toEqual([
       "/bin/tmux-spaces",
-      "__shim",
+      "spawn",
+      "codex",
+      "--attach",
       "--profile",
       "codex-work",
-      "codex",
-      "/bin/tmux-spaces",
-      "__resume-access",
-      "",
-      "codex",
-      "profile",
-      "codex-work",
+      "--",
       "resume",
       "c-9",
     ]);
@@ -1024,9 +1019,10 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
       ),
     ).toEqual([
       "/bin/tmux-spaces",
-      "__shim",
+      "spawn",
       "claude",
-      "claude",
+      "--attach",
+      "--",
       "--dangerously-skip-permissions",
       "--resume",
       "s-42",
@@ -1037,7 +1033,7 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
         { index: 0, active: true, agent: "claude", session_id: "s-42" },
         { selfPath: "/bin/tmux-spaces", skipResume: true, resumePolicy: TEST_RESUME_POLICY },
       ),
-    ).toEqual(["/bin/tmux-spaces", "__shim", "claude", "claude"]);
+    ).toEqual(["/bin/tmux-spaces", "spawn", "claude", "--attach"]);
 
     expect(
       buildPaneCommand(
@@ -1046,9 +1042,10 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
       ),
     ).toEqual([
       "/bin/tmux-spaces",
-      "__shim",
+      "spawn",
       "cursor-agent",
-      "cursor-agent",
+      "--attach",
+      "--",
       "--resume",
       "cur-1",
     ]);
@@ -1135,7 +1132,7 @@ describe("resolveRestoreCwd & restoreSpace", () => {
     });
 
     expect(driver.ops).toEqual([
-      "new-session-id:alpha:/repo/a:dev:160x48:/bin/tmux-spaces __shim codex codex resume cx-1=@1,%1",
+      "new-session-id:alpha:/repo/a:dev:160x48:/bin/tmux-spaces spawn codex --attach -- resume cx-1=@1,%1",
       "set-sess-opt:alpha:@spaces_worktree_path=/wt/a",
       "set-sess-opt:alpha:@spaces_worktree_name=wt-a",
       "set-sess-opt:alpha:@spaces_worktree_base=main",
@@ -1218,8 +1215,8 @@ describe("resolveRestoreCwd & restoreSpace", () => {
 
     // 4 panes -> intermediate tiled layout after pane 2 and pane 3, final layout after pane 4
     expect(driver.ops).toEqual([
-      "new-session-id:tier6:/repo:agents:0x0:/bin/tmux-spaces __shim claude claude --resume s-auth=@1,%1",
-      "split-id:%1:/repo:/bin/tmux-spaces __shim claude claude=%2",
+      "new-session-id:tier6:/repo:agents:0x0:/bin/tmux-spaces spawn claude --attach -- --resume s-auth=@1,%1",
+      "split-id:%1:/repo:/bin/tmux-spaces spawn claude --attach=%2",
       "layout:@1:tiled",
       "split-id:%2:/repo:=%3",
       "layout:@1:tiled",

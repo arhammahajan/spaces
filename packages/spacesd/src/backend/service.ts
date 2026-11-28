@@ -34,6 +34,7 @@ import {
 import {
   agentBinaryName,
   autoRestore,
+  buildSpawnAttachCommand,
   restoreSpace,
   type AutoRestoreResult,
   type VendorSessionLookup,
@@ -128,7 +129,7 @@ export class BackendService {
   ) {
     this.driver = driver;
     this.store = store;
-    this.selfPath = options.selfPath ?? "tmux-spaces";
+    this.selfPath = options.selfPath ?? "spaces";
     this.spacesDir = options.spacesDir ?? defaultSpacesDir();
     this.harnessesPath = options.harnessesPath;
     this.registry = options.registry ?? defaultDetectionRegistry();
@@ -232,16 +233,13 @@ export class BackendService {
         const profile = (verb.profile ?? "").trim();
         const extraArgs = verb.args ?? [];
         const label = profile !== "" && profile !== "default" ? profile : verb.agent;
-        const cmd =
-          profile !== ""
-            ? [this.selfPath, "__shim", "--profile", profile, verb.agent, ...extraArgs]
-            : [
-                this.selfPath,
-                "__shim",
-                verb.agent,
-                agentBinaryName(verb.agent, this.resumePolicy),
-                ...extraArgs,
-              ];
+        const bin = agentBinaryName(verb.agent, this.resumePolicy) || verb.agent;
+        const cmd = buildSpawnAttachCommand(this.selfPath, bin, {
+          profile,
+          space: session,
+          cwd: verb.cwd,
+          args: extraArgs,
+        });
 
         await this.driver.newWindow(session, verb.cwd, label, cmd);
         return { kind: "ack" };
@@ -577,14 +575,11 @@ export class BackendService {
       agent && sessionId && this.resumePolicy?.resumeArgs
         ? this.resumePolicy.resumeArgs(agent, sessionId)
         : [];
-    const bin = agentBinaryName(agent, this.resumePolicy);
-    if (profile) {
-      return [this.selfPath, "__shim", "--profile", profile, agent, ...resumeArgs];
-    }
-    if (resumeArgs.length > 0) {
-      return [this.selfPath, "__shim", agent, bin, ...resumeArgs];
-    }
-    return [this.selfPath, "__shim", agent, bin];
+    const bin = agentBinaryName(agent, this.resumePolicy) || agent;
+    return buildSpawnAttachCommand(this.selfPath, bin, {
+      profile,
+      args: resumeArgs,
+    });
   }
 
   /**

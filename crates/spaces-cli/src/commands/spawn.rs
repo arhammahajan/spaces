@@ -116,7 +116,7 @@ async fn spawn_thread_and_pty(
                 cwd: cwd_str.clone(),
                 space: args.space,
                 window_id: None,
-                pane_id: None,
+                pane_id: std::env::var("TMUX_PANE").ok().filter(|s| !s.is_empty()),
                 worktree_path: None,
                 vendor_session_id: None,
                 title: args.title,

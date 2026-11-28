@@ -7,6 +7,7 @@ use clap::Args;
 use spaces_types::rpc::rpc_methods;
 use spaces_types::{BackendExecParams, BackendVerb, HookRecordOutcomeParams, TimestampMs};
 
+use crate::commands::spawn::{self, SpawnArgs};
 use crate::endpoint::{load_endpoint, resolve_spaces_dir};
 use crate::rpc::RpcClient;
 
@@ -49,6 +50,25 @@ pub async fn run(spaces_dir_override: Option<&Path>, args: ShimArgs) -> Result<(
     } else {
         (agent.clone(), Vec::new())
     };
+
+    // Prefer unified `spaces-pty` via `spaces spawn --attach` when spacesd is running.
+    if let Some(client) = try_connect(spaces_dir_override).await {
+        return spawn::run(
+            client,
+            SpawnArgs {
+                agent: program,
+                cwd: None,
+                profile: args.profile,
+                space: None,
+                title: None,
+                model: None,
+                attach: true,
+                args: cmd_args,
+            },
+            false,
+        )
+        .await;
+    }
 
     let pane_id = std::env::var("TMUX_PANE").unwrap_or_default();
     let cwd = std::env::current_dir()

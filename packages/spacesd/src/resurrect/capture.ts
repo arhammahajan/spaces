@@ -298,7 +298,7 @@ function shimTargetAgent(argv: string[]): string {
     return "";
   }
   const base = path.basename(argv[0]!).toLowerCase();
-  if (!HARNESS_BINARIES.has(base) || argv[1] !== "__shim") {
+  if (!HARNESS_BINARIES.has(base) || (argv[1] !== "__shim" && argv[1] !== "spawn")) {
     return "";
   }
   for (let i = 2; i < argv.length; i += 1) {
@@ -306,10 +306,16 @@ function shimTargetAgent(argv: string[]): string {
     if (tok === "--") {
       return i + 1 < argv.length ? canonicalAgent(argv[i + 1]!) : "";
     }
-    if (tok === "--hold") {
+    if (tok === "--hold" || tok === "--attach") {
       continue;
     }
-    if (tok === "--profile") {
+    if (
+      tok === "--profile" ||
+      tok === "--space" ||
+      tok === "--cwd" ||
+      tok === "--title" ||
+      tok === "--model"
+    ) {
       i += 1;
       continue;
     }

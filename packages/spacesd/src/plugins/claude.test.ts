@@ -968,9 +968,9 @@ describe("ClaudePlugin resolveVendorSession & HarnessPluginRegistry integration"
     });
 
     expect(launchedCmds).toEqual([
-      ["/bin/tmux-spaces", "__shim", "claude", "claude", "--resume", "sess-latest"],
-      ["/bin/tmux-spaces", "__shim", "claude", "claude", "--resume", "sess-auth"],
-      ["/bin/tmux-spaces", "__shim", "claude", "claude"],
+      ["/bin/tmux-spaces", "spawn", "claude", "--attach", "--", "--resume", "sess-latest"],
+      ["/bin/tmux-spaces", "spawn", "claude", "--attach", "--", "--resume", "sess-auth"],
+      ["/bin/tmux-spaces", "spawn", "claude", "--attach"],
     ]);
 
     store.close();
