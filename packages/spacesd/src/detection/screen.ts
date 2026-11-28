@@ -130,7 +130,7 @@ const OSC_AUTHORITY_APPS: ReadonlySet<string> = new Set([
 
 const DEFAULT_MANIFESTS_PATH = path.resolve(
   import.meta.dir,
-  "../../../../internal/screen/manifests.json",
+  "./manifests.json",
 );
 
 /**

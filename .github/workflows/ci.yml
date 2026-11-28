@@ -7,7 +7,7 @@ on:
 
 jobs:
   rust-and-types:
-    name: Rust & TypeScript Types
+    name: Rust & TypeScript Workspaces
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,16 +44,5 @@ jobs:
       - name: Run TypeScript workspace tests
         run: bun run test
 
-  go-legacy:
-    name: Legacy Go Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Run Go tests
-        run: go test ./...
+      - name: Validate shell entrypoints
+        run: bash -n tmux-spaces.tmux && bash -n build.sh

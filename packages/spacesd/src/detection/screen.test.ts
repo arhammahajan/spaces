@@ -29,7 +29,7 @@ import {
 
 const BUNDLED_MANIFESTS_PATH = path.resolve(
   import.meta.dir,
-  "../../../../internal/screen/manifests.json",
+  "./manifests.json",
 );
 
 function readBundledManifests(): ManifestFile {
