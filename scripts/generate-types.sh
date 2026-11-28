@@ -49,6 +49,8 @@ TS_RS_EXPORT_DIR="$GEN_DIR" cargo test -p spaces-types --lib export_bindings -- 
   echo "  EVENT_PUSH: \"event.push\","
   echo "  BACKEND_EXEC: \"backend.exec\","
   echo "  BACKEND_SPACES_LIST: \"backend.spaces.list\","
+  echo "  BACKEND_EXITED_LIST: \"backend.exited.list\","
+  echo "  BACKEND_OUTCOMES_LIST: \"backend.outcomes.list\","
   echo "  BACKEND_HOOK_DETAIL_GET: \"backend.hook_detail.get\","
   echo "  BACKEND_HARNESSES_LIST: \"backend.harnesses.list\","
   echo "  BACKEND_TELEMETRY_GET: \"backend.telemetry.get\","

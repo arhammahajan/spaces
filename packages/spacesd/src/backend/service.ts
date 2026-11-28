@@ -5,6 +5,7 @@ import {
   SPACES_CONFIG_DIR_NAME,
   type BackendVerb,
   type BackendVerbResult,
+  type ExitedSpace,
   type HarnessEntry,
   type HarnessFile,
   type HookSnapshot,
@@ -138,6 +139,20 @@ export class BackendService {
     this.worktrees = options.worktrees;
     this.gitCollector = options.gitCollector;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  /**
+   * Lists persisted space snapshots whose sessions are not currently running.
+   */
+  async loadExited(): Promise<ExitedSpace[]> {
+    let running: string[] = [];
+    try {
+      const snap = await this.driver.snapshot();
+      running = snap.sessions.map((s) => s.name);
+    } catch {
+      running = [];
+    }
+    return this.store.listExitedSpaces(running);
   }
 
   /**
@@ -381,13 +396,80 @@ export class BackendService {
         return { kind: "ack" };
       }
 
+      case "create_tab": {
+        const req = verb.request;
+        let targetCwd = req.folder.trim() || process.cwd();
+        if (req.use_worktree) {
+          if (req.create_new && this.worktrees) {
+            const created = await this.worktrees.create({
+              repo_dir: targetCwd,
+              branch: req.branch_name || undefined,
+              base_ref: req.base_branch || undefined,
+              naming: {
+                explicit_name: req.branch_name || undefined,
+                target_name: req.tab_name || undefined,
+                target_kind: "tab",
+                harness_app: req.harness_app || undefined,
+                harness_title: req.harness_title || undefined,
+                harness_prompt: req.harness_prompt || undefined,
+                seed: req.auto_seed || 0,
+              },
+              origin_space: req.session || undefined,
+            });
+            targetCwd = created.worktree.path;
+          } else if (req.existing_path.trim()) {
+            targetCwd = req.existing_path.trim();
+          }
+        }
+        const session = req.session.trim() || (await this.driver.currentSession());
+        await this.driver.newWindow(session, targetCwd, req.tab_name.trim());
+        return { kind: "ack" };
+      }
+
+      case "create_space_with_worktree": {
+        const req = verb.request;
+        let targetCwd = req.folder.trim() || process.cwd();
+        if (req.use_worktree) {
+          if (req.create_new && this.worktrees) {
+            const created = await this.worktrees.create({
+              repo_dir: targetCwd,
+              branch: req.branch_name || undefined,
+              base_ref: req.base_branch || undefined,
+              naming: {
+                explicit_name: req.branch_name || undefined,
+                target_name: req.space_name || undefined,
+                target_kind: "space",
+                harness_app: req.harness_app || undefined,
+                harness_title: req.harness_title || undefined,
+                harness_prompt: req.harness_prompt || undefined,
+                seed: req.auto_seed || 0,
+              },
+              origin_space: req.space_name || undefined,
+            });
+            targetCwd = created.worktree.path;
+          } else if (req.existing_path.trim()) {
+            targetCwd = req.existing_path.trim();
+          }
+        }
+        const spaceName = req.space_name.trim() || path.basename(targetCwd) || "space";
+        await this.driver.newSession(spaceName, targetCwd);
+        try {
+          this.store.addOpenSpace(spaceName, true);
+        } catch {
+          // Best-effort persistence.
+        }
+        return { kind: "ack" };
+      }
+
       case "kill_orphan_ports": {
         const count = killOrphanPorts(verb.orphans);
         return { kind: "killed_ports", count };
       }
 
-      default:
-        throw new Error(`backend verb not yet implemented in spacesd: ${verb.verb}`);
+      default: {
+        const exhaustive: never = verb;
+        throw new Error(`unknown backend verb: ${JSON.stringify(exhaustive)}`);
+      }
     }
   }
 

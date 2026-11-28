@@ -29,6 +29,8 @@ export const RPC_METHODS = {
   EVENT_PUSH: "event.push",
   BACKEND_EXEC: "backend.exec",
   BACKEND_SPACES_LIST: "backend.spaces.list",
+  BACKEND_EXITED_LIST: "backend.exited.list",
+  BACKEND_OUTCOMES_LIST: "backend.outcomes.list",
   BACKEND_HOOK_DETAIL_GET: "backend.hook_detail.get",
   BACKEND_HARNESSES_LIST: "backend.harnesses.list",
   BACKEND_TELEMETRY_GET: "backend.telemetry.get",
@@ -75,9 +77,11 @@ export type { BackendConversationsSearchResult } from "./generated/BackendConver
 export type { BackendDriverKind } from "./generated/BackendDriverKind";
 export type { BackendExecParams } from "./generated/BackendExecParams";
 export type { BackendExecResult } from "./generated/BackendExecResult";
+export type { BackendExitedListResult } from "./generated/BackendExitedListResult";
 export type { BackendHarnessesListResult } from "./generated/BackendHarnessesListResult";
 export type { BackendHookDetailParams } from "./generated/BackendHookDetailParams";
 export type { BackendHookDetailResult } from "./generated/BackendHookDetailResult";
+export type { BackendOutcomesListResult } from "./generated/BackendOutcomesListResult";
 export type { BackendSharedListParams } from "./generated/BackendSharedListParams";
 export type { BackendSharedListResult } from "./generated/BackendSharedListResult";
 export type { BackendSpacesListResult } from "./generated/BackendSpacesListResult";

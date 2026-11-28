@@ -6,7 +6,7 @@ use crate::conversations::{
     ConversationSearchHit, ConversationSearchRequest, ConversationSnapshot,
 };
 use crate::event::{EventCursor, EventEnvelope, EventSubscriptionFilter};
-use crate::model::{HarnessEntry, HookDetail, Space, WorktreeEntry};
+use crate::model::{ExitedSpace, HarnessEntry, HookDetail, OutcomeEntry, Space, WorktreeEntry};
 use crate::shared::SharedSnapshot;
 use crate::telemetry::TelemetrySnapshot;
 
@@ -42,6 +42,8 @@ pub mod rpc_methods {
 
     pub const BACKEND_EXEC: &str = "backend.exec";
     pub const BACKEND_SPACES_LIST: &str = "backend.spaces.list";
+    pub const BACKEND_EXITED_LIST: &str = "backend.exited.list";
+    pub const BACKEND_OUTCOMES_LIST: &str = "backend.outcomes.list";
     pub const BACKEND_HOOK_DETAIL_GET: &str = "backend.hook_detail.get";
     pub const BACKEND_HARNESSES_LIST: &str = "backend.harnesses.list";
     pub const BACKEND_TELEMETRY_GET: &str = "backend.telemetry.get";
@@ -152,6 +154,18 @@ pub struct BackendExecResult {
 #[ts(export)]
 pub struct BackendSpacesListResult {
     pub spaces: Vec<Space>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BackendExitedListResult {
+    pub exited: Vec<ExitedSpace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BackendOutcomesListResult {
+    pub outcomes: Vec<OutcomeEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

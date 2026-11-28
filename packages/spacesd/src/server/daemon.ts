@@ -21,9 +21,11 @@ import {
   type BackendConversationsSearchResult,
   type BackendExecParams,
   type BackendExecResult,
+  type BackendExitedListResult,
   type BackendHarnessesListResult,
   type BackendHookDetailParams,
   type BackendHookDetailResult,
+  type BackendOutcomesListResult,
   type BackendSharedListParams,
   type BackendSharedListResult,
   type BackendSpacesListResult,
@@ -1396,6 +1398,18 @@ export class SpacesDaemon {
       case RPC_METHODS.BACKEND_SPACES_LIST: {
         const spaces = await this.backend.loadSpaces();
         const res: BackendSpacesListResult = { spaces };
+        return res;
+      }
+
+      case RPC_METHODS.BACKEND_EXITED_LIST: {
+        const exited = await this.backend.loadExited();
+        const res: BackendExitedListResult = { exited };
+        return res;
+      }
+
+      case RPC_METHODS.BACKEND_OUTCOMES_LIST: {
+        const outcomes = this.store.listOutcomes(this.now());
+        const res: BackendOutcomesListResult = { outcomes };
         return res;
       }
 
