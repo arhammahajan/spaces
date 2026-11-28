@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::backend::{BackendVerb, BackendVerbResult};
 use crate::conversations::{
-    ConversationSearchHit, ConversationSearchRequest, ConversationSnapshot,
+    ConversationSearchHit, ConversationSearchRequest, ConversationSnapshot, ConversationTitleQuery,
 };
 use crate::event::{EventCursor, EventEnvelope, EventSubscriptionFilter};
 use crate::model::{ExitedSpace, HarnessEntry, HookDetail, OutcomeEntry, Space, WorktreeEntry};
@@ -51,6 +53,8 @@ pub mod rpc_methods {
     pub const BACKEND_USAGE_LIMITS_GET: &str = "backend.usage_limits.get";
     pub const BACKEND_CONVERSATIONS_LIST: &str = "backend.conversations.list";
     pub const BACKEND_CONVERSATIONS_SEARCH: &str = "backend.conversations.search";
+    pub const BACKEND_CONVERSATIONS_TITLES: &str = "backend.conversations.titles";
+    pub const BACKEND_CONVERSATIONS_REINDEX: &str = "backend.conversations.reindex";
     pub const BACKEND_SHARED_LIST: &str = "backend.shared.list";
     pub const BACKEND_WORKTREES_LIST: &str = "backend.worktrees.list";
     pub const BACKEND_STATUS_BAR_GET: &str = "backend.status_bar.get";
@@ -227,6 +231,37 @@ pub struct BackendConversationsSearchParams {
 #[ts(export)]
 pub struct BackendConversationsSearchResult {
     pub hits: Vec<ConversationSearchHit>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BackendConversationsTitlesParams {
+    #[serde(default)]
+    pub queries: Vec<ConversationTitleQuery>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BackendConversationsTitlesResult {
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BackendConversationsReindexParams {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BackendConversationsReindexResult {
+    pub indexed_sources: u32,
+    pub skipped_sources: u32,
+    pub removed_sources: u32,
+    pub indexed_messages: u32,
+    pub pending_sources: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -58,6 +58,8 @@ TS_RS_EXPORT_DIR="$GEN_DIR" cargo test -p spaces-types --lib export_bindings -- 
   echo "  BACKEND_USAGE_LIMITS_GET: \"backend.usage_limits.get\","
   echo "  BACKEND_CONVERSATIONS_LIST: \"backend.conversations.list\","
   echo "  BACKEND_CONVERSATIONS_SEARCH: \"backend.conversations.search\","
+  echo "  BACKEND_CONVERSATIONS_TITLES: \"backend.conversations.titles\","
+  echo "  BACKEND_CONVERSATIONS_REINDEX: \"backend.conversations.reindex\","
   echo "  BACKEND_SHARED_LIST: \"backend.shared.list\","
   echo "  BACKEND_WORKTREES_LIST: \"backend.worktrees.list\","
   echo "  BACKEND_STATUS_BAR_GET: \"backend.status_bar.get\","

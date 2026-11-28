@@ -133,6 +133,19 @@ pub struct ConversationSearchResponse {
     pub hits: Vec<ConversationSearchHit>,
 }
 
+/// Query entry for live conversation title resolution (`backend.conversations.titles`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConversationTitleQuery {
+    pub key: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub cwd: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

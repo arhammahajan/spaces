@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 
-export const SCHEMA_VERSION = "v3" as const;
+export const SCHEMA_VERSION = "v4" as const;
 
 interface Migration {
   readonly version: string;
@@ -313,6 +313,55 @@ const V3_STATEMENTS: readonly string[] = [
   );`,
 ];
 
+const V4_STATEMENTS: readonly string[] = [
+  // 20. Incremental conversation source metadata & fingerprint cache
+  `CREATE TABLE IF NOT EXISTS conversation_sources (
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    source_path TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    preview TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    profile TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    indexed_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent, session_id)
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_conversation_sources_updated ON conversation_sources(updated_at_ms DESC);`,
+
+  // 21. Normalized conversation transcript messages for FTS5 indexing
+  `CREATE TABLE IF NOT EXISTS conversation_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    ts_ms INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL DEFAULT ''
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_conversation_messages_conv ON conversation_messages(agent, session_id, seq);`,
+
+  // 22. Persistent SQLite FTS5 full-text search index (metadata + messages)
+  `CREATE VIRTUAL TABLE IF NOT EXISTS conversation_fts USING fts5(
+    agent UNINDEXED,
+    session_id UNINDEXED,
+    kind UNINDEXED,
+    role UNINDEXED,
+    title,
+    preview,
+    cwd,
+    branch,
+    model,
+    text,
+    tokenize='unicode61 remove_diacritics 2'
+  );`,
+];
+
 const MIGRATIONS: readonly Migration[] = [
   {
     version: "v1",
@@ -325,6 +374,10 @@ const MIGRATIONS: readonly Migration[] = [
   {
     version: "v3",
     statements: V3_STATEMENTS,
+  },
+  {
+    version: "v4",
+    statements: V4_STATEMENTS,
   },
 ];
 

@@ -38,6 +38,8 @@ export const RPC_METHODS = {
   BACKEND_USAGE_LIMITS_GET: "backend.usage_limits.get",
   BACKEND_CONVERSATIONS_LIST: "backend.conversations.list",
   BACKEND_CONVERSATIONS_SEARCH: "backend.conversations.search",
+  BACKEND_CONVERSATIONS_TITLES: "backend.conversations.titles",
+  BACKEND_CONVERSATIONS_REINDEX: "backend.conversations.reindex",
   BACKEND_SHARED_LIST: "backend.shared.list",
   BACKEND_WORKTREES_LIST: "backend.worktrees.list",
   BACKEND_STATUS_BAR_GET: "backend.status_bar.get",
@@ -72,8 +74,12 @@ export type { ActiveBlock } from "./generated/ActiveBlock";
 export type { AttentionFilter } from "./generated/AttentionFilter";
 export type { BackendConversationsListParams } from "./generated/BackendConversationsListParams";
 export type { BackendConversationsListResult } from "./generated/BackendConversationsListResult";
+export type { BackendConversationsReindexParams } from "./generated/BackendConversationsReindexParams";
+export type { BackendConversationsReindexResult } from "./generated/BackendConversationsReindexResult";
 export type { BackendConversationsSearchParams } from "./generated/BackendConversationsSearchParams";
 export type { BackendConversationsSearchResult } from "./generated/BackendConversationsSearchResult";
+export type { BackendConversationsTitlesParams } from "./generated/BackendConversationsTitlesParams";
+export type { BackendConversationsTitlesResult } from "./generated/BackendConversationsTitlesResult";
 export type { BackendDriverKind } from "./generated/BackendDriverKind";
 export type { BackendExecParams } from "./generated/BackendExecParams";
 export type { BackendExecResult } from "./generated/BackendExecResult";
@@ -109,6 +115,7 @@ export type { ConversationSearchHit } from "./generated/ConversationSearchHit";
 export type { ConversationSearchRequest } from "./generated/ConversationSearchRequest";
 export type { ConversationSearchResponse } from "./generated/ConversationSearchResponse";
 export type { ConversationSnapshot } from "./generated/ConversationSnapshot";
+export type { ConversationTitleQuery } from "./generated/ConversationTitleQuery";
 export type { Counts } from "./generated/Counts";
 export type { DaemonPingResult } from "./generated/DaemonPingResult";
 export type { DaemonStatusResult } from "./generated/DaemonStatusResult";
