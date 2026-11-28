@@ -10,6 +10,7 @@ use spaces_types::{Counts, OrphanPort, Pane, Space, Status, Window};
 
 use crate::theme;
 use crate::views::monitor::{MonitorAction, MonitorViewState};
+use crate::views::spaces::pane_score;
 use crate::widgets::{chrome, git_badges};
 
 /// Action emitted by [`TabsViewState::handle_key`].
@@ -82,7 +83,7 @@ impl TabsViewState {
         let query = self.search_query.trim().to_ascii_lowercase();
         let tokens: Vec<&str> = query.split_whitespace().collect();
 
-        let mut out = Vec::new();
+        let mut scored: Vec<(i32, VisibleWindow<'_>)> = Vec::new();
         for win in &space.windows {
             let mut panes: Vec<&Pane> = space
                 .panes
@@ -97,9 +98,14 @@ impl TabsViewState {
                 .collect();
             panes.sort_by_key(|p| (p.pane_index, p.numeric_id));
 
-            if !tokens.is_empty() && !window_matches_query(win, &panes, &tokens) {
-                continue;
-            }
+            let score = if tokens.is_empty() {
+                0
+            } else {
+                let Some(s) = window_search_score(win, &panes, &query, &tokens) else {
+                    continue;
+                };
+                s
+            };
 
             let mut counts = Counts::default();
             for p in &panes {
@@ -111,13 +117,19 @@ impl TabsViewState {
                 counts.rollup()
             };
 
-            out.push(VisibleWindow {
-                window: win,
-                panes,
-                status,
-            });
+            scored.push((
+                score,
+                VisibleWindow {
+                    window: win,
+                    panes,
+                    status,
+                },
+            ));
         }
-        out
+        if !tokens.is_empty() {
+            scored.sort_by_key(|(score, _)| *score);
+        }
+        scored.into_iter().map(|(_, w)| w).collect()
     }
 
     pub fn clamp_selection(&mut self) {
@@ -835,6 +847,27 @@ fn primary_conversation_title(pane: &Pane) -> String {
         pane.title.trim().to_owned()
     } else {
         String::new()
+    }
+}
+
+fn window_search_score(win: &Window, panes: &[&Pane], query: &str, tokens: &[&str]) -> Option<i32> {
+    let win_name = win.name.to_ascii_lowercase();
+    let win_score = if win_name == query {
+        Some(30)
+    } else if !win_name.is_empty() && win_name.starts_with(query) {
+        Some(35)
+    } else if !win_name.is_empty() && win_name.contains(query) {
+        Some(50)
+    } else {
+        None
+    };
+
+    let best_pane = panes.iter().filter_map(|p| pane_score(p, query)).min();
+    match (win_score, best_pane) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => window_matches_query(win, panes, tokens).then_some(100),
     }
 }
 

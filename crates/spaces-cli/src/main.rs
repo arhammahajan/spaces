@@ -13,6 +13,7 @@ use spaces_types::{DaemonPingResult, DaemonStatusResult};
 use crate::commands::attach::AttachArgs;
 use crate::commands::handoff::HandoffArgs;
 use crate::commands::ls::LsArgs;
+use crate::commands::search::SearchArgs;
 use crate::commands::spawn::SpawnArgs;
 use crate::commands::status_bar::StatusBarArgs;
 use crate::commands::tui::{PopupArgs, SharedArgs, TabsArgs, TuiArgs};
@@ -45,6 +46,8 @@ pub enum Command {
     Handoff(HandoffArgs),
     /// List managed threads and their current lease status
     Ls(LsArgs),
+    /// Search coding-agent conversations via the daemon FTS index
+    Search(SearchArgs),
     /// Ping the running spacesd daemon
     Ping,
     /// Show spacesd daemon status and counters
@@ -193,6 +196,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Command::Attach(args) => commands::attach::run(client, args).await,
         Command::Handoff(args) => commands::handoff::run(client, args, cli.json).await,
         Command::Ls(args) => commands::ls::run(client, args, cli.json).await,
+        Command::Search(args) => commands::search::run(client, args, cli.json).await,
         Command::Ping => run_ping(client, cli.json).await,
         Command::Status => run_status(client, cli.json).await,
         Command::StatusBar(args) => commands::status_bar::run(client, args, cli.json).await,
@@ -437,6 +441,54 @@ mod tests {
                 Cli::try_parse_from(["spaces", sub]).is_ok(),
                 "failed to parse shorthand {sub}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_search_subcommand_and_flags() {
+        use crate::commands::search::SearchScopeArg;
+
+        let cli = Cli::try_parse_from([
+            "spaces",
+            "search",
+            "refactor rpc",
+            "--agent",
+            "claude",
+            "--scope",
+            "titles",
+            "--cwd",
+            "/repo/spaces",
+            "--limit",
+            "50",
+            "--include-archived",
+            "--reindex",
+            "--json",
+        ])
+        .expect("parse search");
+        assert!(cli.json);
+        match cli.command {
+            Command::Search(args) => {
+                assert_eq!(args.query.as_deref(), Some("refactor rpc"));
+                assert_eq!(args.agent.as_deref(), Some("claude"));
+                assert_eq!(args.scope, SearchScopeArg::Titles);
+                assert_eq!(args.cwd.as_deref(), Some("/repo/spaces"));
+                assert_eq!(args.limit, 50);
+                assert!(args.include_archived);
+                assert!(args.reindex);
+                assert!(!args.force_reindex);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let reindex_only = Cli::try_parse_from(["spaces", "search", "--force-reindex"])
+            .expect("parse search --force-reindex");
+        match reindex_only.command {
+            Command::Search(args) => {
+                assert!(args.query.is_none());
+                assert_eq!(args.scope, SearchScopeArg::All);
+                assert!(args.force_reindex);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

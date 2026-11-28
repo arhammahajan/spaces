@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
-use spaces_types::{ExitedSpace, Space, Status};
+use spaces_types::{ExitedSpace, GitInfo, HookSummary, Pane, Space, Status};
 
 use crate::theme;
 use crate::widgets::chrome::{self, TextInput};
@@ -123,15 +123,34 @@ impl SpacesViewState {
     }
 
     /// Returns indices of active spaces matching the current attention filter and search query.
+    ///
+    /// When a search query is active, results are ranked by [`space_score`] ascending (with a
+    /// score-100 fallback for fuzzy subsequence matches) while keeping tie-breaking stable.
     pub fn filtered_space_indices(&self) -> Vec<usize> {
         let q = self.search_query.trim();
-        self.spaces
+        if q.is_empty() {
+            return self
+                .spaces
+                .iter()
+                .enumerate()
+                .filter(|(_, sp)| self.attention_filter.matches_space(sp))
+                .map(|(i, _)| i)
+                .collect();
+        }
+
+        let mut scored: Vec<(i32, usize)> = self
+            .spaces
             .iter()
             .enumerate()
             .filter(|(_, sp)| self.attention_filter.matches_space(sp))
-            .filter(|(_, sp)| q.is_empty() || space_matches_query(sp, q))
-            .map(|(i, _)| i)
-            .collect()
+            .filter_map(|(i, sp)| {
+                let score =
+                    space_score(sp, q).or_else(|| space_matches_query(sp, q).then_some(100))?;
+                Some((score, i))
+            })
+            .collect();
+        scored.sort_by_key(|&(score, _)| score);
+        scored.into_iter().map(|(_, i)| i).collect()
     }
 
     /// Returns indices of exited spaces matching the search query when `show_exited` is enabled.
@@ -662,6 +681,178 @@ fn render_exited_item(ex: &ExitedSpace) -> ListItem<'static> {
     ListItem::new(Line::from(spans))
 }
 
+/// Ranks a space against a search query, lower is better.
+///
+/// Mirrors Go `model.SpaceScore`:
+/// exact name (0) < name prefix (5) < name substring (10) < cwd substring (20) <
+/// git branch/worktree/PR (22) < best [`pane_score`].
+pub fn space_score(space: &Space, query: &str) -> Option<i32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let name = space.name.to_ascii_lowercase();
+    if name == q {
+        return Some(0);
+    }
+    if name.starts_with(&q) {
+        return Some(5);
+    }
+    if name.contains(&q) {
+        return Some(10);
+    }
+    let cwd = space.cwd.to_ascii_lowercase();
+    if !cwd.is_empty() && cwd.contains(&q) {
+        return Some(20);
+    }
+    if git_matches_query(space.git.as_ref(), &q)
+        || (!space.worktree_name.is_empty()
+            && space.worktree_name.to_ascii_lowercase().contains(&q))
+    {
+        return Some(22);
+    }
+    space.panes.iter().filter_map(|p| pane_score(p, &q)).min()
+}
+
+/// Ranks a pane against a search query, lower is better.
+///
+/// Mirrors Go `model.PaneScore`:
+/// exact app (20) < app prefix (25) < exact window (30) < window prefix (35) <
+/// title/conv_title/screen_title (40) < git branch (42) < worktree (43) <
+/// app substr (45) < profile (46) < window substr (50) < text (55) <
+/// git PR (56) < hook identity/background work (58) < cwd (60) < status label (65).
+pub fn pane_score(pane: &Pane, query: &str) -> Option<i32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+
+    let app = pane.app.to_ascii_lowercase();
+    let profile = pane.profile.to_ascii_lowercase();
+    let title = pane.title.to_ascii_lowercase();
+    let conv_title = pane.conversation_title.to_ascii_lowercase();
+    let screen_title = pane.screen_title.to_ascii_lowercase();
+    let tab = pane.window_name.to_ascii_lowercase();
+    let text = pane.text.to_ascii_lowercase();
+    let cwd = pane.cwd.to_ascii_lowercase();
+
+    if app == q {
+        return Some(20);
+    }
+    if !app.is_empty() && app.starts_with(&q) {
+        return Some(25);
+    }
+    if tab == q {
+        return Some(30);
+    }
+    if !tab.is_empty() && tab.starts_with(&q) {
+        return Some(35);
+    }
+    if (!conv_title.is_empty() && conv_title.contains(&q))
+        || (!title.is_empty() && title.contains(&q))
+        || (!screen_title.is_empty() && screen_title.contains(&q))
+    {
+        return Some(40);
+    }
+    if let Some(git) = pane.git.as_ref() {
+        if !git.branch.is_empty() && git.branch.to_ascii_lowercase().contains(&q) {
+            return Some(42);
+        }
+        if git.is_worktree
+            && (q == "worktree"
+                || q == "wt"
+                || (!git.worktree_name.is_empty()
+                    && git.worktree_name.to_ascii_lowercase().contains(&q))
+                || (!git.repo_name.is_empty() && git.repo_name.to_ascii_lowercase().contains(&q)))
+        {
+            return Some(43);
+        }
+    }
+    if !app.is_empty() && app.contains(&q) {
+        return Some(45);
+    }
+    if !profile.is_empty() && profile.contains(&q) {
+        return Some(46);
+    }
+    if !tab.is_empty() && tab.contains(&q) {
+        return Some(50);
+    }
+    if !text.is_empty() && text.contains(&q) {
+        return Some(55);
+    }
+    if git_pr_matches_query(pane.git.as_ref(), &q) {
+        return Some(56);
+    }
+    let hook = hook_text(pane.hook.as_ref());
+    if !hook.is_empty() && hook.contains(&q) {
+        return Some(58);
+    }
+    if !cwd.is_empty() && cwd.contains(&q) {
+        return Some(60);
+    }
+    if pane.status.label().to_ascii_lowercase().contains(&q) {
+        return Some(65);
+    }
+    None
+}
+
+fn git_matches_query(git: Option<&GitInfo>, q: &str) -> bool {
+    let Some(g) = git else {
+        return false;
+    };
+    if !g.branch.is_empty() && g.branch.to_ascii_lowercase().contains(q) {
+        return true;
+    }
+    if g.is_worktree {
+        if q == "worktree" || q == "wt" {
+            return true;
+        }
+        if !g.worktree_name.is_empty() && g.worktree_name.to_ascii_lowercase().contains(q) {
+            return true;
+        }
+        if !g.repo_name.is_empty() && g.repo_name.to_ascii_lowercase().contains(q) {
+            return true;
+        }
+    }
+    git_pr_matches_query(Some(g), q)
+}
+
+fn git_pr_matches_query(git: Option<&GitInfo>, q: &str) -> bool {
+    let Some(pr) = git.and_then(|g| g.pr.as_ref()) else {
+        return false;
+    };
+    if pr.number > 0 && format!("#{}", pr.number).contains(q) {
+        return true;
+    }
+    !pr.title.is_empty() && pr.title.to_ascii_lowercase().contains(q)
+}
+
+fn hook_text(hook: Option<&HookSummary>) -> String {
+    let Some(h) = hook else {
+        return String::new();
+    };
+    let mut parts: Vec<&str> = vec![
+        &h.title,
+        &h.model,
+        &h.session_id,
+        &h.event,
+        &h.kind,
+        &h.waiting_on,
+    ];
+    for item in h.children.iter().chain(h.background_tasks.iter()) {
+        parts.extend([
+            item.kind.as_str(),
+            item.effective_role(),
+            item.category.as_str(),
+            item.command.as_str(),
+            item.text.as_str(),
+            item.state.as_str(),
+            item.outcome.as_str(),
+        ]);
+    }
+    parts.join(" ").to_ascii_lowercase()
+}
+
 /// Case-insensitive fuzzy subsequence matcher.
 pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
@@ -972,5 +1163,158 @@ mod tests {
         small.draw(|f| state.render(f, f.area())).unwrap();
         let small_text = buffer_text(&small);
         assert!(small_text.contains("Spaces"));
+    }
+
+    #[test]
+    fn space_score_and_pane_score_follow_go_priority_tiers() {
+        use spaces_types::{HookChild, HookSummary};
+
+        // Space tiers: exact (0) < prefix (5) < substr (10) < cwd (20) < git (22) < pane
+        let s_exact = Space {
+            name: "alpha".into(),
+            ..Default::default()
+        };
+        let s_prefix = Space {
+            name: "alpha-dev".into(),
+            ..Default::default()
+        };
+        let s_substr = Space {
+            name: "my-alpha-app".into(),
+            ..Default::default()
+        };
+        let s_cwd = Space {
+            name: "other".into(),
+            cwd: "/home/dev/alpha".into(),
+            ..Default::default()
+        };
+        let s_git = Space {
+            name: "repo".into(),
+            git: Some(GitInfo {
+                branch: "feat/alpha".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let s_pane = Space {
+            name: "misc".into(),
+            panes: vec![Pane {
+                window_name: "alpha".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(space_score(&s_exact, "alpha"), Some(0));
+        assert_eq!(space_score(&s_prefix, "alpha"), Some(5));
+        assert_eq!(space_score(&s_substr, "alpha"), Some(10));
+        assert_eq!(space_score(&s_cwd, "alpha"), Some(20));
+        assert_eq!(space_score(&s_git, "alpha"), Some(22));
+        assert_eq!(space_score(&s_pane, "alpha"), Some(30));
+
+        // Pane tiers: 20 < 25 < 30 < 35 < 40 < 42 < 43 < 45 < 46 < 50 < 55 < 56 < 58 < 60 < 65
+        let p_app_exact = Pane {
+            app: "claude".into(),
+            ..Default::default()
+        };
+        let p_app_prefix = Pane {
+            app: "claude-code".into(),
+            ..Default::default()
+        };
+        let p_win_exact = Pane {
+            window_name: "claude".into(),
+            ..Default::default()
+        };
+        let p_win_prefix = Pane {
+            window_name: "claude-tab".into(),
+            ..Default::default()
+        };
+        let p_title = Pane {
+            conversation_title: "fix claude hook".into(),
+            ..Default::default()
+        };
+        let p_branch = Pane {
+            git: Some(GitInfo {
+                branch: "feat/claude".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p_wt = Pane {
+            git: Some(GitInfo {
+                is_worktree: true,
+                worktree_name: "claude-wt".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p_app_substr = Pane {
+            app: "my-claude".into(),
+            ..Default::default()
+        };
+        let p_profile = Pane {
+            profile: "claude-work".into(),
+            ..Default::default()
+        };
+        let p_win_substr = Pane {
+            window_name: "tab-claude".into(),
+            ..Default::default()
+        };
+        let p_text = Pane {
+            text: "running claude".into(),
+            ..Default::default()
+        };
+        let p_pr = Pane {
+            git: Some(GitInfo {
+                pr: Some(PRSummary {
+                    number: 77,
+                    title: "Add claude support".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p_hook = Pane {
+            hook: Some(HookSummary {
+                children: vec![HookChild {
+                    text: "claude subagent".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p_cwd = Pane {
+            cwd: "/tmp/claude".into(),
+            ..Default::default()
+        };
+        let p_status = Pane {
+            status: Status::Working,
+            ..Default::default()
+        };
+
+        assert_eq!(pane_score(&p_app_exact, "claude"), Some(20));
+        assert_eq!(pane_score(&p_app_prefix, "claude"), Some(25));
+        assert_eq!(pane_score(&p_win_exact, "claude"), Some(30));
+        assert_eq!(pane_score(&p_win_prefix, "claude"), Some(35));
+        assert_eq!(pane_score(&p_title, "claude"), Some(40));
+        assert_eq!(pane_score(&p_branch, "claude"), Some(42));
+        assert_eq!(pane_score(&p_wt, "claude"), Some(43));
+        assert_eq!(pane_score(&p_app_substr, "claude"), Some(45));
+        assert_eq!(pane_score(&p_profile, "claude"), Some(46));
+        assert_eq!(pane_score(&p_win_substr, "claude"), Some(50));
+        assert_eq!(pane_score(&p_text, "claude"), Some(55));
+        assert_eq!(pane_score(&p_pr, "claude"), Some(56));
+        assert_eq!(pane_score(&p_pr, "#77"), Some(56));
+        assert_eq!(pane_score(&p_hook, "claude"), Some(58));
+        assert_eq!(pane_score(&p_cwd, "claude"), Some(60));
+        assert_eq!(pane_score(&p_status, "working"), Some(65));
+        assert_eq!(pane_score(&p_status, "nonexistent"), None);
+
+        // Filtered spaces are ranked by score ascending with stable tie-breaking
+        let mut state =
+            SpacesViewState::new(vec![s_pane, s_git, s_substr, s_prefix, s_exact], Vec::new());
+        state.search_query = "alpha".into();
+        assert_eq!(state.filtered_space_indices(), vec![4, 3, 2, 1, 0]);
     }
 }
