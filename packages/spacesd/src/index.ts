@@ -109,6 +109,13 @@ export {
   type NormalizedHookEvent,
 } from "./hooks/ingest";
 export * from "./hooks/statusbar";
+export * from "./telemetry/helpers";
+export * from "./telemetry/pricing";
+export * from "./telemetry/proc";
+export * from "./telemetry/live-collector";
+export * from "./telemetry/aggregator";
+export * from "./telemetry/usage-collector";
+export * from "./telemetry/limits-collector";
 
 import { SpacesDaemon } from "./server/daemon";
 

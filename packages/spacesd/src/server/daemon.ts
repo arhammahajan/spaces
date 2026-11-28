@@ -29,6 +29,12 @@ import {
   type BackendSpacesListResult,
   type BackendStatusBarParams,
   type BackendStatusBarResult,
+  type BackendTelemetryGetParams,
+  type BackendTelemetryGetResult,
+  type BackendUsageGetParams,
+  type BackendUsageGetResult,
+  type BackendUsageLimitsGetParams,
+  type BackendUsageLimitsGetResult,
   type BackendWorktreesListResult,
   type BootId,
   type DaemonPingResult,
@@ -138,6 +144,10 @@ import type { HarnessPluginRegistry } from "../plugins/registry";
 import type { DeltaCursor, HeadlessSession } from "../plugins/types";
 import { loadShared } from "../shared/index";
 import { SpacesStore, type VerifiedResumeHintRecord } from "../store/db";
+import { LimitsCollector } from "../telemetry/limits-collector";
+import { LiveTelemetryCollector } from "../telemetry/live-collector";
+import { LiteLlmPricingService } from "../telemetry/pricing";
+import { UsageCollector } from "../telemetry/usage-collector";
 import { WorktreeManager } from "../worktree/manager";
 
 export const SPACESD_VERSION = "0.1.0" as const;
@@ -183,6 +193,14 @@ export interface SpacesDaemonOptions {
   plugins?: HarnessPluginRegistry;
   /** Optional custom ConversationService instance. */
   conversations?: ConversationService;
+  /** Optional custom LiteLLM pricing service (no static rate table). */
+  pricing?: LiteLlmPricingService;
+  /** Optional custom LiveTelemetryCollector instance. */
+  liveTelemetry?: LiveTelemetryCollector;
+  /** Optional custom UsageCollector instance. */
+  usageCollector?: UsageCollector;
+  /** Optional custom LimitsCollector instance. */
+  limitsCollector?: LimitsCollector;
   /** Optional swappable local git driver (defaults to `CliGitDriver`). */
   gitDriver?: LocalGitDriver;
   /** Optional custom ForgeRegistry (defaults to GitHub + GitLab + Forgejo). */
@@ -301,6 +319,10 @@ export class SpacesDaemon {
   private readonly store: SpacesStore;
   private readonly plugins: HarnessPluginRegistry;
   private readonly conversations: ConversationService;
+  private readonly pricing: LiteLlmPricingService;
+  private readonly liveTelemetry: LiveTelemetryCollector;
+  private readonly usageCollector: UsageCollector;
+  private readonly limitsCollector: LimitsCollector;
   private readonly gitDriver: LocalGitDriver;
   private readonly gitCollector: GitCollector;
   private readonly worktrees: WorktreeManager;
@@ -352,6 +374,38 @@ export class SpacesDaemon {
       new ConversationService({
         registry: this.plugins,
         store: this.store,
+        spacesDir: this.spacesDir,
+        now: this.now,
+      });
+    this.pricing =
+      options.pricing ??
+      new LiteLlmPricingService({
+        spacesDir: this.spacesDir,
+        nowFn: this.now,
+      });
+    this.liveTelemetry =
+      options.liveTelemetry ??
+      new LiveTelemetryCollector({
+        registry: this.plugins,
+        rateLookup: this.pricing,
+        nowFn: this.now,
+      });
+    this.usageCollector =
+      options.usageCollector ??
+      new UsageCollector({
+        registry: this.plugins,
+        store: this.store,
+        estimator: this.pricing,
+        ensureRates: async () => {
+          await this.pricing.load().catch(() => {});
+        },
+        spacesDir: this.spacesDir,
+        now: this.now,
+      });
+    this.limitsCollector =
+      options.limitsCollector ??
+      new LimitsCollector({
+        registry: this.plugins,
         spacesDir: this.spacesDir,
         now: this.now,
       });
@@ -488,6 +542,22 @@ export class SpacesDaemon {
 
   getConversations(): ConversationService {
     return this.conversations;
+  }
+
+  getPricing(): LiteLlmPricingService {
+    return this.pricing;
+  }
+
+  getLiveTelemetry(): LiveTelemetryCollector {
+    return this.liveTelemetry;
+  }
+
+  getUsageCollector(): UsageCollector {
+    return this.usageCollector;
+  }
+
+  getLimitsCollector(): LimitsCollector {
+    return this.limitsCollector;
   }
 
   getGitDriver(): LocalGitDriver {
@@ -1359,6 +1429,31 @@ export class SpacesDaemon {
         );
         const hits = await this.conversations.search(p.request);
         const res: BackendConversationsSearchResult = { hits };
+        return res;
+      }
+
+      case RPC_METHODS.BACKEND_TELEMETRY_GET: {
+        const p = (params ?? {}) as BackendTelemetryGetParams;
+        const spaces = await this.backend.loadSpaces();
+        const snapshot = await this.liveTelemetry.collect(spaces, { force: Boolean(p.force) });
+        const res: BackendTelemetryGetResult = { snapshot };
+        return res;
+      }
+
+      case RPC_METHODS.BACKEND_USAGE_GET: {
+        const p = (params ?? {}) as BackendUsageGetParams;
+        const report = await this.usageCollector.getReport({
+          force: Boolean(p.force),
+          ...(p.window_days !== undefined ? { windowDays: p.window_days } : {}),
+        });
+        const res: BackendUsageGetResult = { report };
+        return res;
+      }
+
+      case RPC_METHODS.BACKEND_USAGE_LIMITS_GET: {
+        const p = (params ?? {}) as BackendUsageLimitsGetParams;
+        const snapshot = await this.limitsCollector.getLimits({ force: Boolean(p.force) });
+        const res: BackendUsageLimitsGetResult = { snapshot };
         return res;
       }
 

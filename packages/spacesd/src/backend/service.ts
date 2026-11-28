@@ -39,6 +39,7 @@ import {
 } from "../resurrect/restore";
 import type { SpacesStore } from "../store/db";
 import type { GitCollector } from "../git/collector";
+import { killOrphanPorts } from "../telemetry/proc";
 import type { WorktreeManager } from "../worktree/manager";
 
 export interface BackendServiceOptions {
@@ -378,6 +379,11 @@ export class BackendService {
           // Best-effort switch.
         }
         return { kind: "ack" };
+      }
+
+      case "kill_orphan_ports": {
+        const count = killOrphanPorts(verb.orphans);
+        return { kind: "killed_ports", count };
       }
 
       default:
