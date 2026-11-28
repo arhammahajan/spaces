@@ -412,6 +412,118 @@ describe("AntigravityPlugin", () => {
       ),
     ).toEqual({ sessionId: "conv-older", storeAvailable: true });
   });
+
+  test("parseLog reads transcript_full.jsonl / transcript.jsonl directly and from conversation dirs", () => {
+    const plugin = new AntigravityPlugin({ homeDir, spacesDir });
+
+    const convDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain", "conv-42");
+    const logsDir = path.join(convDir, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+
+    const transcriptFull = path.join(logsDir, "transcript_full.jsonl");
+    const transcriptCompact = path.join(logsDir, "transcript.jsonl");
+
+    writeFileSync(
+      transcriptFull,
+      [
+        JSON.stringify({
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          content: "Internal system prompt",
+          created_at: 1700000000,
+        }),
+        JSON.stringify({
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          content: "<context>meta</context>\n<USER_REQUEST>Fix the flaky test</USER_REQUEST>",
+          created_at: "2026-01-10T10:00:00.000Z",
+        }),
+        JSON.stringify({
+          source: "MODEL",
+          type: "GENERIC",
+          content: "tool output blob that should be skipped",
+          created_at: "2026-01-10T10:00:05.000Z",
+        }),
+        JSON.stringify({
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4-argon",
+          content: [
+            { type: "thinking", text: "hidden chain of thought" },
+            { type: "text", text: "Found the race condition." },
+            { text: "Patched the lock." },
+          ],
+          created_at: "2026-01-10T10:00:10.000Z",
+        }),
+        JSON.stringify({
+          role: "user",
+          parts: [{ text: "Run the suite" }],
+          timestamp: 1768039220000,
+        }),
+        JSON.stringify({
+          role: "model",
+          parts: [{ thought: true, text: "thinking" }, { text: "All tests pass." }],
+          model: "gemini-4-argon",
+          timestamp: 1768039230000,
+        }),
+        JSON.stringify({
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          content: "   ",
+        }),
+        "{malformed json line",
+      ].join("\n") + "\n",
+    );
+
+    writeFileSync(
+      transcriptCompact,
+      JSON.stringify({
+        source: "USER_EXPLICIT",
+        content: "compact only",
+        created_at: 1700000001,
+      }) + "\n",
+    );
+
+    // Passing conversation directory prefers transcript_full.jsonl over transcript.jsonl
+    const fromDir = plugin.parseLog(convDir);
+    expect(fromDir).toEqual([
+      {
+        role: "user",
+        text: "Fix the flaky test",
+        timestampMs: Date.parse("2026-01-10T10:00:00.000Z"),
+      },
+      {
+        role: "assistant",
+        text: "Found the race condition.\nPatched the lock.",
+        timestampMs: Date.parse("2026-01-10T10:00:10.000Z"),
+        model: "gemini-4-argon",
+      },
+      {
+        role: "user",
+        text: "Run the suite",
+        timestampMs: 1768039220000,
+      },
+      {
+        role: "assistant",
+        text: "All tests pass.",
+        timestampMs: 1768039230000,
+        model: "gemini-4-argon",
+      },
+    ]);
+
+    // Direct file path also works
+    expect(plugin.parseLog(transcriptCompact)).toEqual([
+      {
+        role: "user",
+        text: "compact only",
+        timestampMs: 1700000001000,
+      },
+    ]);
+
+    // .db or missing path returns []
+    expect(plugin.parseLog(antigravitySummaryDbPath(homeDir))).toEqual([]);
+    expect(plugin.parseLog(path.join(tmpRoot, "does-not-exist.jsonl"))).toEqual([]);
+  });
 });
 
 describe("GeminiPlugin & GeminiHeadlessExecutor", () => {
@@ -711,5 +823,158 @@ describe("GeminiPlugin & GeminiHeadlessExecutor", () => {
     await expect(turnPromise).rejects.toThrow("user_abort");
     expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
     expect(cancelExec.isRunning()).toBe(false);
+  });
+
+  test("GeminiPlugin storePaths, listConversations, shadow GEMINI_CLI_HOME, and parseLog", () => {
+    const plugin = new GeminiPlugin({ homeDir, spacesDir });
+    expect(plugin.storePaths(homeDir)).toEqual([
+      path.join(homeDir, ".gemini", "tmp"),
+    ]);
+
+    // Project 1: cwd via .project_root
+    const proj1Dir = path.join(homeDir, ".gemini", "tmp", "hash-proj-1");
+    const proj1Chats = path.join(proj1Dir, "chats");
+    mkdirSync(proj1Chats, { recursive: true });
+    writeFileSync(path.join(proj1Dir, ".project_root"), "/workspace/alpha\n");
+
+    const sess1Path = path.join(proj1Chats, "session-2026-01-15T10-00-aaaa.json");
+    writeFileSync(
+      sess1Path,
+      JSON.stringify({
+        sessionId: "gem-sess-1",
+        summary: "Audit auth middleware",
+        startTime: "2026-01-15T10:00:00.000Z",
+        lastUpdated: "2026-01-15T10:05:00.000Z",
+        messages: [
+          {
+            type: "info",
+            content: "Session started",
+            timestamp: "2026-01-15T10:00:00.000Z",
+          },
+          {
+            type: "user",
+            content: "Check token validation",
+            timestamp: "2026-01-15T10:00:01.000Z",
+          },
+          {
+            type: "gemini",
+            content: [{ text: "Token validation looks good." }, { text: "Added expiry test." }],
+            model: "gemini-2.5-pro",
+            timestamp: "2026-01-15T10:02:00.000Z",
+          },
+          {
+            type: "model",
+            content: "Anything else?",
+            model: "gemini-2.5-pro",
+            timestamp: "2026-01-15T10:05:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    // Non-session file should be ignored
+    writeFileSync(path.join(proj1Chats, "checkpoint.json"), JSON.stringify({ messages: [] }));
+
+    // Project 2: cwd via session JSON projectRoot, fallback id from filename stem
+    const proj2Chats = path.join(homeDir, ".gemini", "tmp", "hash-proj-2", "chats");
+    mkdirSync(proj2Chats, { recursive: true });
+    const sess2Path = path.join(proj2Chats, "session-2026-01-16T12-00-bbbb.json");
+    writeFileSync(
+      sess2Path,
+      JSON.stringify({
+        projectRoot: "/workspace/beta",
+        startTime: "2026-01-16T12:00:00.000Z",
+        lastUpdated: "2026-01-16T12:10:00.000Z",
+        messages: [
+          { type: "user", content: "Deploy service", timestamp: "2026-01-16T12:00:05.000Z" },
+          { type: "gemini", content: "Deployed.", model: "gemini-2.5-flash", timestamp: "2026-01-16T12:10:00.000Z" },
+        ],
+      }),
+    );
+
+    const convos = plugin.listConversations({ homeDir });
+    expect(convos.map((c) => c.id)).toEqual([
+      "session-2026-01-16T12-00-bbbb",
+      "gem-sess-1",
+    ]);
+
+    expect(convos[0]).toMatchObject({
+      id: "session-2026-01-16T12-00-bbbb",
+      agent: "gemini",
+      app: "gemini",
+      cwd: "/workspace/beta",
+      firstMessage: "Deploy service",
+      lastMessage: "Deployed.",
+      model: "gemini-2.5-flash",
+      sourcePath: sess2Path,
+      resumeTarget: "session-2026-01-16T12-00-bbbb",
+      createdAtMs: Date.parse("2026-01-16T12:00:00.000Z"),
+      updatedAtMs: Date.parse("2026-01-16T12:10:00.000Z"),
+      messageCount: 2,
+    });
+
+    expect(convos[1]).toMatchObject({
+      id: "gem-sess-1",
+      agent: "gemini",
+      app: "gemini",
+      cwd: "/workspace/alpha",
+      title: "Audit auth middleware",
+      firstMessage: "Check token validation",
+      lastMessage: "Anything else?",
+      model: "gemini-2.5-pro",
+      sourcePath: sess1Path,
+      messageCount: 3,
+    });
+
+    // parseLog verifies gemini/model -> assistant, part arrays, skips info
+    expect(plugin.parseLog(sess1Path)).toEqual([
+      {
+        role: "user",
+        text: "Check token validation",
+        timestampMs: Date.parse("2026-01-15T10:00:01.000Z"),
+      },
+      {
+        role: "assistant",
+        text: "Token validation looks good.\nAdded expiry test.",
+        timestampMs: Date.parse("2026-01-15T10:02:00.000Z"),
+        model: "gemini-2.5-pro",
+      },
+      {
+        role: "assistant",
+        text: "Anything else?",
+        timestampMs: Date.parse("2026-01-15T10:05:00.000Z"),
+        model: "gemini-2.5-pro",
+      },
+    ]);
+
+    // Profile with GEMINI_CLI_HOME shadow override
+    const shadowHome = path.join(tmpRoot, "gem-shadow-cli");
+    const shadowChats = path.join(shadowHome, ".gemini", "tmp", "hash-shadow", "chats");
+    mkdirSync(shadowChats, { recursive: true });
+    writeFileSync(
+      path.join(shadowChats, "session-shadow-1.json"),
+      JSON.stringify({
+        sessionId: "shadow-sess-1",
+        cwd: "/workspace/shadow",
+        startTime: "2026-01-17T08:00:00.000Z",
+        lastUpdated: "2026-01-17T08:01:00.000Z",
+        messages: [{ type: "user", content: "Shadow hello" }],
+      }),
+    );
+
+    const profileDir = path.join(spacesDir, "profiles", "gemini", "work");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(
+      path.join(profileDir, "profile.json"),
+      JSON.stringify({
+        agent: "gemini",
+        name: "work",
+        enabled: true,
+        env: { GEMINI_CLI_HOME: shadowHome },
+      }),
+    );
+
+    const profileConvos = plugin.listConversations({ homeDir, profile: "work" });
+    expect(profileConvos.some((c) => c.id === "shadow-sess-1" && c.profile === "work")).toBe(true);
   });
 });

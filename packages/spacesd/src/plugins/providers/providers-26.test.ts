@@ -546,4 +546,135 @@ describe("26 provider plugins", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("PiPlugin storePaths, listConversations, and parseLog", () => {
+    const tmp = makeTempDir("spaces-p26-pi-");
+    try {
+      const pi = new PiPlugin({ homeDir: tmp });
+      expect(pi.storePaths(tmp)).toEqual([
+        path.join(tmp, ".pi", "agent", "sessions"),
+      ]);
+
+      const projDir = path.join(tmp, ".pi", "agent", "sessions", "proj-a");
+      mkdirSync(projDir, { recursive: true });
+      const sess1Path = path.join(projDir, "2026-01-20_sess1.jsonl");
+      writeFileSync(
+        sess1Path,
+        [
+          JSON.stringify({
+            type: "session",
+            id: "pi-sess-100",
+            cwd: "/workspace/pi-app",
+            title: "Pi refactoring",
+            timestamp: "2026-01-20T09:00:00.000Z",
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-01-20T09:00:05.000Z",
+            message: {
+              role: "user",
+              content: "Refactor the parser",
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-01-20T09:00:15.000Z",
+            message: {
+              role: "assistant",
+              provider: "anthropic",
+              model: "claude-sonnet-4",
+              content: [
+                { type: "thinking", text: "planning steps" },
+                { type: "text", text: "Refactored the parser." },
+                { type: "toolCall", name: "bash" },
+              ],
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-01-20T09:00:20.000Z",
+            message: {
+              role: "toolResult",
+              content: "exit 0",
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-01-20T09:01:00.000Z",
+            message: {
+              role: "assistant",
+              provider: "anthropic",
+              responseModel: "claude-sonnet-4-20250514",
+              content: "All checks green.",
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const sess2Path = path.join(projDir, "fallback-stem.jsonl");
+      writeFileSync(
+        sess2Path,
+        [
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-01-21T10:00:00.000Z",
+            message: { role: "user", content: [{ type: "text", text: "Quick question" }] },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const convos = pi.listConversations({ homeDir: tmp, profile: "default" });
+      expect(convos.map((c) => c.id)).toEqual(["fallback-stem", "pi-sess-100"]);
+
+      expect(convos[0]).toMatchObject({
+        id: "fallback-stem",
+        agent: "pi",
+        app: "pi",
+        profile: "default",
+        firstMessage: "Quick question",
+        lastMessage: "Quick question",
+        sourcePath: sess2Path,
+        messageCount: 1,
+      });
+
+      expect(convos[1]).toMatchObject({
+        id: "pi-sess-100",
+        agent: "pi",
+        app: "pi",
+        profile: "default",
+        cwd: "/workspace/pi-app",
+        title: "Pi refactoring",
+        firstMessage: "Refactor the parser",
+        lastMessage: "All checks green.",
+        model: "anthropic/claude-sonnet-4-20250514",
+        sourcePath: sess1Path,
+        resumeTarget: "pi-sess-100",
+        createdAtMs: Date.parse("2026-01-20T09:00:00.000Z"),
+        updatedAtMs: Date.parse("2026-01-20T09:01:00.000Z"),
+        messageCount: 3,
+      });
+
+      expect(pi.parseLog(sess1Path)).toEqual([
+        {
+          role: "user",
+          text: "Refactor the parser",
+          timestampMs: Date.parse("2026-01-20T09:00:05.000Z"),
+        },
+        {
+          role: "assistant",
+          text: "Refactored the parser.",
+          timestampMs: Date.parse("2026-01-20T09:00:15.000Z"),
+          model: "anthropic/claude-sonnet-4",
+        },
+        {
+          role: "assistant",
+          text: "All checks green.",
+          timestampMs: Date.parse("2026-01-20T09:01:00.000Z"),
+          model: "anthropic/claude-sonnet-4-20250514",
+        },
+      ]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

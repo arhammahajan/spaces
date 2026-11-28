@@ -1,6 +1,6 @@
 import type { ResetCredits, UsageLimitWindow } from "@spaces/types";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,6 +43,7 @@ import {
   type InteractiveLaunchRequest,
   type InteractiveLaunchSpec,
   type LimitUnavailableReason,
+  type ParsedLogMessage,
   type ProviderUsageLimits,
   type QuotaQuery,
   type StopAndFlushOptions,
@@ -305,6 +306,191 @@ export function antigravitySummaryDbPath(homeDir: string): string {
   return path.join(homeDir, ".gemini", "antigravity-cli", "conversation_summaries.db");
 }
 
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function resolveAntigravityTranscriptPath(sourcePath: string): string | null {
+  const trimmed = sourcePath.trim();
+  if (!trimmed || trimmed.toLowerCase().endsWith(".db")) {
+    return null;
+  }
+  let st;
+  try {
+    st = statSync(trimmed);
+  } catch {
+    return null;
+  }
+  if (st.isFile()) {
+    return trimmed;
+  }
+  if (!st.isDirectory()) {
+    return null;
+  }
+  const candidates = [
+    path.join(trimmed, ".system_generated", "logs", "transcript_full.jsonl"),
+    path.join(trimmed, ".system_generated", "logs", "transcript.jsonl"),
+    path.join(trimmed, "transcript_full.jsonl"),
+    path.join(trimmed, "transcript.jsonl"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Candidate does not exist.
+    }
+  }
+  return null;
+}
+
+function extractAntigravityLogText(val: unknown): string {
+  if (typeof val === "string") {
+    return val.trim();
+  }
+  if (Array.isArray(val)) {
+    const parts: string[] = [];
+    for (const item of val) {
+      if (typeof item === "string") {
+        const s = item.trim();
+        if (s) parts.push(s);
+        continue;
+      }
+      if (!isPlainObject(item)) continue;
+      if (item.thought === true) continue;
+      const itemType = nonEmptyString(item.type).toLowerCase();
+      if (
+        itemType === "thinking" ||
+        itemType === "thought" ||
+        itemType === "tool_use" ||
+        itemType === "tool_result" ||
+        itemType === "tool_call" ||
+        itemType === "function_call" ||
+        itemType === "function_response" ||
+        "functionCall" in item ||
+        "functionResponse" in item
+      ) {
+        continue;
+      }
+      const text =
+        typeof item.text === "string"
+          ? item.text.trim()
+          : typeof item.content === "string"
+            ? item.content.trim()
+            : "";
+      if (text) parts.push(text);
+    }
+    return parts.join("\n").trim();
+  }
+  if (isPlainObject(val)) {
+    if (typeof val.text === "string") {
+      return val.text.trim();
+    }
+    if (Array.isArray(val.parts)) {
+      return extractAntigravityLogText(val.parts);
+    }
+    if (val.content !== undefined) {
+      return extractAntigravityLogText(val.content);
+    }
+  }
+  return "";
+}
+
+function parseAntigravityLogLine(line: string): ParsedLogMessage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) {
+    return null;
+  }
+
+  const msg = isPlainObject(parsed.message) ? parsed.message : undefined;
+  const source = nonEmptyString(parsed.source).toUpperCase();
+  const entryType = nonEmptyString(parsed.type).toUpperCase();
+  const rawRole = (
+    nonEmptyString(parsed.role) || nonEmptyString(msg?.role)
+  ).toLowerCase();
+
+  if (
+    source === "SYSTEM" ||
+    entryType === "SYSTEM" ||
+    entryType === "SYSTEM_MESSAGE" ||
+    entryType === "EPHEMERAL_MESSAGE" ||
+    rawRole === "system" ||
+    rawRole === "tool" ||
+    rawRole === "toolresult"
+  ) {
+    return null;
+  }
+
+  // Tool output blobs in Antigravity transcripts are logged as MODEL + GENERIC.
+  if (source === "MODEL" && entryType === "GENERIC") {
+    return null;
+  }
+
+  let role: "user" | "assistant" | null = null;
+  if (
+    source === "USER_EXPLICIT" ||
+    source === "USER" ||
+    entryType === "USER_INPUT" ||
+    rawRole === "user" ||
+    rawRole === "human"
+  ) {
+    role = "user";
+  } else if (
+    source === "MODEL" ||
+    entryType === "PLANNER_RESPONSE" ||
+    entryType === "MODEL_RESPONSE" ||
+    rawRole === "assistant" ||
+    rawRole === "model" ||
+    rawRole === "ai"
+  ) {
+    role = "assistant";
+  }
+
+  if (!role) {
+    return null;
+  }
+
+  const rawText = extractAntigravityLogText(
+    parsed.content ??
+      parsed.parts ??
+      parsed.text ??
+      msg?.content ??
+      msg?.parts ??
+      msg?.text,
+  );
+  const text =
+    role === "user" ? extractAntigravityUserRequest(rawText) : rawText;
+  if (!text) {
+    return null;
+  }
+
+  const tsMs = normalizeEpochMs(
+    parsed.created_at ??
+      parsed.timestamp ??
+      parsed.ts ??
+      msg?.created_at ??
+      msg?.timestamp ??
+      msg?.ts,
+  );
+  const model =
+    role === "assistant"
+      ? nonEmptyString(parsed.model) || nonEmptyString(msg?.model) || undefined
+      : undefined;
+
+  return {
+    role,
+    text,
+    ...(tsMs > 0 ? { timestampMs: tsMs } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
 /**
  * Unified `HarnessPlugin` implementation for Google Antigravity CLI (`antigravity` / `agy`).
  */
@@ -450,6 +636,31 @@ export class AntigravityPlugin implements HarnessPlugin {
 
     records.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
     return records;
+  }
+
+  parseLog(sourcePath: string): ParsedLogMessage[] {
+    const transcriptPath = resolveAntigravityTranscriptPath(sourcePath);
+    if (!transcriptPath) {
+      return [];
+    }
+
+    let raw: string;
+    try {
+      raw = readFileSync(transcriptPath, "utf8");
+    } catch {
+      return [];
+    }
+
+    const messages: ParsedLogMessage[] = [];
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parsed = parseAntigravityLogLine(trimmed);
+      if (parsed) {
+        messages.push(parsed);
+      }
+    }
+    return messages;
   }
 
   resolveVendorSession: VendorSessionLookup = (
