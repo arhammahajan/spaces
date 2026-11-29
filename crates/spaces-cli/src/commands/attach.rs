@@ -156,194 +156,197 @@ async fn attach_with_io<W: AsyncWrite + Unpin>(
         .unwrap_or_else(|| mpsc::unbounded_channel().1);
     let client = Arc::new(client);
 
-    let _attach_res: PtyAttachResult = client
-        .call(
-            rpc_methods::PTY_ATTACH,
-            PtyAttachParams {
-                pty_id: pty_id.clone(),
-                after_offset: None,
-                request_replay: !opts.no_replay,
-            },
-        )
-        .await
-        .context("pty.attach RPC failed")?;
-
-    let raw_guard = if is_tty {
-        Some(RawModeGuard::enter(stdin_fd)?)
-    } else {
-        None
-    };
-
-    if is_tty && !opts.read_only {
-        let initial_size = query_terminal_size(stdin_fd);
-        let _ = client
-            .notify(
-                rpc_methods::PTY_RESIZE,
-                PtyResizeParams {
-                    pty_id: pty_id.clone(),
-                    size: initial_size,
-                },
-            )
-            .await;
-    }
-
-    let mut sigwinch =
-        signal(SignalKind::window_change()).context("failed to listen for SIGWINCH")?;
-    let mut sigterm = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
-
-    let mut stdin_open = true;
-    let mut parser = DetachEscapeParser::new();
-
     enum ExitReason {
         UserDetach,
         PtyExited,
         Disconnected,
     }
 
-    let exit_reason = 'attach_loop: loop {
-        tokio::select! {
-            maybe_notif = notifs.recv() => {
-                let Some(notif) = maybe_notif else {
-                    break ExitReason::Disconnected;
-                };
-                if notif.method == rpc_methods::PTY_OUTPUT {
-                    if let Some(params) = notif.params
-                        && let Ok(out) = serde_json::from_value::<PtyOutputNotification>(params)
-                        && out.pty_id == pty_id
-                        && out.encoding == PtyEncoding::Base64
+    let mut pty_attached = false;
+
+    let session_result: Result<ExitReason> = async {
+        let _attach_res: PtyAttachResult = client
+            .call(
+                rpc_methods::PTY_ATTACH,
+                PtyAttachParams {
+                    pty_id: pty_id.clone(),
+                    after_offset: None,
+                    request_replay: !opts.no_replay,
+                },
+            )
+            .await
+            .context("pty.attach RPC failed")?;
+        pty_attached = true;
+
+        let _raw_guard = if is_tty {
+            Some(RawModeGuard::enter(stdin_fd)?)
+        } else {
+            None
+        };
+
+        if is_tty && !opts.read_only {
+            let initial_size = query_terminal_size(stdin_fd);
+            let _ = client
+                .notify(
+                    rpc_methods::PTY_RESIZE,
+                    PtyResizeParams {
+                        pty_id: pty_id.clone(),
+                        size: initial_size,
+                    },
+                )
+                .await;
+        }
+
+        let mut sigwinch =
+            signal(SignalKind::window_change()).context("failed to listen for SIGWINCH")?;
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
+
+        let mut stdin_open = true;
+        let mut parser = DetachEscapeParser::new();
+
+        let exit_reason = 'attach_loop: loop {
+            tokio::select! {
+                maybe_notif = notifs.recv() => {
+                    let Some(notif) = maybe_notif else {
+                        break ExitReason::Disconnected;
+                    };
+                    if notif.method == rpc_methods::PTY_OUTPUT {
+                        if let Some(params) = notif.params
+                            && let Ok(out) = serde_json::from_value::<PtyOutputNotification>(params)
+                            && out.pty_id == pty_id
+                            && out.encoding == PtyEncoding::Base64
+                        {
+                            let bytes = BASE64_STANDARD
+                                .decode(&out.data_b64)
+                                .context("invalid base64 payload in pty.output")?;
+                            output.write_all(&bytes).await?;
+                            output.flush().await?;
+                        }
+                    } else if notif.method == rpc_methods::PTY_EXIT
+                        && let Some(params) = notif.params
+                        && let Ok(exit) = serde_json::from_value::<PtyExitNotification>(params)
+                        && exit.pty_id == pty_id
                     {
-                        let bytes = BASE64_STANDARD
-                            .decode(&out.data_b64)
-                            .context("invalid base64 payload in pty.output")?;
-                        output.write_all(&bytes).await?;
-                        output.flush().await?;
+                        break ExitReason::PtyExited;
                     }
-                } else if notif.method == rpc_methods::PTY_EXIT
-                    && let Some(params) = notif.params
-                    && let Ok(exit) = serde_json::from_value::<PtyExitNotification>(params)
-                    && exit.pty_id == pty_id
-                {
-                    break ExitReason::PtyExited;
                 }
-            }
-            maybe_stdin = stdin_rx.recv(), if stdin_open => {
-                match maybe_stdin {
-                    Some(Ok(chunk)) => {
-                        for action in parser.feed(&chunk) {
-                            match action {
-                                DetachAction::Passthrough(bytes) => {
-                                    if !opts.read_only {
-                                        send_pty_input(&client, &pty_id, lease_epoch, &bytes).await?;
+                maybe_stdin = stdin_rx.recv(), if stdin_open => {
+                    match maybe_stdin {
+                        Some(Ok(chunk)) => {
+                            for action in parser.feed(&chunk) {
+                                match action {
+                                    DetachAction::Passthrough(bytes) => {
+                                        if !opts.read_only {
+                                            send_pty_input(&client, &pty_id, lease_epoch, &bytes).await?;
+                                        }
                                     }
-                                }
-                                DetachAction::Detach => {
-                                    break 'attach_loop ExitReason::UserDetach;
+                                    DetachAction::Detach => {
+                                        break 'attach_loop ExitReason::UserDetach;
+                                    }
                                 }
                             }
                         }
-                    }
-                    Some(Err(err)) => {
-                        return Err(err).context("failed to read from stdin");
-                    }
-                    None => {
-                        if let Some(DetachAction::Passthrough(bytes)) = parser.flush()
-                            && !opts.read_only
-                        {
-                            send_pty_input(&client, &pty_id, lease_epoch, &bytes).await?;
+                        Some(Err(err)) => {
+                            return Err(err).context("failed to read from stdin");
                         }
-                        stdin_open = false;
-                        if is_tty {
-                            break ExitReason::UserDetach;
+                        None => {
+                            if let Some(DetachAction::Passthrough(bytes)) = parser.flush()
+                                && !opts.read_only
+                            {
+                                send_pty_input(&client, &pty_id, lease_epoch, &bytes).await?;
+                            }
+                            stdin_open = false;
+                            if is_tty {
+                                break ExitReason::UserDetach;
+                            }
                         }
                     }
                 }
+                Some(()) = sigwinch.recv(), if is_tty && !opts.read_only => {
+                    let size = query_terminal_size(stdin_fd);
+                    let _ = client
+                        .notify(
+                            rpc_methods::PTY_RESIZE,
+                            PtyResizeParams {
+                                pty_id: pty_id.clone(),
+                                size,
+                            },
+                        )
+                        .await;
+                }
+                Some(()) = sigterm.recv() => {
+                    break ExitReason::UserDetach;
+                }
             }
-            Some(()) = sigwinch.recv(), if is_tty && !opts.read_only => {
-                let size = query_terminal_size(stdin_fd);
-                let _ = client
-                    .notify(
-                        rpc_methods::PTY_RESIZE,
-                        PtyResizeParams {
-                            pty_id: pty_id.clone(),
-                            size,
-                        },
-                    )
-                    .await;
-            }
-            Some(()) = sigterm.recv() => {
-                break ExitReason::UserDetach;
-            }
-        }
-    };
+        };
 
-    drop(raw_guard);
+        Ok(exit_reason)
+    }
+    .await;
+
+    // `_raw_guard` dropped when the session block returned, restoring terminal mode.
     let _ = std::io::stdout().flush();
 
-    match exit_reason {
+    if !matches!(session_result, Ok(ExitReason::Disconnected)) {
+        cleanup_attach_session(
+            &client,
+            pty_attached.then_some(&pty_id),
+            thread_id,
+            lease_epoch,
+            acquired_lease_owner,
+        )
+        .await;
+    }
+
+    match session_result? {
         ExitReason::UserDetach => {
-            let _ = tokio::time::timeout(
-                CLEANUP_TIMEOUT,
-                client.call::<_, Value>(
-                    rpc_methods::PTY_DETACH,
-                    PtyDetachParams {
-                        pty_id: pty_id.clone(),
-                    },
-                ),
-            )
-            .await;
-
-            if let (Some(tid), Some(epoch), Some(owner)) =
-                (thread_id, lease_epoch, acquired_lease_owner)
-            {
-                let _ = tokio::time::timeout(
-                    CLEANUP_TIMEOUT,
-                    client.call::<_, LeaseResult>(
-                        rpc_methods::LEASE_YIELD,
-                        LeaseYieldParams {
-                            thread_id: tid,
-                            epoch,
-                            owner,
-                            reason: Some(HandoffReason::UserYield),
-                        },
-                    ),
-                )
-                .await;
-            }
-
             if is_tty {
                 eprintln!("\r\n[detached from {pty_id}]");
             }
             Ok(())
         }
-        ExitReason::PtyExited => {
-            let _ = tokio::time::timeout(
-                CLEANUP_TIMEOUT,
-                client.call::<_, Value>(rpc_methods::PTY_DETACH, PtyDetachParams { pty_id }),
-            )
-            .await;
-
-            if let (Some(tid), Some(epoch), Some(owner)) =
-                (thread_id, lease_epoch, acquired_lease_owner)
-            {
-                let _ = tokio::time::timeout(
-                    CLEANUP_TIMEOUT,
-                    client.call::<_, LeaseResult>(
-                        rpc_methods::LEASE_YIELD,
-                        LeaseYieldParams {
-                            thread_id: tid,
-                            epoch,
-                            owner,
-                            reason: Some(HandoffReason::UserYield),
-                        },
-                    ),
-                )
-                .await;
-            }
-            Ok(())
-        }
+        ExitReason::PtyExited => Ok(()),
         ExitReason::Disconnected => {
             bail!("daemon RPC connection closed while attached to {pty_id}");
         }
+    }
+}
+
+async fn cleanup_attach_session(
+    client: &RpcClient,
+    attached_pty_id: Option<&PtyId>,
+    thread_id: Option<ThreadId>,
+    lease_epoch: Option<Epoch>,
+    acquired_lease_owner: Option<LeaseOwner>,
+) {
+    if let Some(pty_id) = attached_pty_id {
+        let _ = tokio::time::timeout(
+            CLEANUP_TIMEOUT,
+            client.call::<_, Value>(
+                rpc_methods::PTY_DETACH,
+                PtyDetachParams {
+                    pty_id: pty_id.clone(),
+                },
+            ),
+        )
+        .await;
+    }
+
+    if let (Some(tid), Some(epoch), Some(owner)) = (thread_id, lease_epoch, acquired_lease_owner) {
+        let _ = tokio::time::timeout(
+            CLEANUP_TIMEOUT,
+            client.call::<_, LeaseResult>(
+                rpc_methods::LEASE_YIELD,
+                LeaseYieldParams {
+                    thread_id: tid,
+                    epoch,
+                    owner,
+                    reason: Some(HandoffReason::UserYield),
+                },
+            ),
+        )
+        .await;
     }
 }
 
@@ -506,7 +509,9 @@ mod tests {
     use std::path::PathBuf;
 
     use serde_json::json;
-    use spaces_types::rpc_core::{RpcAuthResult, RpcNotification, RpcRequest, RpcResponse};
+    use spaces_types::rpc_core::{
+        RpcAuthResult, RpcError, RpcNotification, RpcRequest, RpcResponse,
+    };
     use spaces_types::{
         BootId, Lease, LeaseId, Seq, ThreadDriver, ThreadKind, ThreadState, TimestampMs,
     };
@@ -998,6 +1003,321 @@ mod tests {
         )
         .await
         .expect("attach takeover + exit succeeds");
+
+        server.await.expect("server");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn attach_yields_lease_when_pty_attach_fails() {
+        let dir = temp_dir("attach-err");
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind socket");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            let mut detach_seen = false;
+            let mut yield_seen = false;
+
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                let frame: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = frame["method"].as_str().unwrap().to_owned();
+                if let Some(id) = frame.get("id").cloned() {
+                    let rpc_id: spaces_types::rpc_core::RpcId = serde_json::from_value(id).unwrap();
+                    let resp = match method.as_str() {
+                        rpc_methods::AUTH => RpcResponse::ok(
+                            rpc_id,
+                            serde_json::to_value(RpcAuthResult {
+                                ok: true,
+                                protocol_version: 1,
+                                boot_id: BootId::from("boot_1"),
+                                client_id: "cli-test".to_owned(),
+                                current_seq: Seq(0),
+                            })
+                            .unwrap(),
+                        ),
+                        rpc_methods::LEASE_STATUS => RpcResponse::ok(
+                            rpc_id,
+                            serde_json::to_value(LeaseResult {
+                                lease: Lease {
+                                    id: LeaseId::from("lease_err"),
+                                    thread_id: ThreadId::from("thr_err"),
+                                    epoch: Epoch(0),
+                                    state: LeaseState::Unowned,
+                                    owner: None,
+                                    acquired_at_ms: None,
+                                    expires_at_ms: None,
+                                    updated_at_ms: TimestampMs(100),
+                                },
+                                transition: None,
+                            })
+                            .unwrap(),
+                        ),
+                        rpc_methods::LEASE_CLAIM => {
+                            let owner: LeaseOwner =
+                                serde_json::from_value(frame["params"]["owner"].clone()).unwrap();
+                            RpcResponse::ok(
+                                rpc_id,
+                                serde_json::to_value(LeaseResult {
+                                    lease: Lease {
+                                        id: LeaseId::from("lease_err"),
+                                        thread_id: ThreadId::from("thr_err"),
+                                        epoch: Epoch(1),
+                                        state: LeaseState::Owned,
+                                        owner: Some(owner),
+                                        acquired_at_ms: Some(TimestampMs(110)),
+                                        expires_at_ms: None,
+                                        updated_at_ms: TimestampMs(110),
+                                    },
+                                    transition: None,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        rpc_methods::PTY_ATTACH => RpcResponse::err(
+                            rpc_id,
+                            RpcError::new(RpcErrorCode::NotFound, "pty missing"),
+                        ),
+                        rpc_methods::PTY_DETACH => {
+                            detach_seen = true;
+                            RpcResponse::ok(rpc_id, json!({"ok": true}))
+                        }
+                        rpc_methods::LEASE_YIELD => {
+                            yield_seen = true;
+                            assert_eq!(frame["params"]["thread_id"], "thr_err");
+                            assert_eq!(frame["params"]["epoch"], 1);
+                            let resp = RpcResponse::ok(
+                                rpc_id,
+                                serde_json::to_value(LeaseResult {
+                                    lease: Lease {
+                                        id: LeaseId::from("lease_err"),
+                                        thread_id: ThreadId::from("thr_err"),
+                                        epoch: Epoch(2),
+                                        state: LeaseState::Unowned,
+                                        owner: None,
+                                        acquired_at_ms: None,
+                                        expires_at_ms: None,
+                                        updated_at_ms: TimestampMs(120),
+                                    },
+                                    transition: None,
+                                })
+                                .unwrap(),
+                            );
+                            let mut raw = serde_json::to_string(&resp).unwrap();
+                            raw.push('\n');
+                            write_half.write_all(raw.as_bytes()).await.unwrap();
+                            break;
+                        }
+                        other => panic!("unexpected call: {other}"),
+                    };
+
+                    let mut raw = serde_json::to_string(&resp).unwrap();
+                    raw.push('\n');
+                    write_half.write_all(raw.as_bytes()).await.unwrap();
+                }
+                line.clear();
+            }
+
+            assert!(
+                !detach_seen,
+                "pty.detach should not be called if pty.attach failed"
+            );
+            assert!(
+                yield_seen,
+                "lease.yield must be called even if pty.attach fails"
+            );
+        });
+
+        let endpoint = DaemonEndpoint {
+            version: 1,
+            protocol: "ndjson-rpc/uds".to_owned(),
+            pid: 1,
+            uid: 1000,
+            socket: sock_path.to_string_lossy().into_owned(),
+            token: "tok".to_owned(),
+            boot_id: BootId::from("boot_1"),
+            started_ms: TimestampMs(1),
+        };
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
+
+        let (_tx, stdin_rx) = mpsc::unbounded_channel();
+        let mut out = Vec::new();
+        let err = attach_with_io(
+            client,
+            Some(ThreadId::from("thr_err")),
+            PtyId::from("pty_err"),
+            AttachOptions {
+                takeover: false,
+                read_only: false,
+                no_replay: true,
+            },
+            -1,
+            false,
+            stdin_rx,
+            &mut out,
+        )
+        .await
+        .expect_err("pty.attach failure should be returned");
+
+        assert!(
+            err.to_string().contains("pty.attach RPC failed"),
+            "unexpected error: {err:#}"
+        );
+
+        server.await.expect("server");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn attach_detaches_and_yields_lease_on_stdin_error() {
+        let dir = temp_dir("stdin-err");
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind socket");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            let mut cleanup_order = Vec::new();
+
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                let frame: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = frame["method"].as_str().unwrap().to_owned();
+                if let Some(id) = frame.get("id").cloned() {
+                    let rpc_id: spaces_types::rpc_core::RpcId = serde_json::from_value(id).unwrap();
+                    let result = match method.as_str() {
+                        rpc_methods::AUTH => serde_json::to_value(RpcAuthResult {
+                            ok: true,
+                            protocol_version: 1,
+                            boot_id: BootId::from("boot_1"),
+                            client_id: "cli-test".to_owned(),
+                            current_seq: Seq(0),
+                        })
+                        .unwrap(),
+                        rpc_methods::LEASE_STATUS => serde_json::to_value(LeaseResult {
+                            lease: Lease {
+                                id: LeaseId::from("lease_stdin"),
+                                thread_id: ThreadId::from("thr_stdin"),
+                                epoch: Epoch(0),
+                                state: LeaseState::Unowned,
+                                owner: None,
+                                acquired_at_ms: None,
+                                expires_at_ms: None,
+                                updated_at_ms: TimestampMs(100),
+                            },
+                            transition: None,
+                        })
+                        .unwrap(),
+                        rpc_methods::LEASE_CLAIM => {
+                            let owner: LeaseOwner =
+                                serde_json::from_value(frame["params"]["owner"].clone()).unwrap();
+                            serde_json::to_value(LeaseResult {
+                                lease: Lease {
+                                    id: LeaseId::from("lease_stdin"),
+                                    thread_id: ThreadId::from("thr_stdin"),
+                                    epoch: Epoch(1),
+                                    state: LeaseState::Owned,
+                                    owner: Some(owner),
+                                    acquired_at_ms: Some(TimestampMs(110)),
+                                    expires_at_ms: None,
+                                    updated_at_ms: TimestampMs(110),
+                                },
+                                transition: None,
+                            })
+                            .unwrap()
+                        }
+                        rpc_methods::PTY_ATTACH => serde_json::to_value(PtyAttachResult {
+                            pty_id: PtyId::from("pty_stdin"),
+                            current_offset: 0,
+                            replay_truncated: false,
+                        })
+                        .unwrap(),
+                        rpc_methods::PTY_DETACH => {
+                            cleanup_order.push(rpc_methods::PTY_DETACH);
+                            json!({"ok": true})
+                        }
+                        rpc_methods::LEASE_YIELD => {
+                            cleanup_order.push(rpc_methods::LEASE_YIELD);
+                            assert_eq!(frame["params"]["thread_id"], "thr_stdin");
+                            assert_eq!(frame["params"]["epoch"], 1);
+                            let resp = RpcResponse::ok(
+                                rpc_id,
+                                serde_json::to_value(LeaseResult {
+                                    lease: Lease {
+                                        id: LeaseId::from("lease_stdin"),
+                                        thread_id: ThreadId::from("thr_stdin"),
+                                        epoch: Epoch(2),
+                                        state: LeaseState::Unowned,
+                                        owner: None,
+                                        acquired_at_ms: None,
+                                        expires_at_ms: None,
+                                        updated_at_ms: TimestampMs(120),
+                                    },
+                                    transition: None,
+                                })
+                                .unwrap(),
+                            );
+                            let mut raw = serde_json::to_string(&resp).unwrap();
+                            raw.push('\n');
+                            write_half.write_all(raw.as_bytes()).await.unwrap();
+                            break;
+                        }
+                        other => panic!("unexpected call: {other}"),
+                    };
+
+                    let mut raw = serde_json::to_string(&RpcResponse::ok(rpc_id, result)).unwrap();
+                    raw.push('\n');
+                    write_half.write_all(raw.as_bytes()).await.unwrap();
+                }
+                line.clear();
+            }
+
+            assert_eq!(
+                cleanup_order,
+                vec![rpc_methods::PTY_DETACH, rpc_methods::LEASE_YIELD]
+            );
+        });
+
+        let endpoint = DaemonEndpoint {
+            version: 1,
+            protocol: "ndjson-rpc/uds".to_owned(),
+            pid: 1,
+            uid: 1000,
+            socket: sock_path.to_string_lossy().into_owned(),
+            token: "tok".to_owned(),
+            boot_id: BootId::from("boot_1"),
+            started_ms: TimestampMs(1),
+        };
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
+
+        let (tx, stdin_rx) = mpsc::unbounded_channel();
+        tx.send(Err(std::io::Error::other("stdin broken"))).unwrap();
+        let mut out = Vec::new();
+        let err = attach_with_io(
+            client,
+            Some(ThreadId::from("thr_stdin")),
+            PtyId::from("pty_stdin"),
+            AttachOptions {
+                takeover: false,
+                read_only: false,
+                no_replay: true,
+            },
+            -1,
+            false,
+            stdin_rx,
+            &mut out,
+        )
+        .await
+        .expect_err("stdin error should be returned");
+
+        assert!(
+            err.to_string().contains("failed to read from stdin"),
+            "unexpected error: {err:#}"
+        );
 
         server.await.expect("server");
         std::fs::remove_dir_all(&dir).ok();
