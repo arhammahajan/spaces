@@ -6,7 +6,7 @@ use spaces_types::rpc_core::{LeaseResult, LeaseStatusParams, ThreadListParams, T
 use spaces_types::{Lease, LeaseState, Space, Thread, ThreadState};
 
 use crate::commands::{format_lease_owner, format_lease_state};
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, Args)]
 pub struct LsArgs {

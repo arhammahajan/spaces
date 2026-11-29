@@ -7,8 +7,7 @@ use serde::Serialize;
 use spaces_types::DaemonPingResult;
 use spaces_types::rpc::{BackendSpacesListResult, rpc_methods};
 
-use crate::endpoint::{load_endpoint, resolve_spaces_dir};
-use crate::rpc::RpcClient;
+use spaces_rpc::{RpcClient, load_endpoint, resolve_spaces_dir};
 
 /// One row of the `spaces doctor` diagnostic report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,7 +81,7 @@ pub async fn collect_report(
     // 2. spacesd endpoint + daemon.ping check
     let mut connected_client: Option<RpcClient> = None;
     match load_endpoint(spaces_dir) {
-        Ok(endpoint) => match RpcClient::connect(&endpoint).await {
+        Ok(endpoint) => match RpcClient::connect_cli(&endpoint).await {
             Ok(client) => match client
                 .call::<_, DaemonPingResult>(rpc_methods::DAEMON_PING, ())
                 .await
@@ -239,7 +238,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

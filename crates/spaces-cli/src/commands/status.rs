@@ -4,7 +4,7 @@ use serde::Serialize;
 use spaces_types::rpc::{BackendExecParams, BackendExecResult, rpc_methods};
 use spaces_types::{BackendVerb, DaemonStatusResult};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 const VALID_PANE_STATES: &[&str] = &[
     "idle", "working", "done", "blocked", "error", "failed", "clear",
@@ -160,7 +160,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     #[derive(Debug, Parser)]
     struct TestStatusCli {
@@ -289,7 +289,7 @@ mod tests {
             }
         });
 
-        let client = RpcClient::connect(&mock_endpoint(&sock_path))
+        let client = RpcClient::connect_cli(&mock_endpoint(&sock_path))
             .await
             .expect("connect");
 
@@ -383,7 +383,7 @@ mod tests {
             .await;
         });
 
-        let client = RpcClient::connect(&mock_endpoint(&sock_path))
+        let client = RpcClient::connect_cli(&mock_endpoint(&sock_path))
             .await
             .expect("connect");
 

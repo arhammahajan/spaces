@@ -3,7 +3,7 @@ use clap::Args;
 use spaces_types::rpc::rpc_methods;
 use spaces_types::{BackendStatusBarParams, BackendStatusBarResult, StatusBarCounts};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct StatusBarArgs {
@@ -86,7 +86,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     #[test]
     fn formats_json_even_when_all_zero() {
@@ -218,7 +218,7 @@ mod tests {
             started_ms: TimestampMs(10),
         };
 
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
         run(
             client,
             StatusBarArgs {

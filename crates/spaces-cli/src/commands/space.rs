@@ -9,7 +9,7 @@ use spaces_types::rpc::{
 };
 use spaces_types::{BackendVerb, Counts, Space};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct SpaceArgs {
@@ -359,7 +359,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -484,7 +484,7 @@ mod tests {
             }
         });
 
-        let client = RpcClient::connect(&endpoint_for(&sock_path))
+        let client = RpcClient::connect_cli(&endpoint_for(&sock_path))
             .await
             .expect("connect");
 
@@ -555,7 +555,7 @@ mod tests {
             }
         });
 
-        let client = RpcClient::connect(&endpoint_for(&sock_path))
+        let client = RpcClient::connect_cli(&endpoint_for(&sock_path))
             .await
             .expect("connect");
 
@@ -778,7 +778,7 @@ mod tests {
             .await;
         });
 
-        let client = RpcClient::connect(&endpoint_for(&sock_path))
+        let client = RpcClient::connect_cli(&endpoint_for(&sock_path))
             .await
             .expect("connect");
 

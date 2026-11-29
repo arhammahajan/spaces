@@ -6,8 +6,7 @@ use clap::Args;
 use spaces_types::HarnessEntry;
 use spaces_types::rpc::{BackendHarnessesListResult, rpc_methods};
 
-use crate::endpoint::{load_endpoint, resolve_spaces_dir};
-use crate::rpc::RpcClient;
+use spaces_rpc::{RpcClient, load_endpoint, resolve_spaces_dir};
 
 /// Arguments for `spaces shell-init <zsh|bash|fish>`.
 #[derive(Debug, Clone, Args)]
@@ -78,7 +77,7 @@ pub async fn render_for_spaces_dir(spaces_dir: Option<&Path>, shell: &str) -> Re
 async fn try_fetch_harnesses(spaces_dir: Option<&Path>) -> Option<Vec<HarnessEntry>> {
     let dir = resolve_spaces_dir(spaces_dir);
     let endpoint = load_endpoint(&dir).ok()?;
-    let client = RpcClient::connect(&endpoint).await.ok()?;
+    let client = RpcClient::connect_cli(&endpoint).await.ok()?;
     let res: BackendHarnessesListResult = client
         .call(rpc_methods::BACKEND_HARNESSES_LIST, ())
         .await
@@ -500,7 +499,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     #[test]
     fn safe_shell_command_token_rejects_metacharacters_and_spaces() {

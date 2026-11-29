@@ -24,8 +24,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::commands::{default_human_owner_id, format_lease_owner, format_lease_state};
-use crate::rpc::{RpcClient, RpcRemoteError};
 use crate::terminal::{DetachAction, DetachEscapeParser, RawModeGuard, query_terminal_size};
+use spaces_rpc::{RpcClient, RpcRemoteError};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -139,7 +139,7 @@ pub async fn attach_resolved(
 
 #[allow(clippy::too_many_arguments)]
 async fn attach_with_io<W: AsyncWrite + Unpin>(
-    mut client: RpcClient,
+    client: RpcClient,
     thread_id: Option<ThreadId>,
     pty_id: PtyId,
     opts: AttachOptions,
@@ -151,7 +151,9 @@ async fn attach_with_io<W: AsyncWrite + Unpin>(
     let (lease_epoch, acquired_lease_owner) =
         acquire_attach_lease(&client, thread_id.as_ref(), opts).await?;
 
-    let mut notifs = client.take_notifications();
+    let mut notifs = client
+        .take_notifications()
+        .unwrap_or_else(|| mpsc::unbounded_channel().1);
     let client = Arc::new(client);
 
     let _attach_res: PtyAttachResult = client
@@ -512,7 +514,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -710,7 +712,7 @@ mod tests {
             boot_id: BootId::from("boot_1"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
         let (thread_id, pty_id) = resolve_target(&client, "thr_1").await.expect("resolve");
         assert_eq!(thread_id, Some(ThreadId::from("thr_1")));
         assert_eq!(pty_id, PtyId::from("pty_1"));
@@ -814,7 +816,7 @@ mod tests {
             boot_id: BootId::from("boot_1"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
         let (thread_id, pty_id) = resolve_target(&client, "thr_busy").await.expect("resolve");
         let (_tx, stdin_rx) = mpsc::unbounded_channel();
         let mut out = Vec::new();
@@ -978,7 +980,7 @@ mod tests {
             boot_id: BootId::from("boot_1"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
         let (thread_id, pty_id) = resolve_target(&client, "pty_take").await.expect("resolve");
         assert_eq!(thread_id, Some(ThreadId::from("thr_take")));
         assert_eq!(pty_id, PtyId::from("pty_take"));

@@ -686,6 +686,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spaces-pty",
+ "spaces-rpc",
  "spaces-tui",
  "spaces-types",
  "tokio",

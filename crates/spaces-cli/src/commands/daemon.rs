@@ -10,8 +10,7 @@ use nix::unistd::Pid;
 use spaces_types::rpc::rpc_methods;
 use spaces_types::{DaemonPingResult, DaemonStatusResult};
 
-use crate::endpoint::{load_endpoint, resolve_spaces_dir};
-use crate::rpc::RpcClient;
+use spaces_rpc::{RpcClient, load_endpoint, resolve_spaces_dir};
 
 /// Arguments for `spaces daemon`.
 #[derive(Debug, Args, Clone)]
@@ -63,7 +62,7 @@ pub async fn run(spaces_dir_override: Option<&Path>, args: DaemonArgs, json: boo
 
 async fn is_daemon_healthy(spaces_dir: &Path) -> Option<DaemonPingResult> {
     let ep = load_endpoint(spaces_dir).ok()?;
-    let client = RpcClient::connect(&ep).await.ok()?;
+    let client = RpcClient::connect_cli(&ep).await.ok()?;
     client
         .call::<_, DaemonPingResult>(rpc_methods::DAEMON_PING, ())
         .await
@@ -333,7 +332,7 @@ async fn status_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
         }
     };
 
-    let client = match RpcClient::connect(&ep).await {
+    let client = match RpcClient::connect_cli(&ep).await {
         Ok(c) => c,
         Err(_) => {
             if json {

@@ -7,7 +7,7 @@ use spaces_types::rpc::{
 };
 use spaces_types::{ConversationSearchHit, ConversationSearchRequest};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum SearchScopeArg {
@@ -223,7 +223,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     fn temp_socket_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -308,7 +308,7 @@ mod tests {
             boot_id: BootId::from("boot_search"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
 
         let args = SearchArgs {
             query: None,
@@ -385,7 +385,7 @@ mod tests {
             boot_id: BootId::from("boot_search"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
 
         let args = SearchArgs {
             query: Some("worktree".into()),

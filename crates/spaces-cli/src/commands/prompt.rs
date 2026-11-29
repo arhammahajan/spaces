@@ -3,7 +3,7 @@ use clap::Args;
 use spaces_types::rpc::{BackendExecParams, BackendExecResult, rpc_methods};
 use spaces_types::{BackendVerb, BackendVerbResult};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 /// Arguments for `spaces prompt <target> <text...>`.
 #[derive(Debug, Clone, Args)]
@@ -117,7 +117,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     #[derive(Debug, Parser)]
     struct TestPromptCli {
@@ -235,7 +235,7 @@ mod tests {
             write_frame(&mut write_half, &resp).await;
         });
 
-        let client = RpcClient::connect(&mock_endpoint(&sock_path))
+        let client = RpcClient::connect_cli(&mock_endpoint(&sock_path))
             .await
             .expect("connect");
 
@@ -303,7 +303,7 @@ mod tests {
             }
         });
 
-        let client = RpcClient::connect(&mock_endpoint(&sock_path))
+        let client = RpcClient::connect_cli(&mock_endpoint(&sock_path))
             .await
             .expect("connect");
 

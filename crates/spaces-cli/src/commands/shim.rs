@@ -8,8 +8,7 @@ use spaces_types::rpc::rpc_methods;
 use spaces_types::{BackendExecParams, BackendVerb, HookRecordOutcomeParams, TimestampMs};
 
 use crate::commands::spawn::{self, SpawnArgs};
-use crate::endpoint::{load_endpoint, resolve_spaces_dir};
-use crate::rpc::RpcClient;
+use spaces_rpc::{RpcClient, load_endpoint, resolve_spaces_dir};
 
 /// Arguments for internal `spaces __shim`.
 #[derive(Debug, Args, Clone)]
@@ -29,7 +28,7 @@ pub struct ShimArgs {
 async fn try_connect(spaces_dir_override: Option<&Path>) -> Option<RpcClient> {
     let dir = resolve_spaces_dir(spaces_dir_override);
     let ep = load_endpoint(&dir).ok()?;
-    RpcClient::connect(&ep).await.ok()
+    RpcClient::connect_cli(&ep).await.ok()
 }
 
 fn now_ms() -> i64 {

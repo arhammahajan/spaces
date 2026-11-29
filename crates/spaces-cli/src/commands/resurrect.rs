@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use spaces_types::rpc::rpc_methods;
 use spaces_types::{BackendExecParams, BackendExitedListResult, BackendVerb};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 /// Arguments for `spaces resurrect`.
 #[derive(Debug, Args, Clone)]
@@ -112,7 +112,7 @@ pub async fn run(client: RpcClient, args: ResurrectArgs, json: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
     use spaces_types::{
         BootId, ExitedSpace, PROTOCOL_VERSION, RpcAuthResult, RpcFrame, RpcRequest, RpcResponse,
         Seq, TimestampMs,
@@ -192,7 +192,7 @@ mod tests {
         };
 
         run(
-            RpcClient::connect(&ep).await.unwrap(),
+            RpcClient::connect_cli(&ep).await.unwrap(),
             ResurrectArgs {
                 subcommand: ResurrectCommand::Autosave { force: true },
             },
@@ -202,7 +202,7 @@ mod tests {
         .expect("autosave");
 
         run(
-            RpcClient::connect(&ep).await.unwrap(),
+            RpcClient::connect_cli(&ep).await.unwrap(),
             ResurrectArgs {
                 subcommand: ResurrectCommand::AutoRestore,
             },
@@ -212,7 +212,7 @@ mod tests {
         .expect("auto-restore");
 
         run(
-            RpcClient::connect(&ep).await.unwrap(),
+            RpcClient::connect_cli(&ep).await.unwrap(),
             ResurrectArgs {
                 subcommand: ResurrectCommand::List,
             },

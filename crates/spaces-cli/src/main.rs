@@ -1,6 +1,4 @@
 mod commands;
-mod endpoint;
-mod rpc;
 mod terminal;
 
 use std::path::PathBuf;
@@ -27,8 +25,7 @@ use crate::commands::status::StatusArgs;
 use crate::commands::status_bar::StatusBarArgs;
 use crate::commands::tui::{ConversationsArgs, PopupArgs, SharedArgs, TabsArgs, TuiArgs};
 use crate::commands::wait::WaitArgs;
-use crate::endpoint::{load_endpoint, resolve_spaces_dir};
-use crate::rpc::RpcClient;
+use spaces_rpc::{RpcClient, load_endpoint, resolve_spaces_dir};
 use spaces_tui::InitialView;
 
 #[derive(Debug, Parser)]
@@ -200,7 +197,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
 
     let spaces_dir = resolve_spaces_dir(cli.spaces_dir.as_deref());
     let endpoint = load_endpoint(&spaces_dir)?;
-    let client = RpcClient::connect(&endpoint).await?;
+    let client = RpcClient::connect_cli(&endpoint).await?;
 
     match cli.command {
         Command::Spawn(args) => commands::spawn::run(client, args, cli.json).await,

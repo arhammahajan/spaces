@@ -5,7 +5,7 @@ use clap::Args;
 use spaces_types::rpc::{BackendSpacesListResult, rpc_methods};
 use spaces_types::{Space, Status};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -186,7 +186,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir =
@@ -352,7 +352,7 @@ mod tests {
             boot_id: BootId::from("boot_wait"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
 
         let matched = wait_with_interval(
             &client,

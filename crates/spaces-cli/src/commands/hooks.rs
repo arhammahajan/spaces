@@ -9,8 +9,7 @@ use spaces_types::rpc::rpc_methods;
 use spaces_types::{HookEmitParams, HookRecordOutcomeParams, TimestampMs};
 use tokio::process::Command;
 
-use crate::endpoint::{load_endpoint, resolve_spaces_dir};
-use crate::rpc::RpcClient;
+use spaces_rpc::{RpcClient, load_endpoint, resolve_spaces_dir};
 
 /// Arguments for internal `spaces __space-hooks`.
 #[derive(Debug, Args, Clone, Default)]
@@ -74,7 +73,7 @@ pub async fn run(spaces_dir_override: Option<&Path>, args: SpaceHooksArgs) -> Re
         // Best-effort: hooks must never block or fail a coding harness when spacesd is stopped.
         return Ok(());
     };
-    let Ok(client) = RpcClient::connect(&ep).await else {
+    let Ok(client) = RpcClient::connect_cli(&ep).await else {
         return Ok(());
     };
 
@@ -338,7 +337,7 @@ async fn tmux_session(pane: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
     use spaces_types::{
         BootId, PROTOCOL_VERSION, RpcAuthResult, RpcFrame, RpcRequest, RpcResponse, Seq,
     };
@@ -401,7 +400,7 @@ mod tests {
             started_ms: TimestampMs(1_700_000_000_000),
         };
 
-        let c1 = RpcClient::connect(&ep).await.unwrap();
+        let c1 = RpcClient::connect_cli(&ep).await.unwrap();
         run_with_client(
             c1,
             SpaceHooksArgs {
@@ -415,7 +414,7 @@ mod tests {
         .await
         .expect("record-outcome");
 
-        let c2 = RpcClient::connect(&ep).await.unwrap();
+        let c2 = RpcClient::connect_cli(&ep).await.unwrap();
         run_with_client(
             c2,
             SpaceHooksArgs {

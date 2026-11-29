@@ -4,7 +4,7 @@ use serde::Serialize;
 use spaces_types::rpc::{BackendSpacesListResult, rpc_methods};
 use spaces_types::{Pane, Space, Status};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct PanesArgs {
@@ -154,7 +154,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -293,7 +293,7 @@ mod tests {
             boot_id: BootId::from("boot_panes"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
 
         let table = execute(&client, &PanesArgs { session: None }, false)
             .await

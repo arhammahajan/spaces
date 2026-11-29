@@ -13,8 +13,8 @@ use spaces_types::rpc_core::{
 use spaces_types::{PtyId, Thread, ThreadDriver, ThreadId, ThreadKind};
 
 use crate::commands::attach::{AttachOptions, attach_resolved};
-use crate::rpc::RpcClient;
 use crate::terminal::query_terminal_size;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, Args)]
 pub struct SpawnArgs {
@@ -173,7 +173,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     #[tokio::test]
     async fn spawn_issues_thread_spawn_then_pty_spawn() {
@@ -270,7 +270,7 @@ mod tests {
             boot_id: BootId::from("boot_s"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.unwrap();
+        let client = RpcClient::connect_cli(&endpoint).await.unwrap();
         let (thread_res, pty_res) = spawn_thread_and_pty(
             &client,
             SpawnArgs {

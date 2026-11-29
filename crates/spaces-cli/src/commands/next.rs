@@ -5,7 +5,7 @@ use spaces_types::rpc::{
 };
 use spaces_types::{BackendVerb, Space, Status};
 
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct NextTarget {
@@ -108,7 +108,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir =
@@ -309,7 +309,7 @@ mod tests {
             boot_id: BootId::from("boot_next"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.expect("connect");
+        let client = RpcClient::connect_cli(&endpoint).await.expect("connect");
 
         let none = execute(&client, false).await.expect("empty");
         assert!(none.is_none());

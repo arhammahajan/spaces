@@ -5,7 +5,7 @@ use spaces_types::rpc_core::{LeaseHandoffParams, LeaseResult, LeaseStatusParams}
 use spaces_types::{HandoffReason, LeaseOwner, LeaseOwnerKind, ThreadId};
 
 use crate::commands::{default_human_owner_id, format_lease_owner, format_lease_state};
-use crate::rpc::RpcClient;
+use spaces_rpc::RpcClient;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OwnerKindArg {
@@ -163,7 +163,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::endpoint::DaemonEndpoint;
+    use spaces_rpc::DaemonEndpoint;
 
     #[tokio::test]
     async fn handoff_queries_status_and_forwards_from_epoch_and_force() {
@@ -254,7 +254,7 @@ mod tests {
             boot_id: BootId::from("boot_h"),
             started_ms: TimestampMs(1),
         };
-        let client = RpcClient::connect(&endpoint).await.unwrap();
+        let client = RpcClient::connect_cli(&endpoint).await.unwrap();
         let res = execute_handoff(
             &client,
             &HandoffArgs {
