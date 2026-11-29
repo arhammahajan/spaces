@@ -94,11 +94,14 @@ pub async fn collect_report(
                     });
                     connected_client = Some(client);
                 }
-                Ok(_) => checks.push(DoctorCheck {
-                    name: "spacesd".to_owned(),
-                    ok: false,
-                    detail: "daemon.ping returned ok=false".to_owned(),
-                }),
+                Ok(_) => {
+                    checks.push(DoctorCheck {
+                        name: "spacesd".to_owned(),
+                        ok: false,
+                        detail: "daemon.ping returned ok=false".to_owned(),
+                    });
+                    connected_client = Some(client);
+                }
                 Err(err) => checks.push(DoctorCheck {
                     name: "spacesd".to_owned(),
                     ok: false,
@@ -404,6 +407,115 @@ mod tests {
         assert!(text.contains("server:  FAIL unavailable"));
         assert!(text.contains("session: ok   outside tmux"));
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn doctor_still_probes_server_when_ping_returns_ok_false() {
+        let dir = temp_dir("ping-false");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let fake_tmux = bin_dir.join("tmux");
+        fs::write(&fake_tmux, "#!/bin/sh\n").expect("write fake tmux");
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+
+        let endpoint = DaemonEndpoint {
+            version: PROTOCOL_VERSION,
+            protocol: "ndjson-rpc/uds".to_owned(),
+            pid: 42,
+            uid: 1000,
+            socket: sock_path.to_string_lossy().into_owned(),
+            token: "tok".to_owned(),
+            boot_id: BootId::from("boot_doc"),
+            started_ms: TimestampMs(100),
+        };
+        fs::write(
+            dir.join("daemon.endpoint.json"),
+            serde_json::to_string(&endpoint).unwrap(),
+        )
+        .expect("write endpoint");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+
+            // 1. rpc.auth
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read auth");
+            let auth_req: RpcRequest = serde_json::from_str(line.trim()).expect("parse auth");
+            let auth_params: RpcAuthParams =
+                serde_json::from_value(auth_req.params.expect("params")).expect("decode auth");
+            write_frame(
+                &mut write_half,
+                &RpcResponse::ok(
+                    auth_req.id,
+                    serde_json::to_value(RpcAuthResult {
+                        ok: true,
+                        protocol_version: PROTOCOL_VERSION,
+                        boot_id: BootId::from("boot_doc"),
+                        client_id: auth_params.client_id.unwrap_or_else(|| "cli".to_owned()),
+                        current_seq: Seq(3),
+                    })
+                    .unwrap(),
+                ),
+            )
+            .await;
+
+            // 2. daemon.ping returns ok=false
+            line.clear();
+            reader.read_line(&mut line).await.expect("read ping");
+            let ping_req: RpcRequest = serde_json::from_str(line.trim()).expect("parse ping");
+            assert_eq!(ping_req.method, rpc_methods::DAEMON_PING);
+            write_frame(
+                &mut write_half,
+                &RpcResponse::ok(
+                    ping_req.id,
+                    serde_json::to_value(DaemonPingResult {
+                        ok: false,
+                        boot_id: BootId::from("boot_doc"),
+                        ts_ms: TimestampMs(999),
+                    })
+                    .unwrap(),
+                ),
+            )
+            .await;
+
+            // 3. backend.spaces.list is still probed over the connected client
+            line.clear();
+            reader.read_line(&mut line).await.expect("read spaces.list");
+            let list_req: RpcRequest = serde_json::from_str(line.trim()).expect("parse list");
+            assert_eq!(list_req.method, rpc_methods::BACKEND_SPACES_LIST);
+            write_frame(
+                &mut write_half,
+                &RpcResponse::ok(
+                    list_req.id,
+                    serde_json::to_value(BackendSpacesListResult {
+                        spaces: vec![Space {
+                            name: "main".to_owned(),
+                            id: "$1".to_owned(),
+                            ..Default::default()
+                        }],
+                    })
+                    .unwrap(),
+                ),
+            )
+            .await;
+        });
+
+        let path_env = OsString::from(&bin_dir);
+        let report = collect_report(&dir, "tmux", Some(&path_env), None).await;
+        assert!(!report.ok);
+        assert!(report.checks[0].ok);
+        assert!(!report.checks[1].ok);
+        assert_eq!(report.checks[1].detail, "daemon.ping returned ok=false");
+        assert!(report.checks[2].ok);
+        assert_eq!(report.checks[2].detail, "running (1 space)");
+
+        server.await.expect("server");
         fs::remove_dir_all(&dir).ok();
     }
 }
