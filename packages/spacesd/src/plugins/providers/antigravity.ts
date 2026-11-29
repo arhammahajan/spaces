@@ -753,24 +753,9 @@ export class AntigravityPlugin implements HarnessPlugin {
     } else if (effectiveHome) {
       shadowHome = effectiveHome;
     } else if (profile && !routerEnabled) {
-      // Match legacy Go LaunchSpecFromPaths: antigravity profiles without an
-      // explicit shadowHomePath still isolate into profiles/antigravity/<name>/home.
-      const spacesDefaultHome = path.join(spacesDir, "profiles", "antigravity", profile.name, "home");
-      const harnessDefaultHome = path.join(
-        baseHome,
-        ".harness",
-        "profiles",
-        "antigravity",
-        profile.name,
-        "home",
-      );
-      if (existsSync(spacesDefaultHome)) {
-        shadowHome = spacesDefaultHome;
-      } else if (existsSync(harnessDefaultHome)) {
-        shadowHome = harnessDefaultHome;
-      } else {
-        shadowHome = spacesDefaultHome;
-      }
+      // Antigravity profiles without an explicit shadowHomePath still isolate
+      // into profiles/antigravity/<name>/home.
+      shadowHome = path.join(spacesDir, "profiles", "antigravity", profile.name, "home");
     } else if (routerEnabled) {
       shadowHome = path.join(spacesDir, "profiles", "antigravity", "router", "home");
     }
@@ -846,7 +831,7 @@ export class AntigravityPlugin implements HarnessPlugin {
         .slice(0, 6);
       const realXdg = resolveRealXdgPaths(baseHome, reqEnv, spacesDir);
       const realDBus = resolveRealDBusAddress(reqEnv);
-      const restoreScript = resolveRestoreEnvScriptPath(spacesDir, baseHome);
+      const restoreScript = resolveRestoreEnvScriptPath(spacesDir);
 
       // Apply the credential-store boundary after profile.env overrides so the
       // profile cannot reconnect to a desktop keyring or another provider's home.

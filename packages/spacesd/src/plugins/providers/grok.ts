@@ -50,8 +50,8 @@ export const GROK_SPEC: HarnessPluginSpec = {
 const GROK_LAUNCH_CONFIG: StandardLaunchConfig = {
   shadowVar: "GROK_HOME",
   defaultBinary: "~/.local/bin/grok",
-  routerEnv: (router, homeDir) => ({
-    GROK_HOME: path.join(homeDir, ".harness/grok/model-router"),
+  routerEnv: (router, _homeDir, _env, spacesDir) => ({
+    GROK_HOME: path.join(spacesDir, "grok", "model-router"),
     GROK_MODELS_BASE_URL: `${router.url}/v1`,
     GROK_MODELS_LIST_URL: `${router.url}/v1/models`,
     XAI_API_KEY: router.apiKey,

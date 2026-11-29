@@ -291,12 +291,19 @@ describe("26 provider plugins", () => {
     const grokOn = new GrokPlugin().buildInteractiveLaunch({ cwd: "/repo", homeDir, env: routerEnv });
     expect(grokOn.argv[0]).toBe(path.join(homeDir, ".local/bin/grok"));
     expect(grokOn.env).toEqual({
-      GROK_HOME: path.join(homeDir, ".harness/grok/model-router"),
+      GROK_HOME: path.join(homeDir, ".spaces", "grok", "model-router"),
       GROK_MODELS_BASE_URL: "http://127.0.0.1:4555/v1",
       GROK_MODELS_LIST_URL: "http://127.0.0.1:4555/v1/models",
       XAI_API_KEY: "sk-router-99",
       GROK_MODEL_ROUTER_SESSION: "sk-router-99",
     });
+    const grokCustomSpaces = new GrokPlugin().buildInteractiveLaunch({
+      cwd: "/repo",
+      homeDir,
+      spacesDir: "/custom/spaces",
+      env: routerEnv,
+    });
+    expect(grokCustomSpaces.env.GROK_HOME).toBe(path.join("/custom/spaces", "grok", "model-router"));
     const grokOff = new GrokPlugin().buildInteractiveLaunch({ cwd: "/repo", homeDir, env: routerEnv, noRouter: true });
     expect(grokOff.unsetEnv).toContain("XAI_API_KEY");
 

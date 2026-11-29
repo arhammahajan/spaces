@@ -34,7 +34,12 @@ export interface StandardLaunchConfig {
   /** Access-level CLI flags per `AccessLevel`. */
   accessArgs?: Partial<Record<AccessLevel, string[]>>;
   /** Router env vars to inject when router is enabled (`!noRouter`). */
-  routerEnv?: (router: RouterConfig, homeDir: string, env: Record<string, string | undefined>) => Record<string, string>;
+  routerEnv?: (
+    router: RouterConfig,
+    homeDir: string,
+    env: Record<string, string | undefined>,
+    spacesDir: string,
+  ) => Record<string, string>;
   /** Extra CLI args to inject when router is enabled. */
   routerArgs?: (router: RouterConfig, req: InteractiveLaunchRequest) => string[];
   /** Env vars to unset when `--no-router` is set. */
@@ -67,9 +72,10 @@ export function buildStandardInteractiveLaunch(
   cfg: StandardLaunchConfig = {},
   pluginDefaults?: { homeDir?: string; spacesDir?: string },
 ): InteractiveLaunchSpec {
-  const baseHome = realHomeDir(req.homeDir ?? pluginDefaults?.homeDir ?? os.homedir());
-  const spacesDir = req.spacesDir ?? pluginDefaults?.spacesDir ?? defaultSpacesDir(baseHome);
   const reqEnv = req.env ?? process.env;
+  const baseHome = realHomeDir(req.homeDir ?? pluginDefaults?.homeDir ?? os.homedir());
+  const spacesDir =
+    req.spacesDir ?? pluginDefaults?.spacesDir ?? defaultSpacesDir(baseHome, reqEnv);
 
   const { profile } = loadEffectiveProfileConfig(spec.id, req.profile, {
     homeDir: baseHome,
@@ -122,7 +128,7 @@ export function buildStandardInteractiveLaunch(
       xdgConfigHome,
     });
     if (cfg.routerEnv) {
-      Object.assign(env, cfg.routerEnv(router, baseHome, reqEnv));
+      Object.assign(env, cfg.routerEnv(router, baseHome, reqEnv, spacesDir));
     }
     if (cfg.routerArgs) {
       argv.push(...cfg.routerArgs(router, req));

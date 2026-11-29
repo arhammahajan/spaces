@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { SPACES_CONFIG_DIR_NAME } from "@spaces/types";
 import type { HarnessProfileConfig } from "./types";
 
-const SHADOW_MARKERS = ["/.spaces/", "/.harness/"] as const;
+const SHADOW_MARKERS = ["/.spaces/"] as const;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_SUBST_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
 
@@ -53,9 +53,9 @@ function containsShadowMarker(targetPath: string): boolean {
 }
 
 /**
- * Unwraps `/.spaces/` and `/.harness/` shadow-profile home prefixes back to the
- * user's real home directory. Falls back to `$HOME` then `os.homedir()` when
- * `homeDir` is empty.
+ * Unwraps `/.spaces/` shadow-profile home prefixes back to the user's real
+ * home directory. Falls back to `$HOME` then `os.homedir()` when `homeDir` is
+ * empty.
  */
 export function realHomeDir(homeDir?: string): string {
   let home = (homeDir ?? "").trim();
@@ -267,30 +267,12 @@ function normalizeStringArray(raw: unknown): string[] {
   return raw.filter((item): item is string => typeof item === "string");
 }
 
-function expandShadowTemplate(
-  template: string,
-  agent: string,
-  name: string,
-  realHome: string,
-): string {
-  const replaced = template
-    .replaceAll("{home}", realHome)
-    .replaceAll("{data_home}", path.join(realHome, ".local", "share"))
-    .replaceAll("{config_home}", path.join(realHome, ".config"))
-    .replaceAll("{state_home}", path.join(realHome, ".local", "state"))
-    .replaceAll("{cache_home}", path.join(realHome, ".cache"))
-    .replaceAll("{agent}", agent)
-    .replaceAll("{name}", name);
-  return path.resolve(expandHomePath(replaced, realHome));
-}
-
 function normalizeProfileObject(
   raw: Record<string, unknown>,
   agent: string,
   name: string,
   realHome: string,
   defaultShadowBase: string,
-  shadowHomeTemplate?: string,
 ): HarnessProfileConfig {
   const resolvedAgent = nonEmptyString(raw.agent)?.toLowerCase() ?? agent;
   const resolvedName = nonEmptyString(raw.name) ?? name;
@@ -306,22 +288,13 @@ function normalizeProfileObject(
   const rawShadow = nonEmptyString(raw.shadowHomePath) ?? nonEmptyString(raw.shadow_home_path);
   let shadowHomePath = rawShadow ? expandHomePath(rawShadow, realHome) : undefined;
   if (!shadowHomePath && resolvedName !== "default") {
-    if (shadowHomeTemplate) {
-      shadowHomePath = expandShadowTemplate(
-        shadowHomeTemplate,
-        resolvedAgent,
-        resolvedName,
-        realHome,
-      );
-    } else {
-      shadowHomePath = path.join(
-        defaultShadowBase,
-        "profiles",
-        resolvedAgent,
-        resolvedName,
-        "home",
-      );
-    }
+    shadowHomePath = path.join(
+      defaultShadowBase,
+      "profiles",
+      resolvedAgent,
+      resolvedName,
+      "home",
+    );
   }
 
   const env = normalizeStringMap(raw.env);
@@ -383,14 +356,11 @@ function parseQualifiedProfileRef(
 }
 
 /**
- * Loads a profile configuration for `(agent, profileName)`:
- * 1. `<spacesDir>/profiles/<agent>/<profileName>/profile.json`
- * 2. `<realHome>/.harness/profiles/<agent>/<profileName>/profile.json`
- * 3. `<realHome>/.harness/profiles.json`
+ * Loads a profile configuration for `(agent, profileName)` from
+ * `<spacesDir>/profiles/<agent>/<profileName>/profile.json`.
  *
  * Normalizes both `snake_case` and legacy `camelCase` fields and resolves the
- * default `shadowHomePath` under `<spacesDir>` (or `.harness` when loaded from
- * `.harness`).
+ * default `shadowHomePath` under `<spacesDir>`.
  */
 export function loadProfileConfig(
   agent: string,
@@ -407,7 +377,6 @@ export function loadProfileConfig(
   const spacesDir =
     explicitSpacesDir ||
     (opts?.homeDir ? path.join(realHome, SPACES_CONFIG_DIR_NAME) : defaultSpacesDir(realHome));
-  const harnessDir = path.join(realHome, ".harness");
 
   const spacesProfilePath = path.join(
     spacesDir,
@@ -417,89 +386,10 @@ export function loadProfileConfig(
     "profile.json",
   );
   const spacesDoc = readJsonRecord(spacesProfilePath);
-  if (spacesDoc) {
-    return normalizeProfileObject(spacesDoc, ref.agent, ref.name, realHome, spacesDir);
-  }
-
-  const harnessProfilePath = path.join(
-    harnessDir,
-    "profiles",
-    ref.agent,
-    ref.name,
-    "profile.json",
-  );
-  const harnessDoc = readJsonRecord(harnessProfilePath);
-  if (harnessDoc) {
-    return normalizeProfileObject(harnessDoc, ref.agent, ref.name, realHome, harnessDir);
-  }
-
-  const legacyStorePath = path.join(harnessDir, "profiles.json");
-  const storeDoc = readJsonRecord(legacyStorePath);
-  if (!storeDoc) {
+  if (!spacesDoc) {
     return null;
   }
-
-  const shadowHomeTemplate =
-    nonEmptyString(storeDoc.shadowHomeTemplate) ??
-    nonEmptyString(storeDoc.shadow_home_template);
-
-  if (ref.name === "default") {
-    const defaults = isRecord(storeDoc.defaults) ? storeDoc.defaults : null;
-    if (!defaults) {
-      return null;
-    }
-    const directDefault = defaults[ref.agent];
-    if (isRecord(directDefault)) {
-      return normalizeProfileObject(
-        directDefault,
-        ref.agent,
-        ref.name,
-        realHome,
-        harnessDir,
-        shadowHomeTemplate,
-      );
-    }
-    for (const [k, v] of Object.entries(defaults)) {
-      if (k.trim().toLowerCase() === ref.agent && isRecord(v)) {
-        return normalizeProfileObject(
-          v,
-          ref.agent,
-          ref.name,
-          realHome,
-          harnessDir,
-          shadowHomeTemplate,
-        );
-      }
-    }
-    return null;
-  }
-
-  const profilesMap = isRecord(storeDoc.profiles) ? storeDoc.profiles : null;
-  if (!profilesMap) {
-    return null;
-  }
-
-  const qualifiedKey = `${ref.agent}/${ref.name}`;
-  const candidates = [profilesMap[qualifiedKey], profilesMap[ref.name]];
-  for (const cand of candidates) {
-    if (!isRecord(cand)) {
-      continue;
-    }
-    const candAgent = nonEmptyString(cand.agent)?.toLowerCase();
-    if (candAgent && candAgent !== ref.agent) {
-      continue;
-    }
-    return normalizeProfileObject(
-      cand,
-      ref.agent,
-      ref.name,
-      realHome,
-      harnessDir,
-      shadowHomeTemplate,
-    );
-  }
-
-  return null;
+  return normalizeProfileObject(spacesDoc, ref.agent, ref.name, realHome, spacesDir);
 }
 
 const DEFAULT_SHARED_HOME_RELS: Record<string, { base: "home" | "data"; rel: string }> = {
@@ -662,7 +552,7 @@ export interface RealXdgPaths {
 
 /**
  * Resolves the user's real XDG base directories (matching Go `harnessenv.DefaultPaths`),
- * ignoring shadow-home paths (`/.spaces/`, `/.harness/`) and relative paths so
+ * ignoring shadow-home paths (`/.spaces/`) and relative paths so
  * child shells spawned by shadow-HOME agents always restore real XDG defaults
  * (such as `~/.config` for `gh` auth).
  */
@@ -768,19 +658,8 @@ export function ensureRestoreEnvScript(spacesDir: string): string {
 
 /**
  * Resolves the `harness-restore-env.sh` helper script used as `BASH_ENV` by
- * shadow-HOME agents (e.g. Antigravity), checking `<spacesDir>` first and
- * falling back to `<realHome>/.harness` when present on disk.
+ * shadow-HOME agents (e.g. Antigravity) under `<spacesDir>`.
  */
-export function resolveRestoreEnvScriptPath(spacesDir: string, realHome: string): string {
-  const spacesScript = path.join(spacesDir, RESTORE_ENV_SCRIPT_NAME);
-  if (existsSync(spacesScript)) {
-    return spacesScript;
-  }
-  if (realHome) {
-    const harnessScript = path.join(realHome, ".harness", RESTORE_ENV_SCRIPT_NAME);
-    if (existsSync(harnessScript)) {
-      return harnessScript;
-    }
-  }
-  return spacesScript;
+export function resolveRestoreEnvScriptPath(spacesDir: string, _realHome?: string): string {
+  return path.join(spacesDir, RESTORE_ENV_SCRIPT_NAME);
 }

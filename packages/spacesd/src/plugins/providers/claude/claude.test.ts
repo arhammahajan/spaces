@@ -37,12 +37,14 @@ afterEach(() => {
 });
 
 describe("profiles & router config helpers", () => {
-  test("realHomeDir unwraps both /.spaces/ and /.harness/ shadow prefixes", () => {
+  test("realHomeDir unwraps /.spaces/ shadow prefixes", () => {
     expect(realHomeDir("/Users/alice")).toBe("/Users/alice");
     expect(realHomeDir("/Users/alice/.spaces/profiles/claude/work/home")).toBe("/Users/alice");
-    expect(realHomeDir("/Users/alice/.harness/profiles/claude/work/home")).toBe("/Users/alice");
-    expect(realHomeDir("/Users/alice/.harness/profiles/claude/work/.spaces/nested")).toBe(
+    expect(realHomeDir("/Users/alice/.spaces/profiles/claude/work/.spaces/nested")).toBe(
       "/Users/alice",
+    );
+    expect(realHomeDir("/Users/alice/.harness/profiles/claude/work/home")).toBe(
+      "/Users/alice/.harness/profiles/claude/work/home",
     );
 
     const prevHome = process.env.HOME;
@@ -94,11 +96,11 @@ describe("profiles & router config helpers", () => {
     });
   });
 
-  test("loadProfileConfig prioritizes ~/.spaces/profiles, falls back to ~/.harness, and normalizes keys", () => {
+  test("loadProfileConfig loads from ~/.spaces/profiles, normalizes keys, and ignores legacy ~/.harness files", () => {
     const home = makeTempDir("home-");
     const spacesDir = path.join(home, ".spaces");
 
-    // 1. Legacy ~/.harness/profiles.json fallback (snake_case & camelCase)
+    // Legacy ~/.harness files are ignored.
     writeFile(
       path.join(home, ".harness", "profiles.json"),
       JSON.stringify({
@@ -115,44 +117,43 @@ describe("profiles & router config helpers", () => {
         },
       }),
     );
-
-    const fromLegacyJson = loadProfileConfig("claude", "legacy", { homeDir: home, spacesDir });
-    expect(fromLegacyJson).toEqual({
-      agent: "claude",
-      name: "legacy",
-      displayName: "Legacy Profile",
-      enabled: true,
-      binaryPath: path.join(home, "bin", "claude-legacy"),
-      shadowHomePath: path.join(home, ".harness", "profiles", "claude", "legacy", "home"),
-      env: { CUSTOM_LEGACY: "yes" },
-      prependArgs: ["--verbose"],
-      router: false,
-    });
-
-    // 2. ~/.harness/profiles/<agent>/<name>/profile.json overrides profiles.json
     writeFile(
-      path.join(home, ".harness", "profiles", "claude", "work", "profile.json"),
+      path.join(home, ".harness", "profiles", "claude", "legacy-dir", "profile.json"),
       JSON.stringify({
         agent: "claude",
-        displayName: "Harness Work",
-        prependArgs: ["--model", "sonnet"],
-        env: { FROM_HARNESS: "1" },
+        displayName: "Legacy Dir Profile",
       }),
     );
 
-    const fromHarness = loadProfileConfig("claude", "work", { homeDir: home, spacesDir });
-    expect(fromHarness).toEqual({
+    expect(loadProfileConfig("claude", "legacy", { homeDir: home, spacesDir })).toBeNull();
+    expect(loadProfileConfig("claude", "legacy-dir", { homeDir: home, spacesDir })).toBeNull();
+
+    // camelCase profile under ~/.spaces/profiles/<agent>/<name>/profile.json
+    writeFile(
+      path.join(spacesDir, "profiles", "claude", "camel", "profile.json"),
+      JSON.stringify({
+        agent: "claude",
+        displayName: "Camel Work",
+        binaryPath: "~/bin/claude-camel",
+        prependArgs: ["--model", "sonnet"],
+        router: false,
+        env: { FROM_CAMEL: "1" },
+      }),
+    );
+
+    expect(loadProfileConfig("claude", "camel", { homeDir: home, spacesDir })).toEqual({
       agent: "claude",
-      name: "work",
-      displayName: "Harness Work",
+      name: "camel",
+      displayName: "Camel Work",
       enabled: true,
-      shadowHomePath: path.join(home, ".harness", "profiles", "claude", "work", "home"),
-      env: { FROM_HARNESS: "1" },
+      binaryPath: path.join(home, "bin", "claude-camel"),
+      shadowHomePath: path.join(spacesDir, "profiles", "claude", "camel", "home"),
+      env: { FROM_CAMEL: "1" },
       prependArgs: ["--model", "sonnet"],
-      router: true,
+      router: false,
     });
 
-    // 3. ~/.spaces/profiles/<agent>/<name>/profile.json wins over .harness
+    // snake_case profile under ~/.spaces/profiles/<agent>/<name>/profile.json
     writeFile(
       path.join(spacesDir, "profiles", "claude", "work", "profile.json"),
       JSON.stringify({
@@ -165,8 +166,8 @@ describe("profiles & router config helpers", () => {
       }),
     );
 
-    // Works even when homeDir is passed as a shadow home inside .harness!
-    const shadowCallerHome = path.join(home, ".harness", "profiles", "claude", "other", "home");
+    // Works even when homeDir is passed as a shadow home inside /.spaces/!
+    const shadowCallerHome = path.join(home, ".spaces", "profiles", "claude", "other", "home");
     const fromSpaces = loadProfileConfig("claude", "work", {
       homeDir: shadowCallerHome,
       spacesDir,

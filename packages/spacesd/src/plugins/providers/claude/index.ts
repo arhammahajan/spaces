@@ -1168,17 +1168,6 @@ export class ClaudePlugin implements HarnessPlugin {
       if (isDirectory(spacesShadowHome)) {
         pushShadowVariants(spacesShadowHome);
       }
-      const harnessShadowHome = path.join(
-        realHome,
-        ".harness",
-        "profiles",
-        "claude",
-        wantProfile,
-        "home",
-      );
-      if (isDirectory(harnessShadowHome)) {
-        pushShadowVariants(harnessShadowHome);
-      }
       if (dirs.length > 0) {
         return dedupeStrings(dirs);
       }
