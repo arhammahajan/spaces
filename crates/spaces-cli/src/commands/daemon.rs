@@ -182,7 +182,7 @@ async fn start_daemon(
         .with_context(|| format!("failed to open {}", log_path.display()))?;
     let log_err = log_out.try_clone()?;
 
-    let child = Command::new(&bun)
+    let mut child = Command::new(&bun)
         .arg("run")
         .arg(&entry)
         .env("SPACES_DIR", spaces_dir)
@@ -213,6 +213,12 @@ async fn start_daemon(
                 );
             }
             return Ok(());
+        }
+        if let Some(status) = child.try_wait().context("failed to poll spacesd process")? {
+            bail!(
+                "spacesd exited prematurely with status {status} (see {})",
+                log_path.display()
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
