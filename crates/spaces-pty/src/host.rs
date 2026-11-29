@@ -1,22 +1,21 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::Deserialize;
 use serde_json::{Value, json};
+pub use spaces_rpc::{DaemonEndpoint, load_endpoint, resolve_spaces_dir};
+use spaces_rpc::{append_frame_line, authenticate_stream, read_line_trimmed};
 use spaces_types::{
     PROTOCOL_VERSION, PtyAttachParams, PtyDetachParams, PtyId, PtyInputParams, PtyKillParams,
-    PtyResizeParams, PtySpawnParams, PtySpawnResult, RpcAuthParams, RpcAuthResult, RpcClientKind,
-    RpcError, RpcErrorCode, RpcFrame, RpcId, RpcRequest, RpcResponse, SPACES_CONFIG_DIR_NAME,
-    rpc_methods,
+    PtyResizeParams, PtySpawnParams, PtySpawnResult, RpcAuthParams, RpcClientKind, RpcError,
+    RpcErrorCode, RpcFrame, RpcId, RpcResponse, rpc_methods,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -26,59 +25,12 @@ use crate::session::PtySessionHandle;
 const EXITED_SESSION_RETENTION: Duration = Duration::from_secs(60);
 const SHUTDOWN_TERM_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Endpoint metadata written by `spacesd` at `<spaces_dir>/daemon.endpoint.json`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct DaemonEndpoint {
-    pub socket: String,
-    pub token: String,
-    #[serde(default)]
-    pub version: Option<u32>,
-    #[serde(default)]
-    pub protocol: Option<String>,
-    #[serde(default)]
-    pub boot_id: Option<String>,
-}
-
-/// Resolves `<spaces_dir | SPACES_DIR | $HOME/.spaces>`.
-pub fn resolve_spaces_dir(spaces_dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    if let Some(dir) = spaces_dir {
-        return Ok(dir);
-    }
-    if let Some(env_dir) = std::env::var_os("SPACES_DIR") {
-        let s = env_dir.to_string_lossy();
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .context("neither spaces_dir, SPACES_DIR, nor HOME is set")?;
-    Ok(PathBuf::from(home).join(SPACES_CONFIG_DIR_NAME))
-}
-
-/// Reads and validates `daemon.endpoint.json` from `spaces_dir`.
-pub fn read_daemon_endpoint(spaces_dir: &Path) -> anyhow::Result<DaemonEndpoint> {
-    let endpoint_path = spaces_dir.join("daemon.endpoint.json");
-    let raw = std::fs::read_to_string(&endpoint_path)
-        .with_context(|| format!("failed to read {}", endpoint_path.display()))?;
-    let endpoint: DaemonEndpoint = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse {}", endpoint_path.display()))?;
-    if endpoint.socket.trim().is_empty() {
-        bail!(
-            "daemon endpoint socket path is empty in {}",
-            endpoint_path.display()
-        );
-    }
-    Ok(endpoint)
-}
-
 /// Connects to `spacesd` over UDS, authenticates as `RpcClientKind::PtyHost`,
 /// serves `pty.*` requests until disconnect or `SIGINT`/`SIGTERM`, and cleanly
 /// terminates all active child process groups on shutdown.
 pub async fn run_host(spaces_dir: Option<PathBuf>) -> anyhow::Result<()> {
-    let dir = resolve_spaces_dir(spaces_dir)?;
-    let endpoint = read_daemon_endpoint(&dir)?;
+    let dir = resolve_spaces_dir(spaces_dir.as_deref());
+    let endpoint = load_endpoint(&dir)?;
     let stream = UnixStream::connect(&endpoint.socket)
         .await
         .with_context(|| format!("failed to connect to spacesd socket {}", endpoint.socket))?;
@@ -97,18 +49,29 @@ where
     F: Future<Output = ()>,
 {
     let (read_half, write_half) = stream.into_split();
-    let (mut reader, mut writer) = authenticate(read_half, write_half, token).await?;
+    let (mut reader, mut writer, _auth) = authenticate_stream(
+        read_half,
+        write_half,
+        RpcAuthParams {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: RpcClientKind::PtyHost,
+            client_id: Some(format!("pty-host-{}", std::process::id())),
+            token: Some(token.to_owned()),
+            label: Some("spaces-pty".to_owned()),
+        },
+    )
+    .await?;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RpcFrame>();
     let writer_task = tokio::spawn(async move {
         let mut write_buf = String::new();
         while let Some(frame) = out_rx.recv().await {
             write_buf.clear();
-            if serialize_frame_into(&frame, &mut write_buf).is_err() {
+            if append_frame_line(&frame, &mut write_buf).is_err() {
                 continue;
             }
             while let Ok(next) = out_rx.try_recv() {
-                let _ = serialize_frame_into(&next, &mut write_buf);
+                let _ = append_frame_line(&next, &mut write_buf);
             }
             if writer.write_all(write_buf.as_bytes()).await.is_err() {
                 break;
@@ -126,7 +89,6 @@ where
     tokio::pin!(shutdown);
 
     loop {
-        line.clear();
         tokio::select! {
             _ = &mut shutdown => {
                 tracing::info!("spaces-pty received shutdown signal");
@@ -138,17 +100,13 @@ where
                 }
                 prune_expired_sessions(&mut sessions);
             }
-            read_res = reader.read_line(&mut line) => {
+            read_res = read_line_trimmed(&mut reader, &mut line) => {
                 match read_res {
-                    Ok(0) => {
+                    Ok(None) => {
                         tracing::info!("spacesd UDS closed; shutting down PTY host");
                         break;
                     }
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
+                    Ok(Some(trimmed)) => {
                         handle_incoming_line(
                             trimmed,
                             &mut sessions,
@@ -171,68 +129,6 @@ where
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
     Ok(())
-}
-
-async fn authenticate(
-    read_half: OwnedReadHalf,
-    mut write_half: OwnedWriteHalf,
-    token: &str,
-) -> anyhow::Result<(BufReader<OwnedReadHalf>, OwnedWriteHalf)> {
-    let auth_id = RpcId::String(format!("auth_{}", Uuid::new_v4()));
-    let auth_params = RpcAuthParams {
-        protocol_version: PROTOCOL_VERSION,
-        client_kind: RpcClientKind::PtyHost,
-        client_id: Some(format!("pty-host-{}", std::process::id())),
-        token: Some(token.to_owned()),
-        label: Some("spaces-pty".to_owned()),
-    };
-    let req = RpcRequest::new(
-        auth_id.clone(),
-        rpc_methods::AUTH,
-        Some(serde_json::to_value(&auth_params)?),
-    );
-    let mut encoded = serde_json::to_string(&req)?;
-    encoded.push('\n');
-    write_half
-        .write_all(encoded.as_bytes())
-        .await
-        .context("failed to write rpc.auth request")?;
-    write_half
-        .flush()
-        .await
-        .context("failed to flush rpc.auth request")?;
-
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .context("failed to read rpc.auth response")?;
-        if n == 0 {
-            bail!("spacesd closed UDS before replying to rpc.auth");
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp: RpcResponse = serde_json::from_str(trimmed)
-            .with_context(|| format!("invalid rpc.auth response JSON: {trimmed}"))?;
-        if resp.id != auth_id {
-            continue;
-        }
-        if let Some(err) = resp.error {
-            bail!("rpc.auth rejected ({}): {}", err.code, err.message);
-        }
-        let result_val = resp.result.context("rpc.auth response missing result")?;
-        let auth_res: RpcAuthResult =
-            serde_json::from_value(result_val).context("invalid RpcAuthResult payload")?;
-        if !auth_res.ok {
-            bail!("rpc.auth returned ok=false");
-        }
-        return Ok((reader, write_half));
-    }
 }
 
 async fn handle_incoming_line(
@@ -523,13 +419,6 @@ fn parse_params<T: serde::de::DeserializeOwned>(params: Option<Value>) -> Result
     })
 }
 
-fn serialize_frame_into(frame: &RpcFrame, out: &mut String) -> anyhow::Result<()> {
-    let line = serde_json::to_string(frame)?;
-    out.push_str(&line);
-    out.push('\n');
-    Ok(())
-}
-
 fn prune_expired_sessions(sessions: &mut HashMap<PtyId, PtySessionHandle>) {
     let now = Instant::now();
     sessions.retain(|_, session| match session.exited_at() {
@@ -583,9 +472,11 @@ mod tests {
 
     use spaces_types::{
         OscState, PtyAttachResult, PtyExitNotification, PtyOscNotification, PtyOutputNotification,
-        PtySize, ThreadId,
+        PtySize, RpcAuthResult, RpcRequest, ThreadId,
     };
+    use tokio::io::BufReader;
     use tokio::net::UnixListener;
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::sync::Notify;
 
     use super::*;
@@ -605,15 +496,11 @@ mod tests {
 
         async fn next_frame(&mut self) -> RpcFrame {
             let mut line = String::new();
-            loop {
-                line.clear();
-                let n = self.reader.read_line(&mut line).await.unwrap();
-                assert!(n > 0, "unexpected EOF from pty host");
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    return serde_json::from_str(trimmed).unwrap();
-                }
-            }
+            let trimmed = read_line_trimmed(&mut self.reader, &mut line)
+                .await
+                .unwrap()
+                .expect("unexpected EOF from pty host");
+            serde_json::from_str(trimmed).unwrap()
         }
     }
 
@@ -626,8 +513,12 @@ mod tests {
         let endpoint_json = json!({
             "version": PROTOCOL_VERSION,
             "protocol": "ndjson-rpc/uds",
+            "pid": std::process::id(),
+            "uid": 1000,
             "socket": sock_path.to_string_lossy(),
             "token": token,
+            "boot_id": "boot_test",
+            "started_ms": 1_700_000_000_000_i64,
         });
         std::fs::write(
             tmp.join("daemon.endpoint.json"),
@@ -638,10 +529,10 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         let dir_clone = tmp.clone();
         let host_task = tokio::spawn(async move {
-            // Connect via run_host_on_stream after reading endpoint via read_daemon_endpoint
+            // Connect via run_host_on_stream after reading endpoint via load_endpoint
             // or directly exercise run_host by running until daemon drops socket.
-            let dir = resolve_spaces_dir(Some(dir_clone)).unwrap();
-            let ep = read_daemon_endpoint(&dir).unwrap();
+            let dir = resolve_spaces_dir(Some(&dir_clone));
+            let ep = load_endpoint(&dir).unwrap();
             let stream = UnixStream::connect(&ep.socket).await.unwrap();
             let notify = std::sync::Arc::new(Notify::new());
             run_host_on_stream(stream, &ep.token, notify.notified())
@@ -1025,8 +916,14 @@ mod tests {
         std::fs::write(
             tmp.join("daemon.endpoint.json"),
             serde_json::to_string(&json!({
+                "version": PROTOCOL_VERSION,
+                "protocol": "ndjson-rpc/uds",
+                "pid": std::process::id(),
+                "uid": 1000,
                 "socket": sock_path.to_string_lossy(),
                 "token": token,
+                "boot_id": "b_run",
+                "started_ms": 1_700_000_000_000_i64,
             }))
             .unwrap(),
         )
