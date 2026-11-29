@@ -50,7 +50,7 @@ describe("defaultSharedDir", () => {
 
   test("prefers <home>/.agents and unwraps shadow profile home to <realHome>/.agents", () => {
     const realHome = makeTempDir();
-    const shadowHome = path.join(realHome, ".harness", "profiles", "claude", "work", "home");
+    const shadowHome = path.join(realHome, ".spaces", "profiles", "claude", "work", "home");
     mkdirSync(shadowHome, { recursive: true });
     const realAgents = path.join(realHome, ".agents");
     mkdirSync(realAgents, { recursive: true });

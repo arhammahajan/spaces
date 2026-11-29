@@ -417,7 +417,7 @@ export class LimitsCollector {
         });
       }
 
-      // 2. Named profiles under <spacesDir>/profiles/<agent>/<name> and ~/.harness/profiles/<agent>/<name>
+      // 2. Named profiles under <spacesDir>/profiles/<agent>/<name>
       const named = discoverNamedProfiles(providerId, realHome, spacesDir);
       for (const prof of named) {
         targets.push({

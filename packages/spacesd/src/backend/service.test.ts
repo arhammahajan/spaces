@@ -241,18 +241,15 @@ describe("BackendService", () => {
     expect(harnesses.map((h) => h.name)).toEqual(["claude", "codex"]);
   });
 
-  test("LoadHarnesses falls back to ~/.harness/harnesses.json, normalizes camelCase, and merges disk profiles", () => {
+  test("LoadHarnesses reads <spacesDir>/harnesses.json, normalizes camelCase, and merges disk profiles", () => {
     const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-harness-home-"));
     tempDirs.push(fakeHome);
     const spacesDir = path.join(fakeHome, ".spaces");
-    const harnessDir = path.join(fakeHome, ".harness");
-    const profileDir = path.join(harnessDir, "profiles", "claude", "work");
-    const { mkdirSync } = require("node:fs") as typeof import("node:fs");
-    mkdirSync(spacesDir, { recursive: true });
+    const profileDir = path.join(spacesDir, "profiles", "claude", "work");
     mkdirSync(profileDir, { recursive: true });
 
     writeFileSync(
-      path.join(harnessDir, "harnesses.json"),
+      path.join(spacesDir, "harnesses.json"),
       JSON.stringify({
         version: 1,
         generatedAt: 1795182582,
@@ -556,9 +553,7 @@ describe("BackendService", () => {
     const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-harness-discover-"));
     tempDirs.push(fakeHome);
     const spacesDir = path.join(fakeHome, ".spaces");
-    const harnessDir = path.join(fakeHome, ".harness");
     mkdirSync(spacesDir, { recursive: true });
-    mkdirSync(harnessDir, { recursive: true });
 
     const runner = new RecordingTmuxRunner();
     const driver = new TmuxDriver({ runner, env: {} });
@@ -578,9 +573,9 @@ describe("BackendService", () => {
     expect(discovered.map((h) => h.name)).toEqual(["claude", "cursor-agent"]);
     expect(discovered[0]!.binary_state).toBe("ok");
 
-    // Stale ~/.harness/harnesses.json missing cursor-agent -> supplements cursor-agent.
+    // Stale <spacesDir>/harnesses.json missing cursor-agent -> supplements cursor-agent.
     writeFileSync(
-      path.join(harnessDir, "harnesses.json"),
+      path.join(spacesDir, "harnesses.json"),
       JSON.stringify({
         version: 1,
         agents: [

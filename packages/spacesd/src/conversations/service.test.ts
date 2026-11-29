@@ -261,11 +261,10 @@ describe("ConversationService", () => {
       },
     ]);
 
-    // Symlinked profile shadow home under <homeDir>/.harness/profiles/opencode/linked/home
+    // Symlinked profile shadow home under <spacesDir>/profiles/opencode/linked/home
     // whose opencode.db symlinks back into real home -> must be deduplicated!
     const linkedProfileHome = path.join(
-      homeDir,
-      ".harness",
+      spacesDir,
       "profiles",
       "opencode",
       "linked",

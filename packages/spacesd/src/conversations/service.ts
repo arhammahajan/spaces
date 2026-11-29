@@ -1076,65 +1076,63 @@ export class ConversationService {
   private discoverProfileRoots(): ProfileRoot[] {
     const out: ProfileRoot[] = [];
     const seen = new Set<string>();
-    const bases = [
-      path.join(this.spacesDir, "profiles"),
-      path.join(this.homeDir, ".harness", "profiles"),
-    ];
+    const profilesDir = path.join(this.spacesDir, "profiles");
 
-    for (const profilesDir of bases) {
-      if (!existsSync(profilesDir)) continue;
-      let agentEntries;
+    if (!existsSync(profilesDir)) {
+      return out;
+    }
+
+    let agentEntries;
+    try {
+      agentEntries = readdirSync(profilesDir, { withFileTypes: true });
+    } catch {
+      return out;
+    }
+
+    for (const ae of agentEntries) {
+      if (!ae.isDirectory()) continue;
+      const plugin = this.registry.get(ae.name);
+      const agentId = plugin?.spec.id ?? ae.name.trim().toLowerCase();
+      if (!agentId) continue;
+
+      let profEntries;
       try {
-        agentEntries = readdirSync(profilesDir, { withFileTypes: true });
+        profEntries = readdirSync(path.join(profilesDir, ae.name), {
+          withFileTypes: true,
+        });
       } catch {
         continue;
       }
 
-      for (const ae of agentEntries) {
-        if (!ae.isDirectory()) continue;
-        const plugin = this.registry.get(ae.name);
-        const agentId = plugin?.spec.id ?? ae.name.trim().toLowerCase();
-        if (!agentId) continue;
+      for (const pe of profEntries) {
+        if (!pe.isDirectory() || pe.name === "default") continue;
+        const key = `${agentId}/${pe.name}`;
+        if (seen.has(key)) continue;
 
-        let profEntries;
-        try {
-          profEntries = readdirSync(path.join(profilesDir, ae.name), {
-            withFileTypes: true,
-          });
-        } catch {
+        const cfg = loadProfileConfig(agentId, pe.name, {
+          homeDir: this.homeDir,
+          spacesDir: this.spacesDir,
+        });
+        if (cfg && !cfg.enabled) {
+          seen.add(key);
           continue;
         }
 
-        for (const pe of profEntries) {
-          if (!pe.isDirectory() || pe.name === "default") continue;
-          const key = `${agentId}/${pe.name}`;
-          if (seen.has(key)) continue;
+        const homeCandidate =
+          cfg?.shadowHomePath ||
+          path.join(profilesDir, ae.name, pe.name, "home");
 
-          const cfg = loadProfileConfig(agentId, pe.name, {
-            homeDir: this.homeDir,
-            spacesDir: this.spacesDir,
-          });
-          if (cfg && !cfg.enabled) {
+        try {
+          if (statSync(homeCandidate).isDirectory()) {
             seen.add(key);
-            continue;
+            out.push({
+              agent: agentId,
+              profile: pe.name,
+              homeDir: homeCandidate,
+            });
           }
-
-          const homeCandidate =
-            cfg?.shadowHomePath ||
-            path.join(profilesDir, ae.name, pe.name, "home");
-
-          try {
-            if (statSync(homeCandidate).isDirectory()) {
-              seen.add(key);
-              out.push({
-                agent: agentId,
-                profile: pe.name,
-                homeDir: homeCandidate,
-              });
-            }
-          } catch {
-            // Directory does not exist; skip.
-          }
+        } catch {
+          // Directory does not exist; skip.
         }
       }
     }

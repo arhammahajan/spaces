@@ -49,11 +49,8 @@ export interface DiscoveredProfile {
 }
 
 /**
- * Discovers enabled named profiles for `agentId` under:
- * 1. `<spacesDir>/profiles/<agentId>/<name>`
- * 2. `<realHome>/.harness/profiles/<agentId>/<name>`
- *
- * Profiles in `<spacesDir>` take precedence over `.harness` when both exist.
+ * Discovers enabled named profiles for `agentId` under
+ * `<spacesDir>/profiles/<agentId>/<name>`.
  */
 export function discoverNamedProfiles(
   agentId: string,
@@ -65,55 +62,50 @@ export function discoverNamedProfiles(
     return [];
   }
 
-  const roots = [
-    path.join(spacesDir, "profiles", normAgent),
-    path.join(realHome, ".harness", "profiles", normAgent),
-  ];
+  const root = path.join(spacesDir, "profiles", normAgent);
+  if (!existsSync(root)) {
+    return [];
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
 
   const seen = new Set<string>();
   const out: DiscoveredProfile[] = [];
 
-  for (const root of roots) {
-    if (!existsSync(root)) {
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
       continue;
     }
-    let entries;
-    try {
-      entries = readdirSync(root, { withFileTypes: true });
-    } catch {
+    const name = entry.name.trim();
+    if (!name || name === "default" || name.startsWith(".") || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+
+    const cfg = loadProfileConfig(normAgent, name, { homeDir: realHome, spacesDir });
+    if (cfg && !cfg.enabled) {
       continue;
     }
 
-    for (const entry of entries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      const name = entry.name.trim();
-      if (!name || name === "default" || name.startsWith(".") || seen.has(name)) {
-        continue;
-      }
-      seen.add(name);
+    const profileRoot = path.join(root, name);
+    const defaultHomeSubdir = path.join(profileRoot, "home");
+    const resolvedHome =
+      cfg?.shadowHomePath ??
+      cfg?.homePath ??
+      (existsSync(defaultHomeSubdir) ? defaultHomeSubdir : profileRoot);
 
-      const cfg = loadProfileConfig(normAgent, name, { homeDir: realHome, spacesDir });
-      if (cfg && !cfg.enabled) {
-        continue;
-      }
-
-      const profileRoot = path.join(root, name);
-      const defaultHomeSubdir = path.join(profileRoot, "home");
-      const resolvedHome =
-        cfg?.shadowHomePath ??
-        cfg?.homePath ??
-        (existsSync(defaultHomeSubdir) ? defaultHomeSubdir : profileRoot);
-
-      out.push({
-        name,
-        ...(cfg?.displayName ? { displayName: cfg.displayName } : {}),
-        homeDir: resolvedHome,
-        ...(cfg && Object.keys(cfg.env).length > 0 ? { env: { ...cfg.env } } : {}),
-        ...(cfg?.binaryPath ? { binaryPath: cfg.binaryPath } : {}),
-      });
-    }
+    out.push({
+      name,
+      ...(cfg?.displayName ? { displayName: cfg.displayName } : {}),
+      homeDir: resolvedHome,
+      ...(cfg && Object.keys(cfg.env).length > 0 ? { env: { ...cfg.env } } : {}),
+      ...(cfg?.binaryPath ? { binaryPath: cfg.binaryPath } : {}),
+    });
   }
 
   out.sort((a, b) => a.name.localeCompare(b.name));

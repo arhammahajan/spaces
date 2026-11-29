@@ -564,10 +564,9 @@ describe("LimitsCollector", () => {
     const tmp = makeTempDir();
     const homeDir = path.join(tmp, "home");
     const spacesDir = path.join(homeDir, ".spaces");
-    const harnessDir = path.join(homeDir, ".harness");
     const cachePath = path.join(spacesDir, "usage-limits-cache.json");
 
-    // Create named profiles:
+    // Create named profiles under <spacesDir>/profiles/:
     // 1. spacesDir profile "work" for prov-a (enabled)
     mkdirSync(path.join(spacesDir, "profiles", "prov-a", "work", "home"), {
       recursive: true,
@@ -576,8 +575,8 @@ describe("LimitsCollector", () => {
       path.join(spacesDir, "profiles", "prov-a", "work", "profile.json"),
       JSON.stringify({ displayName: "Work A", enabled: true }),
     );
-    // 2. .harness profile "legacy" for prov-a (enabled)
-    mkdirSync(path.join(harnessDir, "profiles", "prov-a", "legacy", "home"), {
+    // 2. spacesDir profile "api-only" for prov-a (enabled, returns unsupported)
+    mkdirSync(path.join(spacesDir, "profiles", "prov-a", "api-only", "home"), {
       recursive: true,
     });
     // 3. disabled profile for prov-a (should be skipped)
@@ -600,7 +599,7 @@ describe("LimitsCollector", () => {
     const registry = new HarnessPluginRegistry();
 
     // prov-a: default + work share the same sha256 fingerprint -> deduped into 1 account;
-    // legacy returns unsupported -> silently omitted;
+    // api-only returns unsupported -> silently omitted;
     // custom normalizeQuotaWindows suppresses session window when weekly >= 100.
     registry.register(
       makeFakePlugin({
@@ -610,10 +609,10 @@ describe("LimitsCollector", () => {
           probedProfiles.push(`${q.profile}:${q.isDefault}`);
           await Bun.sleep(15);
 
-          if (q.profile === "legacy") {
+          if (q.profile === "api-only") {
             return {
               provider: "prov-a",
-              profile: "legacy",
+              profile: "api-only",
               source: "api",
               observedAtMs: nowMs,
               windows: [],
@@ -691,9 +690,9 @@ describe("LimitsCollector", () => {
       collector.getLimits(),
     ]);
     expect(snap2).toEqual(snap1);
-    // 3 enabled profiles probed once each: default, legacy, work (disabled-prof skipped)
+    // 3 enabled profiles probed once each: api-only, default, work (disabled-prof skipped)
     expect(probeCount).toBe(3);
-    expect(probedProfiles.sort()).toEqual(["default:true", "legacy:false", "work:false"]);
+    expect(probedProfiles.sort()).toEqual(["api-only:false", "default:true", "work:false"]);
 
     // Deduped into 1 account with merged profiles ["default", "work"]
     expect(snap1.accounts).toHaveLength(1);
