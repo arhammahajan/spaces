@@ -1,4 +1,5 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -365,13 +366,79 @@ async fn status_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+const LOG_TAIL_CHUNK_BYTES: usize = 64 * 1024;
+
+fn tail_lines(path: &Path, lines: usize) -> Result<Vec<String>> {
+    tail_lines_with_chunk_size(path, lines, LOG_TAIL_CHUNK_BYTES)
+}
+
+fn tail_lines_with_chunk_size(path: &Path, lines: usize, chunk_size: usize) -> Result<Vec<String>> {
+    let mut file =
+        File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let len = file
+        .seek(SeekFrom::End(0))
+        .with_context(|| format!("failed to seek {}", path.display()))?;
+    if lines == 0 || len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let chunk_size = chunk_size.max(1) as u64;
+    let mut pos = len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newline_count = 0usize;
+    let mut is_last_chunk = true;
+
+    while pos > 0 {
+        let start = pos.saturating_sub(chunk_size);
+        let to_read = (pos - start) as usize;
+        file.seek(SeekFrom::Start(start))
+            .with_context(|| format!("failed to seek {}", path.display()))?;
+        let mut buf = vec![0u8; to_read];
+        file.read_exact(&mut buf)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+
+        // Ignore a single trailing newline at EOF to match `str::lines()`.
+        let scan_end = if is_last_chunk && buf.last() == Some(&b'\n') {
+            buf.len() - 1
+        } else {
+            buf.len()
+        };
+        is_last_chunk = false;
+
+        let mut cut_at = None;
+        for (idx, &byte) in buf[..scan_end].iter().enumerate().rev() {
+            if byte == b'\n' {
+                newline_count += 1;
+                if newline_count == lines {
+                    cut_at = Some(idx + 1);
+                    break;
+                }
+            }
+        }
+
+        if let Some(offset) = cut_at {
+            chunks.push(buf[offset..].to_vec());
+            break;
+        }
+
+        chunks.push(buf);
+        pos = start;
+    }
+
+    chunks.reverse();
+    let total_len: usize = chunks.iter().map(Vec::len).sum();
+    let mut tail_bytes = Vec::with_capacity(total_len);
+    for chunk in chunks {
+        tail_bytes.extend_from_slice(&chunk);
+    }
+
+    let text = String::from_utf8_lossy(&tail_bytes);
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
 fn show_logs(spaces_dir: &Path, lines: usize) -> Result<()> {
     let log_path = spaces_dir.join("spacesd.log");
-    let raw = fs::read_to_string(&log_path)
-        .with_context(|| format!("failed to read {}", log_path.display()))?;
-    let all: Vec<&str> = raw.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    for line in &all[start..] {
+    for line in tail_lines(&log_path, lines)? {
         println!("{line}");
     }
     Ok(())
@@ -390,8 +457,63 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("spaces-daemon-log-test-{uniq}"));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("spacesd.log"), "l1\nl2\nl3\nl4\n").unwrap();
+        let log_path = dir.join("spacesd.log");
+        fs::write(&log_path, "l1\nl2\nl3\nl4\n").unwrap();
+        assert_eq!(tail_lines(&log_path, 2).unwrap(), vec!["l3", "l4"]);
+        assert_eq!(tail_lines(&log_path, 0).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            tail_lines(&log_path, 10).unwrap(),
+            vec!["l1", "l2", "l3", "l4"]
+        );
         show_logs(&dir, 2).expect("show_logs");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_lines_handles_multi_chunk_edge_cases_and_lossy_utf8() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spaces-daemon-tail-test-{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Multi-chunk scan with small chunk size (including multibyte UTF-8 across chunks).
+        let multi = dir.join("multi.log");
+        let content: String = (1..=40).map(|i| format!("line-{i:02}-héllo\n")).collect();
+        fs::write(&multi, &content).unwrap();
+        assert_eq!(
+            tail_lines_with_chunk_size(&multi, 3, 16).unwrap(),
+            vec!["line-38-héllo", "line-39-héllo", "line-40-héllo"]
+        );
+
+        // No trailing newline and blank trailing line.
+        let no_nl = dir.join("no_nl.log");
+        fs::write(&no_nl, "a\nb\nc").unwrap();
+        assert_eq!(
+            tail_lines_with_chunk_size(&no_nl, 2, 2).unwrap(),
+            vec!["b", "c"]
+        );
+
+        let blank_end = dir.join("blank_end.log");
+        fs::write(&blank_end, "a\nb\n\n").unwrap();
+        assert_eq!(
+            tail_lines_with_chunk_size(&blank_end, 2, 2).unwrap(),
+            vec!["b", ""]
+        );
+
+        // Empty file and invalid UTF-8 bytes.
+        let empty = dir.join("empty.log");
+        fs::write(&empty, "").unwrap();
+        assert!(tail_lines(&empty, 5).unwrap().is_empty());
+
+        let invalid = dir.join("invalid.log");
+        fs::write(&invalid, b"ok\nbad-\xff-bytes\n").unwrap();
+        assert_eq!(
+            tail_lines_with_chunk_size(&invalid, 1, 4).unwrap(),
+            vec!["bad-\u{FFFD}-bytes"]
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
