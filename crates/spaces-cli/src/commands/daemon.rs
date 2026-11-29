@@ -53,7 +53,7 @@ pub async fn run(spaces_dir_override: Option<&Path>, args: DaemonArgs, json: boo
         DaemonCommand::Ensure => start_daemon(&spaces_dir, false, true, json).await,
         DaemonCommand::Stop => stop_daemon(&spaces_dir, json).await,
         DaemonCommand::Restart => {
-            let _ = stop_daemon(&spaces_dir, false).await;
+            stop_daemon(&spaces_dir, false).await?;
             start_daemon(&spaces_dir, false, false, json).await
         }
         DaemonCommand::Status => status_daemon(&spaces_dir, json).await,
@@ -267,11 +267,17 @@ async fn stop_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
     let _ = kill(pid, Signal::SIGTERM);
 
     let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stopped = false;
     while Instant::now() < deadline {
         if is_daemon_healthy(spaces_dir).await.is_none() {
+            stopped = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    if !stopped && is_daemon_healthy(spaces_dir).await.is_some() {
+        bail!("spacesd (pid={}) did not stop within 3s", ep.pid);
     }
 
     if json {
