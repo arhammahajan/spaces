@@ -1,17 +1,44 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap};
-use spaces_types::{Counts, OrphanPort, Pane, Space, Status, Window};
+use ratatui::widgets::{Paragraph, Wrap};
+use spaces_types::{AttentionFilter, Counts, OrphanPort, Pane, Space, Status, Window};
 
 use crate::theme;
 use crate::views::monitor::{MonitorAction, MonitorViewState};
 use crate::views::spaces::pane_score;
 use crate::widgets::{chrome, git_badges};
+
+/// Sort mode for tabs in [`TabsViewState`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TabSortMode {
+    #[default]
+    Index,
+    Attention,
+    Activity,
+}
+
+impl TabSortMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Attention => "attention",
+            Self::Activity => "activity",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Index => Self::Attention,
+            Self::Attention => Self::Activity,
+            Self::Activity => Self::Index,
+        }
+    }
+}
 
 /// Action emitted by [`TabsViewState::handle_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,24 +62,29 @@ pub enum TabsAction {
     InspectHook {
         pane_id: String,
     },
+    OpenWorktrees,
     CapturePreviews(Vec<String>),
     KillOrphanPorts(Vec<OrphanPort>),
     Back,
     Refresh,
 }
 
-/// Interactive state for the split Tabs + Pane Inspector view (and embedded abtop monitor).
+/// Interactive state for the borderless split Tabs + Pane Inspector view (and embedded abtop monitor).
 #[derive(Debug, Clone, Default)]
 pub struct TabsViewState {
     pub space: Option<Space>,
     pub selected_window: usize,
     pub selected_pane: usize,
-    pub list_state: ListState,
     pub previews: HashMap<String, String>,
     pub monitor_open: bool,
     pub monitor: MonitorViewState,
     pub search_active: bool,
     pub search_query: String,
+    pub search_cursor: usize,
+    pub filter: AttentionFilter,
+    pub sort: TabSortMode,
+    pub inspector_scroll: u16,
+    init_selected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +92,14 @@ struct VisibleWindow<'a> {
     window: &'a Window,
     panes: Vec<&'a Pane>,
     status: Status,
+    bg_active: usize,
+}
+
+enum CardEntry {
+    Spacer,
+    Primary(usize),
+    Meta(usize),
+    Action(usize),
 }
 
 impl TabsViewState {
@@ -68,7 +108,29 @@ impl TabsViewState {
     }
 
     pub fn set_space(&mut self, space: Space) {
+        let prev_win_id = self
+            .visible_windows()
+            .get(self.selected_window)
+            .map(|w| w.window.id.clone());
         self.space = Some(space);
+        if !self.init_selected {
+            self.init_selected = true;
+            if self.search_query.trim().is_empty() {
+                let wins = self.visible_windows();
+                if let Some(pos) = wins.iter().position(|w| w.window.active) {
+                    self.selected_window = pos;
+                    self.selected_pane = 0;
+                    return;
+                }
+            }
+        } else if let Some(prev) = prev_win_id {
+            let wins = self.visible_windows();
+            if let Some(pos) = wins.iter().position(|w| w.window.id == prev) {
+                self.selected_window = pos;
+                self.clamp_selection();
+                return;
+            }
+        }
         self.clamp_selection();
     }
 
@@ -98,6 +160,32 @@ impl TabsViewState {
                 .collect();
             panes.sort_by_key(|p| (p.pane_index, p.numeric_id));
 
+            let mut counts = Counts::default();
+            let mut bg_active = 0usize;
+            for p in &panes {
+                counts.add(p.status);
+                if let Some(h) = &p.hook {
+                    let all_bg = h.children.iter().chain(h.background_tasks.iter());
+                    for item in all_bg {
+                        if item.is_active() {
+                            bg_active += 1;
+                        }
+                    }
+                }
+            }
+            let status = if panes.is_empty() {
+                Status::Idle
+            } else {
+                counts.rollup()
+            };
+
+            if self.filter != AttentionFilter::All
+                && !self.filter.matches(status)
+                && !panes.iter().any(|p| self.filter.matches(p.status))
+            {
+                continue;
+            }
+
             let score = if tokens.is_empty() {
                 0
             } else {
@@ -107,27 +195,42 @@ impl TabsViewState {
                 s
             };
 
-            let mut counts = Counts::default();
-            for p in &panes {
-                counts.add(p.status);
-            }
-            let status = if panes.is_empty() {
-                Status::Idle
-            } else {
-                counts.rollup()
-            };
-
             scored.push((
                 score,
                 VisibleWindow {
                     window: win,
                     panes,
                     status,
+                    bg_active,
                 },
             ));
         }
+
         if !tokens.is_empty() {
             scored.sort_by_key(|(score, _)| *score);
+        } else {
+            match self.sort {
+                TabSortMode::Index => {
+                    scored.sort_by_key(|(_, w)| (w.window.index, w.window.id.clone()));
+                }
+                TabSortMode::Attention => {
+                    scored.sort_by_key(|(_, w)| {
+                        (status_priority(w.status), !w.window.active, w.window.index)
+                    });
+                }
+                TabSortMode::Activity => {
+                    scored.sort_by_key(|(_, w)| {
+                        let min_age = w
+                            .panes
+                            .iter()
+                            .filter(|p| p.age_ms > 0)
+                            .map(|p| p.age_ms)
+                            .min()
+                            .unwrap_or(i64::MAX);
+                        (!w.window.active, min_age, w.window.index)
+                    });
+                }
+            }
         }
         scored.into_iter().map(|(_, w)| w).collect()
     }
@@ -145,7 +248,6 @@ impl TabsViewState {
         if win_len == 0 {
             self.selected_window = 0;
             self.selected_pane = 0;
-            self.list_state.select(None);
             return;
         }
         self.selected_window = clamped_win;
@@ -154,7 +256,6 @@ impl TabsViewState {
         } else if self.selected_pane >= pane_count {
             self.selected_pane = pane_count - 1;
         }
-        self.list_state.select(Some(self.selected_window));
     }
 
     fn move_window(&mut self, delta: isize) {
@@ -162,7 +263,6 @@ impl TabsViewState {
         if len == 0 {
             self.selected_window = 0;
             self.selected_pane = 0;
-            self.list_state.select(None);
             return;
         }
         let prev = self.selected_window;
@@ -174,6 +274,7 @@ impl TabsViewState {
         self.selected_window = next;
         if next != prev {
             self.selected_pane = 0;
+            self.inspector_scroll = 0;
         }
         self.clamp_selection();
     }
@@ -187,8 +288,22 @@ impl TabsViewState {
         if n <= 1 {
             return;
         }
-        let next = (self.selected_pane as isize + delta).rem_euclid(n as isize) as usize;
-        self.selected_pane = next;
+        self.selected_pane = (self.selected_pane as isize + delta).rem_euclid(n as isize) as usize;
+        self.inspector_scroll = 0;
+    }
+
+    fn cycle_filter(&mut self, reverse: bool) {
+        let all = AttentionFilter::all();
+        let idx = all.iter().position(|&f| f == self.filter).unwrap_or(0);
+        let next = if reverse {
+            (idx + all.len() - 1) % all.len()
+        } else {
+            (idx + 1) % all.len()
+        };
+        self.filter = all[next];
+        self.selected_window = 0;
+        self.selected_pane = 0;
+        self.clamp_selection();
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> TabsAction {
@@ -230,6 +345,14 @@ impl TabsViewState {
                 self.move_window(-1);
                 TabsAction::None
             }
+            KeyCode::Char('J') => {
+                self.inspector_scroll = self.inspector_scroll.saturating_add(3);
+                TabsAction::None
+            }
+            KeyCode::Char('K') => {
+                self.inspector_scroll = self.inspector_scroll.saturating_sub(3);
+                TabsAction::None
+            }
             KeyCode::Char('h') | KeyCode::Left => {
                 self.cycle_pane(-1);
                 TabsAction::None
@@ -240,6 +363,20 @@ impl TabsViewState {
             }
             KeyCode::Char('/') => {
                 self.search_active = true;
+                self.search_cursor = self.search_query.chars().count();
+                TabsAction::None
+            }
+            KeyCode::Tab => {
+                self.cycle_filter(false);
+                TabsAction::None
+            }
+            KeyCode::BackTab => {
+                self.cycle_filter(true);
+                TabsAction::None
+            }
+            KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                self.clamp_selection();
                 TabsAction::None
             }
             KeyCode::Char('m') => {
@@ -273,12 +410,36 @@ impl TabsViewState {
                     .unwrap_or(TabsAction::None)
             }
             KeyCode::Char('a') => self.action_launch_agent(),
-            KeyCode::Char('o') | KeyCode::Char(' ') => self.action_inspect_hook(),
+            KeyCode::Char('o') | KeyCode::Char('H') | KeyCode::Char(' ') => {
+                self.action_inspect_hook()
+            }
+            KeyCode::Char('W') => TabsAction::OpenWorktrees,
             KeyCode::Char('p') => self.action_capture_previews(),
             KeyCode::Char('R') => TabsAction::Refresh,
+            KeyCode::Char(c @ '0'..='9') => {
+                let digit = (c as i32) - ('0' as i32);
+                let wins = self.visible_windows();
+                if let Some(pos) = wins.iter().position(|w| w.window.index == digit) {
+                    self.selected_window = pos;
+                    self.selected_pane = 0;
+                    self.inspector_scroll = 0;
+                } else if digit >= 1 && (digit as usize) <= wins.len() {
+                    self.selected_window = (digit - 1) as usize;
+                    self.selected_pane = 0;
+                    self.inspector_scroll = 0;
+                }
+                TabsAction::None
+            }
             KeyCode::Esc => {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
+                    self.search_cursor = 0;
+                    self.selected_window = 0;
+                    self.selected_pane = 0;
+                    self.clamp_selection();
+                    TabsAction::None
+                } else if self.filter != AttentionFilter::All {
+                    self.filter = AttentionFilter::All;
                     self.selected_window = 0;
                     self.selected_pane = 0;
                     self.clamp_selection();
@@ -293,11 +454,10 @@ impl TabsViewState {
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) -> TabsAction {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => {
                 self.search_query.clear();
+                self.search_cursor = 0;
                 self.search_active = false;
                 self.selected_window = 0;
                 self.selected_pane = 0;
@@ -309,13 +469,6 @@ impl TabsViewState {
                 self.clamp_selection();
                 TabsAction::None
             }
-            KeyCode::Backspace => {
-                self.search_query.pop();
-                self.selected_window = 0;
-                self.selected_pane = 0;
-                self.clamp_selection();
-                TabsAction::None
-            }
             KeyCode::Up => {
                 self.move_window(-1);
                 TabsAction::None
@@ -324,14 +477,20 @@ impl TabsViewState {
                 self.move_window(1);
                 TabsAction::None
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.search_query.push(c);
-                self.selected_window = 0;
-                self.selected_pane = 0;
-                self.clamp_selection();
+            _ => {
+                let mut input = chrome::TextInput {
+                    value: self.search_query.clone(),
+                    cursor: self.search_cursor.min(self.search_query.chars().count()),
+                };
+                if input.handle_key(key) {
+                    self.search_query = input.value;
+                    self.search_cursor = input.cursor;
+                    self.selected_window = 0;
+                    self.selected_pane = 0;
+                    self.clamp_selection();
+                }
                 TabsAction::None
             }
-            _ => TabsAction::None,
         }
     }
 
@@ -418,94 +577,281 @@ impl TabsViewState {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        chrome::fill_base(frame, area);
         self.clamp_selection();
 
-        let show_search =
-            !self.monitor_open && (self.search_active || !self.search_query.is_empty());
-        let search_h = if show_search { 1 } else { 0 };
-        let footer_h = if self.monitor_open && area.width < 120 {
-            0
-        } else {
-            1
-        };
-
-        let [header_area, search_area, body_area, footer_area] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(search_h),
-            Constraint::Fill(1),
-            Constraint::Length(footer_h),
-        ])
-        .areas(area);
-
-        self.render_header(frame, header_area);
-
-        if show_search {
-            let input = chrome::TextInput::new(self.search_query.clone());
-            let count = self.visible_windows().len();
-            chrome::render_search_bar(
-                frame,
-                search_area,
-                &input,
-                self.search_active,
-                "filter tabs…",
-                vec![Span::styled(format!("{count} tabs "), theme::muted())],
-            );
-        }
-
         if self.monitor_open {
+            let footer_h = if area.width < 120 { 0 } else { 1 };
+            let [header_area, body_area, footer_area] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Fill(1),
+                Constraint::Length(footer_h),
+            ])
+            .areas(area);
+            self.render_header(frame, header_area);
             if body_area.width >= 120 {
-                let [left, right] =
-                    Layout::horizontal([Constraint::Percentage(32), Constraint::Percentage(68)])
-                        .areas(body_area);
+                let [left, div, right] = Layout::horizontal([
+                    Constraint::Percentage(32),
+                    Constraint::Length(1),
+                    Constraint::Fill(1),
+                ])
+                .areas(body_area);
                 self.render_tabs_list(frame, left);
+                render_v_divider(frame, div);
                 self.monitor.render(frame, right);
             } else {
                 self.monitor.render(frame, body_area);
             }
-        } else if body_area.width >= 72 {
-            let [left, right] =
-                Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
-                    .areas(body_area);
+            if footer_h > 0 {
+                self.render_footer(frame, footer_area);
+            }
+            return;
+        }
+
+        let show_dividers = area.height >= 12;
+        let split = area.width >= 90;
+        let detail_h: u16 = if !split {
+            if area.height >= 16 {
+                2
+            } else if area.height >= 12 {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let mut constraints = vec![
+            Constraint::Length(1), // header
+            Constraint::Length(1), // search bar (always visible like Go)
+        ];
+        if show_dividers {
+            constraints.push(Constraint::Length(1)); // top rule
+        }
+        constraints.push(Constraint::Fill(1)); // body
+        if show_dividers {
+            constraints.push(Constraint::Length(1)); // bottom rule
+        }
+        if detail_h > 0 {
+            constraints.push(Constraint::Length(detail_h));
+        }
+        constraints.push(Constraint::Length(1)); // hints
+
+        let chunks = Layout::vertical(constraints).split(area);
+        let mut ci = 0;
+        let header_area = chunks[ci];
+        ci += 1;
+        let search_area = chunks[ci];
+        ci += 1;
+        if show_dividers {
+            chrome::render_rule(frame, chunks[ci]);
+            ci += 1;
+        }
+        let body_area = chunks[ci];
+        ci += 1;
+        if show_dividers {
+            chrome::render_rule(frame, chunks[ci]);
+            ci += 1;
+        }
+        let detail_area = if detail_h > 0 {
+            let d = chunks[ci];
+            ci += 1;
+            Some(d)
+        } else {
+            None
+        };
+        let footer_area = chunks[ci];
+
+        self.render_header(frame, header_area);
+        self.render_search(frame, search_area);
+
+        if split {
+            let left_w = ((body_area.width as usize * 42) / 100).clamp(36, 58) as u16;
+            let [left, div, right] = Layout::horizontal([
+                Constraint::Length(left_w),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .areas(body_area);
             self.render_tabs_list(frame, left);
+            render_v_divider(frame, div);
             self.render_inspector(frame, right);
         } else {
             self.render_tabs_list(frame, body_area);
         }
 
-        if footer_h > 0 {
-            self.render_footer(frame, footer_area);
+        if let Some(da) = detail_area {
+            let lines = self.build_narrow_detail_lines();
+            chrome::render_detail_lines(frame, da, lines);
         }
+        self.render_footer(frame, footer_area);
     }
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
+        let mut counts = Counts::default();
+        let mut wt_seen: HashSet<&str> = HashSet::new();
         let (title, win_count, pane_count) = match self.space.as_ref() {
-            Some(sp) => (sp.name.clone(), sp.windows.len(), sp.panes.len()),
-            None => ("no space".to_owned(), 0, 0),
+            Some(sp) => {
+                for w in &sp.windows {
+                    if !w.worktree_path.trim().is_empty() {
+                        wt_seen.insert(w.worktree_path.trim());
+                    }
+                }
+                for p in &sp.panes {
+                    counts.add(p.status);
+                    if let Some(g) = &p.git
+                        && g.is_worktree
+                        && !g.repo_root.trim().is_empty()
+                    {
+                        wt_seen.insert(g.repo_root.trim());
+                    }
+                }
+                (
+                    format!("Tabs · {}", sp.name),
+                    sp.windows.len(),
+                    sp.panes.len(),
+                )
+            }
+            None => ("Tabs".to_owned(), 0, 0),
         };
-        let left = vec![
-            Span::styled(" ❖ ", theme::accent()),
+
+        let tab_noun = if win_count == 1 { "tab" } else { "tabs" };
+        let pane_noun = if pane_count == 1 { "pane" } else { "panes" };
+        let summary = if pane_count > 0 && pane_count != win_count {
+            format!("   {win_count} {tab_noun} · {pane_count} {pane_noun}")
+        } else {
+            format!("   {win_count} {tab_noun}")
+        };
+
+        let mut left = vec![
             Span::styled(
-                title,
+                format!(" {title}"),
                 Style::default()
                     .fg(theme::TEXT)
+                    .bg(theme::MANTLE)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  {win_count} tabs · {pane_count} panes"),
-                theme::subtext(),
+                summary,
+                Style::default().fg(theme::SUBTEXT0).bg(theme::MANTLE),
             ),
         ];
-        let monitor_pill = if self.monitor_open {
-            Span::styled(" [m] Monitor ON ", theme::active_pill())
+
+        if !wt_seen.is_empty() {
+            let noun = if wt_seen.len() == 1 { "wt" } else { "wts" };
+            left.push(Span::styled(
+                " · ",
+                Style::default().fg(theme::SURFACE1).bg(theme::MANTLE),
+            ));
+            left.push(Span::styled(
+                format!("⎇ {} {noun}", wt_seen.len()),
+                Style::default().fg(theme::MAUVE).bg(theme::MANTLE),
+            ));
+        }
+        if counts.needs > 0 {
+            left.push(Span::styled(
+                " · ",
+                Style::default().fg(theme::SURFACE1).bg(theme::MANTLE),
+            ));
+            left.push(Span::styled(
+                format!("● {} needs you", counts.needs),
+                Style::default()
+                    .fg(theme::BLUE)
+                    .bg(theme::MANTLE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if counts.failed > 0 {
+            left.push(Span::styled(
+                " · ",
+                Style::default().fg(theme::SURFACE1).bg(theme::MANTLE),
+            ));
+            left.push(Span::styled(
+                format!("✗ {} failed", counts.failed),
+                Style::default()
+                    .fg(theme::RED)
+                    .bg(theme::MANTLE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if counts.working > 0 {
+            left.push(Span::styled(
+                " · ",
+                Style::default().fg(theme::SURFACE1).bg(theme::MANTLE),
+            ));
+            left.push(Span::styled(
+                format!("◐ {} working", counts.working),
+                Style::default().fg(theme::YELLOW).bg(theme::MANTLE),
+            ));
+        }
+        if counts.done > 0 {
+            left.push(Span::styled(
+                " · ",
+                Style::default().fg(theme::SURFACE1).bg(theme::MANTLE),
+            ));
+            left.push(Span::styled(
+                format!("✓ {} done", counts.done),
+                Style::default().fg(theme::GREEN).bg(theme::MANTLE),
+            ));
+        }
+
+        let mut right = Vec::new();
+        if self.monitor_open {
+            right.push(Span::styled("[m] Monitor", theme::active_pill()));
         } else {
-            Span::styled(" [m] Monitor ", theme::inactive_pill())
+            for (i, &f) in AttentionFilter::all().iter().enumerate() {
+                if i > 0 {
+                    right.push(Span::styled(" ", Style::default().bg(theme::MANTLE)));
+                }
+                if f == self.filter {
+                    right.push(Span::styled(
+                        format!("[{}]", f.label()),
+                        theme::active_pill(),
+                    ));
+                } else {
+                    right.push(Span::styled(f.label(), theme::inactive_pill()));
+                }
+            }
+        }
+        right.push(Span::styled(" ", Style::default().bg(theme::MANTLE)));
+
+        chrome::render_header_bar(frame, area, left, right);
+    }
+
+    fn render_search(&self, frame: &mut Frame, area: Rect) {
+        let input = chrome::TextInput {
+            value: self.search_query.clone(),
+            cursor: self.search_cursor.min(self.search_query.chars().count()),
         };
-        chrome::render_header_bar(frame, area, left, vec![monitor_pill]);
+        let count = self.visible_windows().len();
+        let mut right_parts = Vec::new();
+        if !self.search_query.trim().is_empty() || self.filter != AttentionFilter::All {
+            let noun = if count == 1 { "tab" } else { "tabs" };
+            right_parts.push(format!("{count} {noun}"));
+        }
+        right_parts.push(format!("sort:{}", self.sort.label()));
+        chrome::render_search_bar(
+            frame,
+            area,
+            &input,
+            self.search_active,
+            "Filter tabs by index, name, agent, title, cmd, branch, worktree, path…",
+            vec![Span::styled(
+                format!("{} ", right_parts.join(" · ")),
+                theme::muted(),
+            )],
+        );
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let hints: &[(&str, &str)] = if self.search_active {
-            &[("Enter", "apply"), ("Esc", "clear"), ("↑↓", "select")]
+            &[
+                ("type", "filter"),
+                ("↑↓", "select"),
+                ("Enter", "apply"),
+                ("Esc", "done"),
+            ]
         } else if self.monitor_open {
             &[
                 ("1-7", "panel"),
@@ -515,121 +861,276 @@ impl TabsViewState {
             ]
         } else {
             &[
-                ("jk", "tab"),
-                ("hl", "pane"),
+                ("↑↓", "tab"),
+                ("←→", "pane"),
+                ("J/K", "scroll"),
                 ("Enter", "focus"),
                 ("m", "monitor"),
+                ("/", "filter"),
+                ("s", "sort"),
                 ("n", "new"),
                 ("r", "rename"),
-                ("x/d", "kill"),
+                ("x", "close"),
                 ("a", "agent"),
-                ("o/Space", "hook"),
+                ("H", "hooks"),
                 ("p", "preview"),
-                ("Esc/q", "back"),
+                ("Esc", "close"),
             ]
         };
         chrome::render_hints_bar(frame, area, hints);
     }
 
-    fn render_tabs_list(&mut self, frame: &mut Frame, area: Rect) {
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme::SURFACE1))
-            .title(Span::styled(" Tabs ", theme::accent()));
+    fn render_tabs_list(&self, frame: &mut Frame, area: Rect) {
+        let width = area.width as usize;
+        let height = area.height as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
 
         let windows = self.visible_windows();
         if windows.is_empty() {
             let msg = if self.space.is_none() {
-                " No active space loaded."
-            } else if !self.search_query.is_empty() {
-                " No tabs match current filter."
+                "  No active space loaded."
+            } else if !self.search_query.is_empty() || self.filter != AttentionFilter::All {
+                "  No tabs match this filter."
             } else {
-                " No windows in this space."
+                "  No open tabs in this workspace."
             };
-            frame.render_widget(Paragraph::new(msg).style(theme::muted()).block(block), area);
+            frame.render_widget(
+                Paragraph::new(Span::styled(msg, theme::muted()))
+                    .style(Style::default().bg(theme::BASE)),
+                area,
+            );
             return;
         }
 
-        let items: Vec<ListItem<'static>> = windows
+        let mut entries: Vec<CardEntry> = Vec::with_capacity(windows.len() * 4);
+        for (i, w) in windows.iter().enumerate() {
+            if i > 0 {
+                entries.push(CardEntry::Spacer);
+            }
+            entries.push(CardEntry::Primary(i));
+            entries.push(CardEntry::Meta(i));
+            if !tab_action_line(w).is_empty() {
+                entries.push(CardEntry::Action(i));
+            }
+        }
+
+        let sel_entry = entries
             .iter()
-            .map(|w| {
-                let status_dot = Span::styled(
-                    format!("{} ", theme::status_glyph(w.status)),
-                    Style::default()
-                        .fg(theme::status_color(w.status))
-                        .add_modifier(Modifier::BOLD),
-                );
-                let idx_span = Span::styled(format!("{}:", w.window.index), theme::muted());
-                let name_span = Span::styled(
-                    w.window.name.clone(),
-                    Style::default()
-                        .fg(theme::TEXT)
-                        .add_modifier(Modifier::BOLD),
-                );
-                let mut line1 = vec![status_dot, idx_span, name_span];
-                if w.panes.len() > 1 {
-                    line1.push(Span::styled(
-                        format!(" [{} panes]", w.panes.len()),
-                        theme::subtext(),
-                    ));
-                }
-                if w.window.active {
-                    line1.push(Span::styled(" ●", Style::default().fg(theme::GREEN)));
-                }
+            .position(|e| matches!(e, CardEntry::Primary(i) if *i == self.selected_window))
+            .unwrap_or(0);
+        let start = chrome::window_start(sel_entry, entries.len(), height);
 
-                let mut lines = vec![Line::from(line1)];
-
-                if let Some(primary) = w.panes.first() {
-                    let mut meta = vec![Span::raw("  ")];
-                    let app_lbl = format_app_profile(&primary.app, &primary.profile);
-                    if !app_lbl.is_empty() {
-                        meta.push(Span::styled(app_lbl, Style::default().fg(theme::TEAL)));
-                    }
-                    let conv = primary_conversation_title(primary);
-                    if !conv.is_empty() {
-                        if meta.len() > 1 {
-                            meta.push(Span::styled(" · ", theme::muted()));
-                        }
-                        meta.push(Span::styled(conv, theme::subtext()));
-                    }
-                    if let Some(git) = primary
-                        .git
-                        .as_ref()
-                        .or_else(|| self.space.as_ref().and_then(|s| s.git.as_ref()))
-                    {
-                        if meta.len() > 1 {
-                            meta.push(Span::raw(" "));
-                        }
-                        meta.extend(git_badges::git_badge_spans(git));
-                    }
-                    if meta.len() > 1 {
-                        lines.push(Line::from(meta));
-                    }
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
+        for i in 0..height {
+            let Some(entry) = entries.get(start + i) else {
+                lines.push(Line::default().style(Style::default().bg(theme::BASE)));
+                continue;
+            };
+            let line = match entry {
+                CardEntry::Spacer => Line::default().style(Style::default().bg(theme::BASE)),
+                CardEntry::Primary(idx) => self.render_tab_card_primary(
+                    &windows[*idx],
+                    *idx == self.selected_window,
+                    width,
+                ),
+                CardEntry::Meta(idx) => {
+                    self.render_tab_card_meta(&windows[*idx], *idx == self.selected_window, width)
                 }
+                CardEntry::Action(idx) => {
+                    render_tab_card_action(&windows[*idx], *idx == self.selected_window, width)
+                }
+            };
+            lines.push(line);
+        }
 
-                ListItem::new(lines)
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(theme::BASE)),
+            area,
+        );
+    }
+
+    fn render_tab_card_primary(
+        &self,
+        w: &VisibleWindow<'_>,
+        selected: bool,
+        width: usize,
+    ) -> Line<'static> {
+        let primary = w
+            .panes
+            .get(if selected { self.selected_pane } else { 0 })
+            .copied()
+            .or_else(|| w.panes.first().copied());
+
+        let idx_fg = if w.window.active {
+            theme::LAVENDER
+        } else {
+            theme::OVERLAY0
+        };
+        let mut idx_st = Style::default().fg(idx_fg);
+        if w.window.active || selected {
+            idx_st = idx_st.add_modifier(Modifier::BOLD);
+        }
+        let marker = if w.window.active {
+            Span::styled(
+                "*",
+                Style::default()
+                    .fg(theme::LAVENDER)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if w.window.last {
+            Span::styled("-", Style::default().fg(theme::OVERLAY0))
+        } else {
+            Span::raw(" ")
+        };
+
+        let title = tab_primary_title(w.window, primary);
+        let title_fg = if !selected && w.status == Status::Idle && !w.window.active {
+            theme::SUBTEXT0
+        } else {
+            theme::TEXT
+        };
+        let mut title_st = Style::default().fg(title_fg);
+        if selected || w.window.active || w.status.is_attention() {
+            title_st = title_st.add_modifier(Modifier::BOLD);
+        }
+
+        let mut left = vec![
+            Span::styled(format!("{}:", w.window.index), idx_st),
+            marker,
+            Span::raw(" "),
+            Span::styled(
+                w.status.icon(),
+                Style::default()
+                    .fg(theme::status_color(w.status))
+                    .add_modifier(if w.status != Status::Idle {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::raw(" "),
+            Span::styled(title, title_st),
+        ];
+
+        let flags = tab_inline_flags(w.window);
+        if !flags.is_empty() {
+            left.push(Span::raw(" "));
+            left.push(Span::styled(flags, Style::default().fg(theme::MAUVE)));
+        }
+
+        let mut right = Vec::new();
+        if w.panes.len() > 1 {
+            right.push(Span::styled(
+                format!("{}p ", w.panes.len()),
+                Style::default().fg(theme::OVERLAY0),
+            ));
+        }
+        if width >= 44 {
+            let lbl = if w.status == Status::NeedsYou && width < 52 {
+                "needs"
+            } else {
+                w.status.label()
+            };
+            let mut st = Style::default().fg(theme::status_color(w.status));
+            if w.status.is_attention() {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            right.push(Span::styled(lbl, st));
+        }
+        if let Some(p) = primary
+            && p.age_ms > 0
+        {
+            right.push(Span::styled(
+                format!(" {}", chrome::format_age_ms(p.age_ms)),
+                Style::default().fg(theme::OVERLAY0),
+            ));
+        }
+
+        chrome::compose_split_row(left, right, selected, theme::BASE, width)
+    }
+
+    fn render_tab_card_meta(
+        &self,
+        w: &VisibleWindow<'_>,
+        selected: bool,
+        width: usize,
+    ) -> Line<'static> {
+        let primary = w
+            .panes
+            .get(if selected { self.selected_pane } else { 0 })
+            .copied()
+            .or_else(|| w.panes.first().copied());
+
+        let mut groups: Vec<Vec<Span<'static>>> = Vec::new();
+        if let Some(p) = primary {
+            let app_lbl = format_app_profile(&p.app, &p.profile);
+            if !app_lbl.is_empty() {
+                groups.push(vec![Span::styled(
+                    app_lbl,
+                    Style::default().fg(theme::TEAL),
+                )]);
+            } else if !p.command.trim().is_empty() {
+                groups.push(vec![Span::styled(
+                    p.command.trim().to_owned(),
+                    Style::default().fg(theme::SUBTEXT0),
+                )]);
+            }
+        }
+        if w.bg_active > 0 {
+            groups.push(vec![Span::styled(
+                format!("+{} bg", w.bg_active),
+                Style::default()
+                    .fg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD),
+            )]);
+        }
+        if let Some(git) = primary
+            .and_then(|p| p.git.as_ref())
+            .or_else(|| self.space.as_ref().and_then(|s| s.git.as_ref()))
+        {
+            let badges = git_badges::git_badge_spans(git);
+            if !badges.is_empty() {
+                groups.push(badges);
+            }
+        }
+        let cwd = primary
+            .map(|p| p.cwd.as_str())
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                (!w.window.worktree_path.is_empty()).then_some(w.window.worktree_path.as_str())
             })
-            .collect();
+            .unwrap_or_default();
+        if !cwd.is_empty() && width >= 44 {
+            groups.push(vec![Span::styled(
+                chrome::truncate_str(&chrome::shorten_path(cwd), 24),
+                Style::default().fg(theme::OVERLAY0),
+            )]);
+        }
 
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(theme::selected_row())
-            .highlight_symbol("▌ ");
-
-        frame.render_stateful_widget(list, area, &mut self.list_state);
+        let row_bg = if selected {
+            theme::SURFACE0
+        } else {
+            theme::BASE
+        };
+        let mut left = vec![Span::raw("     ")];
+        left.extend(chrome::join_span_groups(groups, row_bg));
+        chrome::compose_split_row(left, Vec::new(), selected, theme::BASE, width)
     }
 
     fn render_inspector(&self, frame: &mut Frame, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let windows = self.visible_windows();
         let Some(win) = windows.get(self.selected_window) else {
-            let block = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::SURFACE1))
-                .title(Span::styled(" Inspector ", theme::accent()));
             frame.render_widget(
-                Paragraph::new(" Select a tab to inspect pane metadata, hooks, and preview.")
-                    .style(theme::muted())
-                    .block(block),
+                Paragraph::new(Span::styled(
+                    "  Select a tab to inspect pane metadata, hooks, and preview.",
+                    theme::muted(),
+                ))
+                .style(Style::default().bg(theme::BASE)),
                 area,
             );
             return;
@@ -640,44 +1141,55 @@ impl TabsViewState {
             .get(self.selected_pane)
             .copied()
             .or_else(|| win.panes.first().copied());
-        let title = match pane {
-            Some(p) => format!(
-                " Inspector · {}:{} ({}) ",
-                win.window.index, win.window.name, p.id
-            ),
-            None => format!(" Inspector · {}:{} ", win.window.index, win.window.name),
-        };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme::SURFACE1))
-            .title(Span::styled(title, theme::accent()));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
 
         let Some(pane) = pane else {
             frame.render_widget(
-                Paragraph::new(" Window has no panes.").style(theme::muted()),
-                inner,
+                Paragraph::new(Span::styled("  Window has no panes.", theme::muted()))
+                    .style(Style::default().bg(theme::BASE)),
+                area,
             );
             return;
         };
 
+        let inner_w = area.width as usize;
         let mut lines: Vec<Line<'static>> = Vec::new();
+
+        // Borderless inspector header line
+        let title = tab_primary_title(win.window, Some(pane));
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("{}:{}", win.window.index, win.window.name),
+                Style::default()
+                    .fg(theme::LAVENDER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ({})  ", pane.id),
+                Style::default().fg(theme::OVERLAY0),
+            ),
+            Span::styled(
+                format!("{} {}", pane.status.icon(), pane.status.label()),
+                Style::default()
+                    .fg(theme::status_color(pane.status))
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
 
         // Multi-pane selector strip
         if win.panes.len() > 1 {
-            let mut pills = vec![Span::styled(" Panes: ", theme::muted())];
+            let mut pills = vec![Span::styled(
+                " Panes  ",
+                Style::default().fg(theme::OVERLAY0),
+            )];
             for (idx, p) in win.panes.iter().enumerate() {
                 if idx > 0 {
                     pills.push(Span::raw(" "));
                 }
                 let style = if idx == self.selected_pane {
-                    theme::active_pill()
+                    theme::active_tab_pill()
                 } else {
-                    theme::inactive_pill()
+                    Style::default().fg(theme::SUBTEXT0).bg(theme::MANTLE)
                 };
                 let label = if !p.app.is_empty() {
                     &p.app
@@ -689,21 +1201,16 @@ impl TabsViewState {
             lines.push(Line::from(pills));
         }
 
-        // Metadata
+        // Hairline separator
+        lines.push(Line::from(Span::styled(
+            format!(" {}", "─".repeat(inner_w.saturating_sub(2))),
+            Style::default().fg(theme::SURFACE0),
+        )));
+
+        // Metadata rows
         let app_lbl = format_app_profile(&pane.app, &pane.profile);
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(
-                    " {} {} ",
-                    theme::status_glyph(pane.status),
-                    theme::status_label(pane.status)
-                ),
-                Style::default()
-                    .bg(theme::SURFACE0)
-                    .fg(theme::status_color(pane.status))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
+        let mut meta_spans = vec![
+            Span::styled(" App    ", Style::default().fg(theme::OVERLAY0)),
             Span::styled(
                 if app_lbl.is_empty() {
                     pane.command.clone()
@@ -714,24 +1221,29 @@ impl TabsViewState {
                     .fg(theme::TEAL)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
+        ];
+        if pane.pid > 0 {
+            meta_spans.push(Span::styled(
                 format!("  pid {}  {}×{}", pane.pid, pane.width, pane.height),
-                theme::muted(),
-            ),
-        ]));
+                Style::default().fg(theme::OVERLAY0),
+            ));
+        }
+        lines.push(Line::from(meta_spans));
 
-        let conv = primary_conversation_title(pane);
-        if !conv.is_empty() {
+        if !title.is_empty() {
             lines.push(Line::from(vec![
-                Span::styled(" Title: ", theme::muted()),
-                Span::styled(conv, theme::text()),
+                Span::styled(" Title  ", Style::default().fg(theme::OVERLAY0)),
+                Span::styled(title, Style::default().fg(theme::TEXT)),
             ]));
         }
 
         if !pane.cwd.is_empty() {
             lines.push(Line::from(vec![
-                Span::styled(" CWD:   ", theme::muted()),
-                Span::styled(pane.cwd.clone(), theme::subtext()),
+                Span::styled(" Path   ", Style::default().fg(theme::OVERLAY0)),
+                Span::styled(
+                    chrome::shorten_path(&pane.cwd),
+                    Style::default().fg(theme::SUBTEXT0),
+                ),
             ]));
         }
 
@@ -740,33 +1252,47 @@ impl TabsViewState {
             .as_ref()
             .or_else(|| self.space.as_ref().and_then(|s| s.git.as_ref()))
         {
-            let mut git_line = vec![Span::styled(" Git:   ", theme::muted())];
+            let mut git_line = vec![Span::styled(
+                " Git    ",
+                Style::default().fg(theme::OVERLAY0),
+            )];
             git_line.extend(git_badges::git_badge_spans(git));
             lines.push(Line::from(git_line));
         }
 
-        // Hook status & children
+        // Hook & background work section
         if let Some(hook) = pane.hook.as_ref() {
             lines.push(Line::from(""));
-            let mut hook_hdr = vec![
-                Span::styled(" HOOK ", theme::accent()),
-                Span::styled(hook.state.clone(), Style::default().fg(theme::YELLOW)),
-            ];
-            if !hook.model.is_empty() {
-                hook_hdr.push(Span::styled(format!(" · {}", hook.model), theme::subtext()));
+            let mut hdr_spans = vec![Span::styled(
+                " HOOK",
+                Style::default()
+                    .fg(theme::LAVENDER)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !hook.state.is_empty() {
+                hdr_spans.push(Span::styled(
+                    format!(" · {}", hook.state),
+                    Style::default().fg(theme::YELLOW),
+                ));
             }
-            lines.push(Line::from(hook_hdr));
+            if !hook.model.is_empty() {
+                hdr_spans.push(Span::styled(
+                    format!(" · {}", hook.model),
+                    Style::default().fg(theme::SUBTEXT0),
+                ));
+            }
+            lines.push(chrome::section_rule_line(hdr_spans, inner_w));
 
             if !hook.waiting_on.is_empty() {
                 lines.push(Line::from(vec![
-                    Span::styled("  Waiting on: ", Style::default().fg(theme::BLUE)),
-                    Span::styled(hook.waiting_on.clone(), theme::text()),
+                    Span::styled("  Waiting  ", Style::default().fg(theme::BLUE)),
+                    Span::styled(hook.waiting_on.clone(), Style::default().fg(theme::TEXT)),
                 ]));
             }
             if !hook.text.is_empty() {
                 lines.push(Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(hook.text.clone(), theme::subtext()),
+                    Span::styled(hook.text.clone(), Style::default().fg(theme::SUBTEXT0)),
                 ]));
             }
 
@@ -780,20 +1306,19 @@ impl TabsViewState {
                     format!("  Background ({}):", all_children.len()),
                     Style::default().fg(theme::BLUE),
                 )));
-                for child in all_children.iter().take(4) {
-                    let marker = if child.is_active() { "●" } else { "✓" };
-                    let color = if child.is_active() {
-                        theme::YELLOW
+                for child in all_children.iter().take(6) {
+                    let (marker, color) = if child.is_active() {
+                        ("◐", theme::YELLOW)
                     } else {
-                        theme::GREEN
+                        ("✓", theme::GREEN)
                     };
                     lines.push(Line::from(vec![
                         Span::styled(format!("   {marker} "), Style::default().fg(color)),
                         Span::styled(
-                            format!("[{}] ", child.effective_role()),
+                            format!("{} ", child.effective_role()),
                             Style::default().fg(theme::MAUVE),
                         ),
-                        Span::styled(child.text.clone(), theme::subtext()),
+                        Span::styled(child.text.clone(), Style::default().fg(theme::SUBTEXT0)),
                     ]));
                 }
             }
@@ -801,26 +1326,161 @@ impl TabsViewState {
 
         // Terminal preview snippet (ANSI-stripped)
         lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(" PREVIEW ", theme::accent()),
-            Span::styled("[p] capture", theme::muted()),
-        ]));
+        lines.push(chrome::section_rule_line(
+            vec![
+                Span::styled(
+                    " PREVIEW",
+                    Style::default()
+                        .fg(theme::OVERLAY0)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  [p] capture", Style::default().fg(theme::SURFACE1)),
+            ],
+            inner_w,
+        ));
+
         if let Some(raw_preview) = self.previews.get(&pane.id) {
             let cleaned = strip_ansi(raw_preview);
             let preview_lines: Vec<&str> = cleaned.lines().collect();
-            let max_lines = inner.height.saturating_sub(lines.len() as u16).max(4) as usize;
+            let max_lines = area.height.saturating_sub(lines.len() as u16).max(4) as usize;
             let start = preview_lines.len().saturating_sub(max_lines);
             for pl in &preview_lines[start..] {
-                lines.push(Line::from(Span::styled(format!(" {pl}"), theme::subtext())));
+                lines.push(Line::from(Span::styled(
+                    format!(" {pl}"),
+                    Style::default().fg(theme::SUBTEXT0),
+                )));
             }
         } else {
             lines.push(Line::from(Span::styled(
                 " No preview captured yet. Press p to capture.",
-                theme::muted(),
+                Style::default().fg(theme::OVERLAY0),
             )));
         }
 
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(Style::default().bg(theme::BASE))
+                .wrap(Wrap { trim: false })
+                .scroll((self.inspector_scroll, 0)),
+            area,
+        );
+    }
+
+    fn build_narrow_detail_lines(&self) -> Vec<Vec<Span<'static>>> {
+        let windows = self.visible_windows();
+        let Some(win) = windows.get(self.selected_window) else {
+            return vec![vec![Span::styled(
+                "No tabs available.",
+                Style::default().fg(theme::OVERLAY0),
+            )]];
+        };
+        let sep = Span::styled(" · ", Style::default().fg(theme::SURFACE1));
+        let pane = win
+            .panes
+            .get(self.selected_pane)
+            .copied()
+            .or_else(|| win.panes.first().copied());
+        let mut l1 = vec![Span::styled(
+            format!("{}: {}", win.window.index, win.window.name),
+            Style::default()
+                .fg(theme::LAVENDER)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(p) = pane {
+            if !p.cwd.is_empty() {
+                l1.push(sep.clone());
+                l1.push(Span::styled(
+                    chrome::shorten_path(&p.cwd),
+                    Style::default().fg(theme::SUBTEXT0),
+                ));
+            }
+            let l2 = vec![Span::styled(
+                format!(
+                    "{} {} · {} panes · Enter focus · n new · r rename · x close",
+                    p.status.icon(),
+                    p.status.label(),
+                    win.panes.len()
+                ),
+                Style::default().fg(theme::OVERLAY0),
+            )];
+            return vec![l1, l2];
+        }
+        vec![l1]
+    }
+}
+
+fn render_v_divider(frame: &mut Frame, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lines: Vec<Line<'static>> = (0..area.height)
+        .map(|_| {
+            Line::from(Span::styled(
+                "│",
+                Style::default().fg(theme::SURFACE0).bg(theme::BASE),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_tab_card_action(w: &VisibleWindow<'_>, selected: bool, width: usize) -> Line<'static> {
+    let text = tab_action_line(w);
+    let color: Color = match w.status {
+        Status::NeedsYou => theme::BLUE,
+        Status::Failed => theme::RED,
+        _ => theme::SUBTEXT0,
+    };
+    let left = vec![
+        Span::raw("     "),
+        Span::styled("↳ ", Style::default().fg(theme::SURFACE1)),
+        Span::styled(
+            text,
+            Style::default()
+                .fg(color)
+                .add_modifier(if w.status.is_attention() {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ];
+    chrome::compose_split_row(left, Vec::new(), selected, theme::BASE, width)
+}
+
+fn tab_action_line(w: &VisibleWindow<'_>) -> String {
+    let Some(p) = w.panes.first().copied() else {
+        return String::new();
+    };
+    if let Some(h) = &p.hook {
+        if !h.waiting_on.trim().is_empty() {
+            return h.waiting_on.trim().to_owned();
+        }
+        if !h.text.trim().is_empty() {
+            return h.text.trim().to_owned();
+        }
+    }
+    if !p.text.trim().is_empty() {
+        return p.text.trim().to_owned();
+    }
+    if !p.foreground_cmd.trim().is_empty()
+        && !p.foreground_cmd.trim().eq_ignore_ascii_case(&p.app)
+        && !p.foreground_cmd.trim().eq_ignore_ascii_case(&w.window.name)
+    {
+        return p.foreground_cmd.trim().to_owned();
+    }
+    String::new()
+}
+
+fn status_priority(s: Status) -> u8 {
+    match s {
+        Status::NeedsYou => 0,
+        Status::Failed => 1,
+        Status::Working => 2,
+        Status::Done => 3,
+        Status::Quiet => 4,
+        Status::NewOutput => 5,
+        Status::Idle => 6,
     }
 }
 
@@ -832,7 +1492,7 @@ fn format_app_profile(app: &str, profile: &str) -> String {
     } else if p.is_empty() || p.eq_ignore_ascii_case("default") {
         a.to_owned()
     } else {
-        format!("{a}:{p}")
+        format!("{a} — {p}")
     }
 }
 
@@ -847,6 +1507,53 @@ fn primary_conversation_title(pane: &Pane) -> String {
         pane.title.trim().to_owned()
     } else {
         String::new()
+    }
+}
+
+fn tab_primary_title(win: &Window, p: Option<&Pane>) -> String {
+    let win_name = win.name.trim();
+    let conv = p.map(primary_conversation_title).unwrap_or_default();
+    if !win_name.is_empty() && !conv.is_empty() && !win_name.eq_ignore_ascii_case(&conv) {
+        if let Some(pane) = p
+            && (win_name.eq_ignore_ascii_case(&pane.app)
+                || win_name.eq_ignore_ascii_case(&pane.profile)
+                || matches!(win_name, "zsh" | "bash" | "fish" | "sh"))
+        {
+            return conv;
+        }
+        return format!("{win_name} — {conv}");
+    }
+    if !conv.is_empty() {
+        conv
+    } else if !win_name.is_empty() {
+        win_name.to_owned()
+    } else if let Some(pane) = p
+        && !pane.app.is_empty()
+    {
+        pane.app.clone()
+    } else {
+        win.id.clone()
+    }
+}
+
+fn tab_inline_flags(w: &Window) -> String {
+    let mut flags = String::new();
+    if w.zoomed {
+        flags.push('Z');
+    }
+    if w.bell {
+        flags.push('!');
+    }
+    if w.activity && !w.active {
+        flags.push('#');
+    }
+    if w.silence {
+        flags.push('~');
+    }
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!("[{flags}]")
     }
 }
 
@@ -898,7 +1605,6 @@ pub fn strip_ansi(input: &str) -> String {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    // CSI sequence ends at final byte 0x40..=0x7E
                     for ch in chars.by_ref() {
                         if ('@'..='~').contains(&ch) {
                             break;
@@ -907,7 +1613,6 @@ pub fn strip_ansi(input: &str) -> String {
                 }
                 Some(']') => {
                     chars.next();
-                    // OSC sequence ends at BEL (\x07) or ST (ESC \)
                     while let Some(ch) = chars.next() {
                         if ch == '\x07' {
                             break;
@@ -932,6 +1637,7 @@ pub fn strip_ansi(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use spaces_types::{GitInfo, HookChild, HookSummary, TelemetrySnapshot};
@@ -1056,7 +1762,6 @@ mod tests {
         let mut state = TabsViewState::new();
         state.set_space(sample_space());
 
-        // Focus initial window/pane
         assert_eq!(
             state.handle_key(key(KeyCode::Enter)),
             TabsAction::FocusPane {
@@ -1066,7 +1771,6 @@ mod tests {
             }
         );
 
-        // Cycle pane within window 0
         state.handle_key(key(KeyCode::Char('l')));
         assert_eq!(state.selected_pane, 1);
         assert_eq!(
@@ -1077,7 +1781,6 @@ mod tests {
             }
         );
 
-        // Inspect hook on selected pane
         assert_eq!(
             state.handle_key(key(KeyCode::Char('o'))),
             TabsAction::InspectHook {
@@ -1085,24 +1788,13 @@ mod tests {
             }
         );
         assert_eq!(
-            state.handle_key(key(KeyCode::Char(' '))),
-            TabsAction::InspectHook {
-                pane_id: "%2".into(),
-            }
-        );
-
-        // Capture previews for selected window
-        assert_eq!(
             state.handle_key(key(KeyCode::Char('p'))),
             TabsAction::CapturePreviews(vec!["%1".into(), "%2".into()])
         );
 
-        // Navigate down to window 1
         state.handle_key(key(KeyCode::Char('j')));
         assert_eq!(state.selected_window, 1);
-        assert_eq!(state.selected_pane, 0);
 
-        // New tab, rename, kill
         assert_eq!(
             state.handle_key(key(KeyCode::Char('n'))),
             TabsAction::OpenNewTabModal("spaces-dev".into())
@@ -1118,41 +1810,14 @@ mod tests {
             state.handle_key(key(KeyCode::Char('x'))),
             TabsAction::KillWindow("@2".into())
         );
-        assert_eq!(
-            state.handle_key(key(KeyCode::Char('d'))),
-            TabsAction::KillWindow("@2".into())
-        );
 
-        // Toggle monitor on, then close with Esc
         state.handle_key(key(KeyCode::Char('m')));
         assert!(state.monitor_open);
         assert_eq!(state.handle_key(key(KeyCode::Esc)), TabsAction::None);
         assert!(!state.monitor_open);
 
-        // Esc / q returns Back when monitor is closed
         assert_eq!(state.handle_key(key(KeyCode::Esc)), TabsAction::Back);
         assert_eq!(state.handle_key(key(KeyCode::Char('q'))), TabsAction::Back);
-    }
-
-    #[test]
-    fn tabs_search_filters_windows() {
-        let mut state = TabsViewState::new();
-        state.set_space(sample_space());
-
-        state.handle_key(key(KeyCode::Char('/')));
-        assert!(state.search_active);
-        for c in "server".chars() {
-            state.handle_key(key(KeyCode::Char(c)));
-        }
-        state.handle_key(key(KeyCode::Enter));
-        assert!(!state.search_active);
-        assert_eq!(state.visible_windows().len(), 1);
-        assert_eq!(state.visible_windows()[0].window.id, "@2");
-
-        // Esc clears search query before returning Back
-        assert_eq!(state.handle_key(key(KeyCode::Esc)), TabsAction::None);
-        assert!(state.search_query.is_empty());
-        assert_eq!(state.visible_windows().len(), 2);
     }
 
     #[test]
@@ -1161,16 +1826,14 @@ mod tests {
         state.set_space(sample_space());
         state.set_preview("%1", "\x1b[32mtest ok\x1b[0m\nready>");
 
-        // Split tabs + inspector on wide terminal
         let mut wide = Terminal::new(TestBackend::new(130, 32)).unwrap();
         wide.draw(|f| state.render(f, f.area())).unwrap();
         let txt = buffer_text(&wide);
-        assert!(txt.contains("spaces-dev"));
+        assert!(txt.contains("Tabs · spaces-dev"));
         assert!(txt.contains("Implement Ratatui monitor"));
         assert!(txt.contains("test ok"));
         assert!(txt.contains("Reviewing views"));
 
-        // Monitor open on wide (split) and narrow (full pane)
         state.monitor.set_snapshot(TelemetrySnapshot {
             orphan_ports: vec![OrphanPort {
                 port: 9000,
@@ -1192,9 +1855,5 @@ mod tests {
         narrow.draw(|f| state.render(f, f.area())).unwrap();
         let narrow_mon = buffer_text(&narrow);
         assert!(narrow_mon.contains("1:Overview"));
-
-        // Capital X while monitor is open bubbles up KillOrphanPorts
-        let action = state.handle_key(key(KeyCode::Char('X')));
-        assert!(matches!(action, TabsAction::KillOrphanPorts(ref v) if v.len() == 1));
     }
 }

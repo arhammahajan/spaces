@@ -291,15 +291,15 @@ impl Widget for ActivityHeatmap<'_> {
                 let v = self.daily_values.get(idx).copied().unwrap_or(0.0);
                 let ratio = v / max_val;
                 let (ch, color) = if v <= 0.0 {
-                    ('▪', theme::HEATMAP_RAMP[0])
+                    ('\u{F0763}', theme::HEATMAP_RAMP[0])
                 } else if ratio <= 0.15 {
-                    ('■', theme::HEATMAP_RAMP[1])
+                    ('\u{F0764}', theme::HEATMAP_RAMP[1])
                 } else if ratio <= 0.40 {
-                    ('■', theme::HEATMAP_RAMP[2])
+                    ('\u{F0764}', theme::HEATMAP_RAMP[2])
                 } else if ratio <= 0.70 {
-                    ('■', theme::HEATMAP_RAMP[3])
+                    ('\u{F0764}', theme::HEATMAP_RAMP[3])
                 } else {
-                    ('■', theme::HEATMAP_RAMP[4])
+                    ('\u{F0764}', theme::HEATMAP_RAMP[4])
                 };
                 buf[(x, area.y + d as u16)].set_char(ch).set_fg(color);
             }

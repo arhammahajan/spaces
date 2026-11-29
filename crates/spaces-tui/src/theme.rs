@@ -26,12 +26,12 @@ pub const SERIES_COLORS: [Color; 4] = [
     Color::Rgb(0x34, 0xd3, 0x99),
 ];
 
-/// 5-step warm amber ramp for the 52-week activity heatmap.
+/// 5-step warm amber ramp for the 52-week activity heatmap (matching Go `usage_charts.go`).
 pub const HEATMAP_RAMP: [Color; 5] = [
     Color::Rgb(0x3a, 0x36, 0x33),
-    Color::Rgb(0x6e, 0x58, 0x43),
-    Color::Rgb(0x9d, 0x79, 0x56),
-    Color::Rgb(0xc7, 0x9e, 0x74),
+    Color::Rgb(0x5c, 0x3d, 0x2e),
+    Color::Rgb(0x8c, 0x5a, 0x3c),
+    Color::Rgb(0xc0, 0x85, 0x52),
     Color::Rgb(0xe8, 0xc5, 0x9e),
 ];
 
@@ -51,8 +51,9 @@ pub fn accent() -> Style {
     Style::default().fg(LAVENDER).add_modifier(Modifier::BOLD)
 }
 
+/// Background-only selection highlight so per-span semantic colors stay intact.
 pub fn selected_row() -> Style {
-    Style::default().bg(SURFACE0).fg(TEXT)
+    Style::default().bg(SURFACE0)
 }
 
 pub fn header_bar() -> Style {
@@ -61,13 +62,20 @@ pub fn header_bar() -> Style {
 
 pub fn active_pill() -> Style {
     Style::default()
+        .bg(SURFACE0)
+        .fg(LAVENDER)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn active_tab_pill() -> Style {
+    Style::default()
         .bg(SURFACE1)
         .fg(LAVENDER)
         .add_modifier(Modifier::BOLD)
 }
 
 pub fn inactive_pill() -> Style {
-    Style::default().fg(OVERLAY0)
+    Style::default().bg(MANTLE).fg(OVERLAY0)
 }
 
 pub fn status_color(status: Status) -> Color {
@@ -82,26 +90,11 @@ pub fn status_color(status: Status) -> Color {
 }
 
 pub fn status_glyph(status: Status) -> &'static str {
-    match status {
-        Status::NeedsYou => "●",
-        Status::Failed => "✗",
-        Status::Working => "◐",
-        Status::Done => "✓",
-        Status::Quiet | Status::NewOutput => "○",
-        Status::Idle => "·",
-    }
+    status.icon()
 }
 
 pub fn status_label(status: Status) -> &'static str {
-    match status {
-        Status::NeedsYou => "needs you",
-        Status::Failed => "failed",
-        Status::Working => "working",
-        Status::Done => "done",
-        Status::Quiet => "quiet",
-        Status::NewOutput => "new output",
-        Status::Idle => "idle",
-    }
+    status.label()
 }
 
 /// Single-cell Unicode icon for a coding harness ID or display name.

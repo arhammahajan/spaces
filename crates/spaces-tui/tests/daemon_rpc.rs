@@ -23,8 +23,9 @@ async fn tui_rpc_client_hydrates_all_views_and_renders_cleanly() {
     let uniq = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("spaces-tui-rpc-test-{uniq}"));
+        .as_nanos()
+        % 1_000_000_000;
+    let dir = std::path::PathBuf::from(format!("/tmp/sp-rpc-{}-{uniq}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp spaces dir");
 
     let sock_path = dir.join("daemon.sock");

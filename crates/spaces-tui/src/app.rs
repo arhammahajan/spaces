@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,7 +21,8 @@ use spaces_types::{
     BackendVerb, BackendVerbResult, ConversationEntry, ConversationSearchHit,
     ConversationSearchRequest, ExitedSpace, HarnessEntry, HookDetail, HookRemoveOutcomeParams,
     LimitsSnapshot, OutcomeEntry, SharedSnapshot, Space, TelemetrySnapshot, UsageReport,
-    WorktreeContext, WorktreeCreateRequest, WorktreeNameSuggestion, WorktreeNamingInput,
+    WorktreeContext, WorktreeCreateRequest, WorktreeEntry, WorktreeNameSuggestion,
+    WorktreeNamingInput,
 };
 use tokio::sync::mpsc;
 
@@ -35,6 +37,7 @@ use crate::views::spaces::{SpacesAction, SpacesViewState};
 use crate::views::tabs::{TabsAction, TabsViewState};
 use crate::views::usage::{UsageAction, UsageTab, UsageViewState};
 use crate::views::worktrees::{WorktreesAction, WorktreesViewState};
+use crate::widgets::chrome;
 use crate::widgets::kitty_icons::KittyIconSession;
 
 /// Top-level view selectable at launch or via global navigation shortcuts.
@@ -128,12 +131,13 @@ pub enum AppMessage {
     },
     ConversationSearchLoaded(Vec<ConversationSearchHit>),
     ReindexFinished(BackendConversationsReindexResult),
+    WorktreesLoaded(Vec<WorktreeEntry>),
     WorktreeContextLoaded(WorktreeContext),
     WorktreeSuggestionLoaded(WorktreeNameSuggestion),
     TelemetryLoaded(TelemetrySnapshot),
     UsageLoaded(UsageReport),
     LimitsLoaded(LimitsSnapshot),
-    PreviewsLoaded(std::collections::BTreeMap<String, String>),
+    PreviewsLoaded(BTreeMap<String, String>),
     VerbFinished {
         close_after: bool,
         refresh_spaces: bool,
@@ -146,6 +150,7 @@ pub enum AppMessage {
 /// Root shared Ratatui application state.
 pub struct App {
     pub active_view: InitialView,
+    pub view_stack: Vec<InitialView>,
     pub spaces: SpacesViewState,
     pub tabs: TabsViewState,
     pub inbox: InboxViewState,
@@ -176,6 +181,7 @@ impl App {
         let mut tabs = TabsViewState::new();
         tabs.monitor_open = opts.monitor;
         let mut conversations = ConversationsViewState::new();
+        conversations.current_cwd = cwd.clone();
         let mut shared = SharedViewState::new();
 
         if let Some(query) = opts
@@ -185,10 +191,22 @@ impl App {
             .filter(|q| !q.is_empty())
         {
             match opts.initial_view {
-                InitialView::Spaces => spaces.search_query = query.to_owned(),
-                InitialView::Tabs => tabs.search_query = query.to_owned(),
-                InitialView::Conversations => conversations.search_query = query.to_owned(),
-                InitialView::Shared => shared.search_query = query.to_owned(),
+                InitialView::Spaces => {
+                    spaces.search_query = query.to_owned();
+                    spaces.search_cursor = query.chars().count();
+                }
+                InitialView::Tabs => {
+                    tabs.search_query = query.to_owned();
+                    tabs.search_cursor = query.chars().count();
+                }
+                InitialView::Conversations => {
+                    conversations.search_query = query.to_owned();
+                    conversations.search_cursor = query.chars().count();
+                }
+                InitialView::Shared => {
+                    shared.search_query = query.to_owned();
+                    shared.search_cursor = query.chars().count();
+                }
                 _ => {}
             }
         }
@@ -240,6 +258,7 @@ impl App {
 
         Self {
             active_view: opts.initial_view,
+            view_stack: Vec::new(),
             spaces,
             tabs,
             inbox: InboxViewState::new(Vec::new()),
@@ -272,7 +291,6 @@ impl App {
                     .cloned();
 
                 if let Some(space) = target_space {
-                    // Populate standalone rename modal if waiting for current session/window.
                     if let Some(ModalState::Rename { target, value, .. }) = self.modal.as_mut() {
                         match target {
                             RenameTarget::Space(name) if name.is_empty() => {
@@ -311,6 +329,9 @@ impl App {
                     self.tabs.set_space(space);
                 }
 
+                // Hydrate live agent panes into Inbox and Conversations.
+                self.inbox.set_spaces(spaces.clone());
+                self.conversations.set_spaces(spaces.clone());
                 self.spaces.set_data(spaces, exited);
             }
             AppMessage::OutcomesLoaded(outcomes) => {
@@ -355,6 +376,9 @@ impl App {
                     res.indexed_sources, res.indexed_messages, res.pending_sources
                 ));
             }
+            AppMessage::WorktreesLoaded(entries) => {
+                self.worktrees.set_worktrees(entries);
+            }
             AppMessage::WorktreeContextLoaded(ctx) => {
                 self.worktrees.set_context(ctx);
             }
@@ -397,15 +421,22 @@ impl App {
                 self.conversations.loading = false;
                 self.conversations.searching = false;
                 self.conversations.reindexing = false;
+                self.worktrees.loading = false;
+                self.shared.loading = false;
+                self.agents.loading = false;
+                self.usage.loading_usage = false;
+                self.usage.loading_limits = false;
                 self.toast = Some(format!("error: {err}"));
             }
         }
     }
 
-    /// Renders the active view, navigation header, toast bar, and any modal overlay.
+    /// Renders the top Fn navigation bar, active view, optional toast, and any modal overlay.
     pub fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
         let now_ms = now_ms();
+
+        chrome::fill_base(frame, area);
 
         // Compact 1-line standalone rename bar takes the entire popup area.
         if self.standalone_rename
@@ -419,7 +450,7 @@ impl App {
         let has_toast = self.toast.is_some();
         let [nav_area, body_area, toast_area] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Min(3),
+            Constraint::Fill(1),
             Constraint::Length(if has_toast { 1 } else { 0 }),
         ])
         .areas(area);
@@ -441,11 +472,11 @@ impl App {
             && toast_area.height > 0
         {
             let line = Line::from(vec![
-                Span::styled(" ● ", Style::default().fg(theme::LAVENDER)),
+                Span::styled(" ! ", Style::default().fg(theme::RED)),
                 Span::styled(toast.as_str(), Style::default().fg(theme::TEXT)),
             ]);
             frame.render_widget(
-                Paragraph::new(line).style(Style::default().bg(theme::SURFACE0)),
+                Paragraph::new(line).style(Style::default().bg(theme::MANTLE)),
                 toast_area,
             );
         }
@@ -463,7 +494,7 @@ impl App {
                 .bg(theme::LAVENDER)
                 .add_modifier(Modifier::BOLD),
         )];
-        spans.push(Span::raw(" "));
+        spans.push(Span::styled(" ", Style::default().bg(theme::MANTLE)));
 
         for (idx, view) in InitialView::ALL.iter().enumerate() {
             let active = *view == self.active_view;
@@ -474,7 +505,7 @@ impl App {
                     .bg(theme::SURFACE1)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(theme::SUBTEXT0)
+                Style::default().fg(theme::SUBTEXT0).bg(theme::MANTLE)
             };
             spans.push(Span::styled(label, style));
         }
@@ -490,10 +521,12 @@ impl App {
             || match self.active_view {
                 InitialView::Spaces => self.spaces.search_active,
                 InitialView::Tabs => self.tabs.search_active,
+                InitialView::Inbox => self.inbox.search_active,
+                InitialView::Worktrees => self.worktrees.search_active,
                 InitialView::Conversations => self.conversations.search_active,
-                InitialView::Shared => self.shared.search_active,
+                InitialView::Shared => self.shared.search_active && !self.shared.inspecting,
                 InitialView::Agents => self.agents.search_active,
-                _ => false,
+                InitialView::Usage => false,
             }
     }
 
@@ -564,28 +597,31 @@ impl App {
             return;
         }
 
-        // Global F1..F8 view switcher (when not typing in a search box).
-        if !self.is_text_input_active() {
-            if let KeyCode::F(n @ 1..=8) = key.code {
-                let target = InitialView::ALL[(n - 1) as usize];
-                self.switch_view(target, client, tx);
-                return;
-            }
-            if key.code == KeyCode::Char('?') && self.active_view != InitialView::Usage {
-                self.modal = Some(ModalState::Help {
-                    context: self.active_view.label(),
-                    bindings: vec![
-                        ("F1..F8", "Switch views (Spaces..Usage)"),
-                        ("j / k", "Move selection down / up"),
-                        ("/", "Filter / search"),
-                        ("Enter", "Open / focus / launch"),
-                        ("Esc / q", "Back / close"),
-                        ("Ctrl-c", "Quit"),
-                    ],
-                    scroll: 0,
-                });
-                return;
-            }
+        // Global F1..F8 view switcher works from every view (including search-first popups).
+        if let KeyCode::F(n @ 1..=8) = key.code {
+            let target = InitialView::ALL[(n - 1) as usize];
+            self.switch_view(target, client, tx);
+            return;
+        }
+
+        // Global `?` help overlay (when not typing in a search box).
+        if !self.is_text_input_active()
+            && key.code == KeyCode::Char('?')
+            && self.active_view != InitialView::Usage
+        {
+            self.modal = Some(ModalState::Help {
+                context: self.active_view.label(),
+                bindings: vec![
+                    ("F1..F8", "Switch views (Spaces..Usage)"),
+                    ("j / k", "Move selection down / up"),
+                    ("/", "Filter / search"),
+                    ("Enter", "Open / focus / launch"),
+                    ("Esc / q", "Back / close popup"),
+                    ("Ctrl-c", "Quit"),
+                ],
+                scroll: 0,
+            });
+            return;
         }
 
         match self.active_view {
@@ -630,8 +666,20 @@ impl App {
         client: &Arc<TuiRpcClient>,
         tx: &mpsc::UnboundedSender<AppMessage>,
     ) {
-        self.active_view = view;
+        if view != self.active_view {
+            self.view_stack.push(self.active_view);
+            self.active_view = view;
+        }
         self.refresh_active_view(client, tx, false);
+    }
+
+    fn go_back(&mut self, client: &Arc<TuiRpcClient>, tx: &mpsc::UnboundedSender<AppMessage>) {
+        if let Some(prev) = self.view_stack.pop() {
+            self.active_view = prev;
+            self.refresh_active_view(client, tx, false);
+        } else {
+            self.should_quit = true;
+        }
     }
 
     pub fn refresh_active_view(
@@ -641,7 +689,10 @@ impl App {
         force: bool,
     ) {
         match self.active_view {
-            InitialView::Spaces => spawn_load_spaces(client, tx),
+            InitialView::Spaces => {
+                self.spaces.loading = true;
+                spawn_load_spaces(client, tx);
+            }
             InitialView::Tabs => {
                 spawn_load_spaces(client, tx);
                 if self.tabs.monitor_open {
@@ -649,12 +700,14 @@ impl App {
                 }
             }
             InitialView::Inbox => {
+                self.inbox.loading = true;
                 spawn_load_spaces(client, tx);
                 spawn_load_outcomes(client, tx);
             }
             InitialView::Conversations => {
                 self.conversations.loading = true;
-                spawn_load_conversations(client, tx, force);
+                spawn_load_spaces(client, tx);
+                spawn_load_conversations(client, tx, force, self.conversations.include_archived);
             }
             InitialView::Shared => {
                 self.shared.loading = true;
@@ -663,10 +716,11 @@ impl App {
             InitialView::Worktrees => {
                 self.worktrees.loading = true;
                 let (_, cwd) = self.current_session_and_cwd();
-                spawn_load_worktree_context(client, tx, cwd);
+                spawn_load_all_worktrees(client, tx, self.spaces.spaces.clone(), cwd);
             }
             InitialView::Agents => {
                 self.agents.loading = true;
+                spawn_load_spaces(client, tx);
                 spawn_load_harnesses(client, tx);
             }
             InitialView::Usage => {
@@ -692,6 +746,23 @@ impl App {
             SpacesAction::OpenSpace(name) => {
                 spawn_exec_verb(client, tx, BackendVerb::OpenSpace { name }, true, None);
             }
+            SpacesAction::FocusPane {
+                session,
+                window_id,
+                pane_id,
+            } => {
+                spawn_exec_verb(
+                    client,
+                    tx,
+                    BackendVerb::FocusPane {
+                        session,
+                        window_id,
+                        pane_id,
+                    },
+                    true,
+                    None,
+                );
+            }
             SpacesAction::OpenTabs(name) => {
                 self.selected_space_name = Some(name.clone());
                 if let Some(space) = self.spaces.spaces.iter().find(|s| s.name == name).cloned() {
@@ -700,10 +771,29 @@ impl App {
                 self.switch_view(InitialView::Tabs, client, tx);
             }
             SpacesAction::OpenInbox => self.switch_view(InitialView::Inbox, client, tx),
+            SpacesAction::OpenWorktrees => self.switch_view(InitialView::Worktrees, client, tx),
+            SpacesAction::InspectHook { pane_id } => {
+                self.open_hook_detail_modal(pane_id, client, tx);
+            }
             SpacesAction::OpenNewSpaceModal => {
                 let (_, cwd) = self.current_session_and_cwd();
                 self.modal = Some(ModalState::NewSpace {
                     name: String::new(),
+                    cwd,
+                    use_worktree: false,
+                    worktree_branch: String::new(),
+                    worktree_base: String::new(),
+                    seed: 0,
+                    for_tab: false,
+                    target_session: String::new(),
+                    focus_field: 0,
+                    suggestion: None,
+                });
+            }
+            SpacesAction::OpenNewSpaceWithName(name) => {
+                let (_, cwd) = self.current_session_and_cwd();
+                self.modal = Some(ModalState::NewSpace {
+                    name,
                     cwd,
                     use_worktree: false,
                     worktree_branch: String::new(),
@@ -749,7 +839,7 @@ impl App {
                 );
             }
             SpacesAction::Refresh => spawn_load_spaces(client, tx),
-            SpacesAction::Quit => self.should_quit = true,
+            SpacesAction::Quit => self.go_back(client, tx),
         }
     }
 
@@ -825,6 +915,7 @@ impl App {
             TabsAction::InspectHook { pane_id } => {
                 self.open_hook_detail_modal(pane_id, client, tx);
             }
+            TabsAction::OpenWorktrees => self.switch_view(InitialView::Worktrees, client, tx),
             TabsAction::CapturePreviews(pane_ids) => {
                 let c = Arc::clone(client);
                 let tx = tx.clone();
@@ -856,7 +947,7 @@ impl App {
                 );
                 spawn_load_telemetry(client, tx, true);
             }
-            TabsAction::Back => self.switch_view(InitialView::Spaces, client, tx),
+            TabsAction::Back => self.go_back(client, tx),
             TabsAction::Refresh => {
                 spawn_load_spaces(client, tx);
                 if self.tabs.monitor_open {
@@ -890,6 +981,41 @@ impl App {
                     true,
                     None,
                 );
+            }
+            InboxAction::OpenOutcome(o) => {
+                if !o.session_id.trim().is_empty() && !o.app.trim().is_empty() {
+                    let conv = ConversationEntry {
+                        id: o.session_id.clone(),
+                        agent: o.app.clone(),
+                        profile: o.profile.clone(),
+                        title: o.title.clone(),
+                        cwd: o.cwd.clone(),
+                        space: o.session.clone(),
+                        ..Default::default()
+                    };
+                    spawn_exec_verb(
+                        client,
+                        tx,
+                        BackendVerb::OpenConversation {
+                            conversation: conv,
+                            force_new_tab: false,
+                        },
+                        true,
+                        None,
+                    );
+                } else if !o.session.trim().is_empty() {
+                    spawn_exec_verb(
+                        client,
+                        tx,
+                        BackendVerb::FocusPane {
+                            session: o.session,
+                            window_id: String::new(),
+                            pane_id: o.pane,
+                        },
+                        true,
+                        None,
+                    );
+                }
             }
             InboxAction::DismissOutcome(id) => {
                 let (session, pane) = self
@@ -926,8 +1052,11 @@ impl App {
             InboxAction::InspectHook { pane_id } => {
                 self.open_hook_detail_modal(pane_id, client, tx);
             }
-            InboxAction::Back => self.switch_view(InitialView::Spaces, client, tx),
-            InboxAction::Refresh => spawn_load_outcomes(client, tx),
+            InboxAction::Back => self.go_back(client, tx),
+            InboxAction::Refresh => {
+                spawn_load_spaces(client, tx);
+                spawn_load_outcomes(client, tx);
+            }
         }
     }
 
@@ -939,13 +1068,33 @@ impl App {
     ) {
         match action {
             ConversationsAction::None => {}
-            ConversationsAction::OpenConversation(conversation) => {
+            ConversationsAction::OpenConversation {
+                entry,
+                force_new_tab,
+            } => {
                 spawn_exec_verb(
                     client,
                     tx,
                     BackendVerb::OpenConversation {
-                        conversation,
-                        force_new_tab: false,
+                        conversation: entry,
+                        force_new_tab,
+                    },
+                    true,
+                    None,
+                );
+            }
+            ConversationsAction::FocusLivePane {
+                session,
+                window_id,
+                pane_id,
+            } => {
+                spawn_exec_verb(
+                    client,
+                    tx,
+                    BackendVerb::FocusPane {
+                        session,
+                        window_id,
+                        pane_id,
                     },
                     true,
                     None,
@@ -955,6 +1104,7 @@ impl App {
                 query,
                 agent,
                 scope,
+                include_archived,
             } => {
                 self.conversations.searching = true;
                 let c = Arc::clone(client);
@@ -964,7 +1114,7 @@ impl App {
                         query,
                         agent: agent.unwrap_or_default(),
                         scope: scope.as_str().to_owned(),
-                        include_archived: false,
+                        include_archived,
                         limit: 100,
                         ..Default::default()
                     };
@@ -980,13 +1130,14 @@ impl App {
             }
             ConversationsAction::Reindex { force } => {
                 self.conversations.reindexing = true;
+                let include_archived = self.conversations.include_archived;
                 let c = Arc::clone(client);
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     match c.reindex_conversations(force).await {
                         Ok(res) => {
                             let _ = tx.send(AppMessage::ReindexFinished(res));
-                            if let Ok(loaded) = c.load_conversations(true, false).await {
+                            if let Ok(loaded) = c.load_conversations(true, include_archived).await {
                                 let _ = tx.send(AppMessage::ConversationsLoaded {
                                     entries: loaded.snapshot.conversations,
                                     indexed_messages: loaded.snapshot.indexed_messages,
@@ -1000,11 +1151,11 @@ impl App {
                     }
                 });
             }
-            ConversationsAction::Refresh => {
+            ConversationsAction::Refresh { include_archived } => {
                 self.conversations.loading = true;
-                spawn_load_conversations(client, tx, true);
+                spawn_load_conversations(client, tx, true, include_archived);
             }
-            ConversationsAction::Back => self.switch_view(InitialView::Spaces, client, tx),
+            ConversationsAction::Back => self.go_back(client, tx),
         }
     }
 
@@ -1023,7 +1174,7 @@ impl App {
                 self.shared.loading = true;
                 spawn_load_shared(client, tx, self.shared_dir.clone());
             }
-            SharedAction::Back => self.switch_view(InitialView::Spaces, client, tx),
+            SharedAction::Back => self.go_back(client, tx),
         }
     }
 
@@ -1044,8 +1195,9 @@ impl App {
                 };
                 spawn_exec_verb(client, tx, verb, true, None);
             }
-            WorktreesAction::CreateWorktree => {
-                let (_, cwd) = self.current_session_and_cwd();
+            WorktreesAction::CreateWorktree { dir } => {
+                let (_, fallback_cwd) = self.current_session_and_cwd();
+                let cwd = dir.filter(|d| !d.trim().is_empty()).unwrap_or(fallback_cwd);
                 self.modal = Some(ModalState::NewSpace {
                     name: String::new(),
                     cwd,
@@ -1079,7 +1231,7 @@ impl App {
                 tokio::spawn(async move {
                     match c
                         .exec_verb(BackendVerb::PruneWorktrees {
-                            spaces,
+                            spaces: spaces.clone(),
                             remove_orphaned_merged,
                         })
                         .await
@@ -1091,11 +1243,7 @@ impl App {
                                 refresh_worktrees: true,
                                 toast: Some(summary),
                             });
-                            if let Ok(ctx) = c.inspect_worktree_context(cwd).await
-                                && let Some(context) = ctx.context
-                            {
-                                let _ = tx.send(AppMessage::WorktreeContextLoaded(context));
-                            }
+                            load_all_worktrees_inner(&c, &tx, spaces, cwd).await;
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -1107,9 +1255,9 @@ impl App {
             WorktreesAction::Refresh => {
                 self.worktrees.loading = true;
                 let (_, cwd) = self.current_session_and_cwd();
-                spawn_load_worktree_context(client, tx, cwd);
+                spawn_load_all_worktrees(client, tx, self.spaces.spaces.clone(), cwd);
             }
-            WorktreesAction::Back => self.switch_view(InitialView::Spaces, client, tx),
+            WorktreesAction::Back => self.go_back(client, tx),
         }
     }
 
@@ -1141,7 +1289,7 @@ impl App {
                 self.agents.loading = true;
                 spawn_load_harnesses(client, tx);
             }
-            AgentsAction::Back => self.switch_view(InitialView::Spaces, client, tx),
+            AgentsAction::Back => self.go_back(client, tx),
         }
     }
 
@@ -1161,7 +1309,7 @@ impl App {
                 self.usage.loading_limits = true;
                 spawn_load_limits(client, tx, force);
             }
-            UsageAction::Back => self.switch_view(InitialView::Spaces, client, tx),
+            UsageAction::Back => self.go_back(client, tx),
         }
     }
 
@@ -1329,6 +1477,7 @@ impl App {
                 self.modal = None;
                 let c = Arc::clone(client);
                 let tx = tx.clone();
+                let spaces = self.spaces.spaces.clone();
                 let (_, cwd) = self.current_session_and_cwd();
                 tokio::spawn(async move {
                     match c
@@ -1347,11 +1496,7 @@ impl App {
                                 refresh_worktrees: true,
                                 toast: Some("Removed worktree".to_owned()),
                             });
-                            if let Ok(ctx) = c.inspect_worktree_context(cwd).await
-                                && let Some(context) = ctx.context
-                            {
-                                let _ = tx.send(AppMessage::WorktreeContextLoaded(context));
-                            }
+                            load_all_worktrees_inner(&c, &tx, spaces, cwd).await;
                         }
                         Err(e) => {
                             let _ = tx.send(AppMessage::Error(e.to_string()));
@@ -1465,11 +1610,12 @@ fn spawn_load_conversations(
     client: &Arc<TuiRpcClient>,
     tx: &mpsc::UnboundedSender<AppMessage>,
     refresh: bool,
+    include_archived: bool,
 ) {
     let c = Arc::clone(client);
     let tx = tx.clone();
     tokio::spawn(async move {
-        match c.load_conversations(refresh, false).await {
+        match c.load_conversations(refresh, include_archived).await {
             Ok(res) => {
                 let _ = tx.send(AppMessage::ConversationsLoaded {
                     entries: res.snapshot.conversations,
@@ -1484,25 +1630,147 @@ fn spawn_load_conversations(
     });
 }
 
-fn spawn_load_worktree_context(
+fn spawn_load_all_worktrees(
     client: &Arc<TuiRpcClient>,
     tx: &mpsc::UnboundedSender<AppMessage>,
-    dir: String,
+    spaces: Vec<Space>,
+    fallback_cwd: String,
 ) {
     let c = Arc::clone(client);
     let tx = tx.clone();
     tokio::spawn(async move {
-        match c.inspect_worktree_context(dir).await {
-            Ok(res) => {
-                if let Some(context) = res.context {
-                    let _ = tx.send(AppMessage::WorktreeContextLoaded(context));
-                }
+        load_all_worktrees_inner(&c, &tx, spaces, fallback_cwd).await;
+    });
+}
+
+async fn load_all_worktrees_inner(
+    client: &TuiRpcClient,
+    tx: &mpsc::UnboundedSender<AppMessage>,
+    mut spaces: Vec<Space>,
+    fallback_cwd: String,
+) {
+    if spaces.is_empty()
+        && let Ok(res) = client.load_spaces().await
+    {
+        spaces = res.spaces;
+        let exited = client
+            .load_exited()
+            .await
+            .map(|r| r.exited)
+            .unwrap_or_default();
+        let _ = tx.send(AppMessage::SpacesLoaded {
+            spaces: spaces.clone(),
+            exited,
+        });
+    }
+
+    // Gather unique candidate repo roots / CWDs from all spaces, panes, and fallback cwd.
+    let mut dirs: Vec<String> = Vec::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut push_dir = |d: &str| {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() && seen_dirs.insert(trimmed.to_owned()) {
+            dirs.push(trimmed.to_owned());
+        }
+    };
+    push_dir(&fallback_cwd);
+    for sp in &spaces {
+        if let Some(g) = &sp.git {
+            push_dir(&g.main_repo_root);
+            push_dir(&g.repo_root);
+        }
+        push_dir(&sp.worktree_path);
+        push_dir(&sp.cwd);
+        for w in &sp.windows {
+            push_dir(&w.worktree_path);
+        }
+        for p in &sp.panes {
+            if let Some(g) = &p.git {
+                push_dir(&g.main_repo_root);
+                push_dir(&g.repo_root);
             }
-            Err(e) => {
-                let _ = tx.send(AppMessage::Error(e.to_string()));
+            push_dir(&p.cwd);
+        }
+    }
+
+    let mut by_path: BTreeMap<String, WorktreeEntry> = BTreeMap::new();
+    for dir in dirs {
+        if let Ok(res) = client.load_worktrees(Some(dir)).await {
+            for wt in res.worktrees {
+                let key = wt.path.trim().to_owned();
+                if key.is_empty() {
+                    continue;
+                }
+                by_path.entry(key).or_insert(wt);
             }
         }
-    });
+    }
+
+    // Fallback to inspect_worktree_context if worktree.list returned nothing.
+    if by_path.is_empty()
+        && !fallback_cwd.trim().is_empty()
+        && let Ok(res) = client.inspect_worktree_context(fallback_cwd).await
+        && let Some(ctx) = res.context
+    {
+        let _ = tx.send(AppMessage::WorktreeContextLoaded(ctx));
+        return;
+    }
+
+    // Enrich worktrees with live open_spaces / open_window_count / is_current from spaces.
+    for wt in by_path.values_mut() {
+        let wt_path = wt.path.trim_end_matches('/');
+        let mut open_spaces: Vec<String> = Vec::new();
+        let mut open_windows: HashSet<String> = HashSet::new();
+        for sp in &spaces {
+            let mut sp_uses = sp.cwd.trim_end_matches('/') == wt_path
+                || sp.worktree_path.trim_end_matches('/') == wt_path
+                || sp
+                    .git
+                    .as_ref()
+                    .is_some_and(|g| g.repo_root.trim_end_matches('/') == wt_path);
+            for w in &sp.windows {
+                if w.worktree_path.trim_end_matches('/') == wt_path {
+                    sp_uses = true;
+                    open_windows.insert(w.id.clone());
+                }
+            }
+            for p in &sp.panes {
+                if p.cwd.trim_end_matches('/') == wt_path
+                    || p.git
+                        .as_ref()
+                        .is_some_and(|g| g.repo_root.trim_end_matches('/') == wt_path)
+                {
+                    sp_uses = true;
+                    if !p.window_id.is_empty() {
+                        open_windows.insert(p.window_id.clone());
+                    }
+                    if wt.git.is_none() && p.git.is_some() {
+                        wt.git = p.git.clone();
+                    }
+                }
+            }
+            if sp_uses {
+                if sp.is_current {
+                    wt.is_current = true;
+                }
+                if wt.git.is_none() && sp.git.is_some() {
+                    wt.git = sp.git.clone();
+                }
+                if !open_spaces.contains(&sp.name) {
+                    open_spaces.push(sp.name.clone());
+                }
+            }
+        }
+        if !open_spaces.is_empty() {
+            wt.open_spaces = open_spaces;
+        }
+        if !open_windows.is_empty() {
+            wt.open_window_count = open_windows.len() as u32;
+            wt.open_window_ids = open_windows.into_iter().collect();
+        }
+    }
+
+    let _ = tx.send(AppMessage::WorktreesLoaded(by_path.into_values().collect()));
 }
 
 fn spawn_load_telemetry(
@@ -1694,7 +1962,10 @@ pub async fn run(opts: LaunchOptions) -> Result<()> {
                             spawn_load_telemetry(&client, &msg_tx, false);
                         }
                     }
-                    InitialView::Inbox => spawn_load_outcomes(&client, &msg_tx),
+                    InitialView::Inbox => {
+                        spawn_load_spaces(&client, &msg_tx);
+                        spawn_load_outcomes(&client, &msg_tx);
+                    }
                     _ => {}
                 }
             }
@@ -1732,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    fn app_renders_every_view_on_test_backend() {
+    fn app_renders_every_view_on_test_backend_with_nav_bar() {
         for view in InitialView::ALL {
             let opts = LaunchOptions {
                 initial_view: view,
@@ -1752,6 +2023,12 @@ mod tests {
             let backend = TestBackend::new(100, 30);
             let mut terminal = Terminal::new(backend).expect("terminal");
             terminal.draw(|frame| app.render(frame)).expect("draw");
+            let buf = terminal.backend().buffer();
+            let row0: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(
+                row0.contains("F1 Spaces"),
+                "view {view:?} should render the F1..F8 nav bar on row 0: {row0}"
+            );
         }
     }
 

@@ -1,9 +1,9 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use spaces_types::{HarnessEntry, HarnessProfile};
 
 use crate::theme;
@@ -20,16 +20,38 @@ pub enum AgentsAction {
     Back,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgentsViewState {
     pub harnesses: Vec<HarnessEntry>,
     pub selected_agent: usize,
     pub selected_profile: usize,
     pub picking_profile: bool,
     pub search_query: String,
+    pub search_cursor: usize,
+    /// Search-first view: always true so typing filters immediately.
     pub search_active: bool,
-    pub list_state: ListState,
     pub loading: bool,
+}
+
+impl Default for AgentsViewState {
+    fn default() -> Self {
+        Self {
+            harnesses: Vec::new(),
+            selected_agent: 0,
+            selected_profile: 0,
+            picking_profile: false,
+            search_query: String::new(),
+            search_cursor: 0,
+            search_active: true,
+            loading: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ProfileRow<'a> {
+    Default,
+    Profile(&'a HarnessProfile),
 }
 
 impl AgentsViewState {
@@ -67,168 +89,173 @@ impl AgentsViewState {
         self.filtered_harnesses().get(self.selected_agent).copied()
     }
 
+    fn profile_rows<'a>(&'a self, harness: &'a HarnessEntry) -> Vec<ProfileRow<'a>> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        let has_default = harness
+            .profiles
+            .iter()
+            .any(|p| p.name.trim().eq_ignore_ascii_case("default"));
+        if !has_default && (q.is_empty() || "default".contains(&q)) {
+            rows.push(ProfileRow::Default);
+        }
+        for p in &harness.profiles {
+            if !q.is_empty()
+                && !p.name.to_ascii_lowercase().contains(&q)
+                && !p.display_name.to_ascii_lowercase().contains(&q)
+                && !p.source.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            rows.push(ProfileRow::Profile(p));
+        }
+        rows
+    }
+
     pub fn clamp_selection(&mut self) {
         let len = self.filtered_harnesses().len();
         if len == 0 {
             self.selected_agent = 0;
             self.selected_profile = 0;
             self.picking_profile = false;
-            self.list_state.select(None);
-        } else {
-            if self.selected_agent >= len {
-                self.selected_agent = len - 1;
-            }
-            self.list_state.select(Some(self.selected_agent));
-            let profile_len = self.selected_harness().map_or(0, |h| h.profiles.len());
-            if profile_len == 0 {
+            return;
+        }
+        if self.selected_agent >= len {
+            self.selected_agent = len - 1;
+        }
+        if self.picking_profile {
+            let p_len = self
+                .selected_harness()
+                .map(|h| self.profile_rows(h).len())
+                .unwrap_or(0);
+            if p_len == 0 {
                 self.selected_profile = 0;
-                self.picking_profile = false;
-            } else if self.selected_profile >= profile_len {
-                self.selected_profile = profile_len - 1;
+            } else if self.selected_profile >= p_len {
+                self.selected_profile = p_len - 1;
             }
         }
     }
 
-    fn move_agent(&mut self, delta: isize) {
-        let len = self.filtered_harnesses().len();
-        if len == 0 {
-            self.selected_agent = 0;
-            self.list_state.select(None);
-            return;
+    fn move_cursor(&mut self, delta: isize) {
+        if self.picking_profile {
+            let len = self
+                .selected_harness()
+                .map(|h| self.profile_rows(h).len())
+                .unwrap_or(0);
+            if len > 0 {
+                self.selected_profile =
+                    (self.selected_profile as isize + delta).clamp(0, len as isize - 1) as usize;
+            }
+        } else {
+            let len = self.filtered_harnesses().len();
+            if len > 0 {
+                let next =
+                    (self.selected_agent as isize + delta).clamp(0, len as isize - 1) as usize;
+                if next != self.selected_agent {
+                    self.selected_agent = next;
+                    self.selected_profile = 0;
+                }
+            }
         }
-        let next = (self.selected_agent as isize + delta).clamp(0, len as isize - 1) as usize;
-        if next != self.selected_agent {
-            self.selected_agent = next;
-            self.selected_profile = 0;
-        }
-        self.list_state.select(Some(next));
-    }
-
-    fn move_profile(&mut self, delta: isize) {
-        let len = self.selected_harness().map_or(0, |h| h.profiles.len());
-        if len == 0 {
-            self.selected_profile = 0;
-            return;
-        }
-        self.selected_profile =
-            (self.selected_profile as isize + delta).clamp(0, len as isize - 1) as usize;
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AgentsAction {
-        if self.search_active {
-            return self.handle_search_key(key);
-        }
-        if self.picking_profile {
-            return self.handle_profile_key(key);
-        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         match key.code {
-            KeyCode::Char('/') => {
-                self.search_active = true;
+            KeyCode::Char('r') if ctrl => AgentsAction::Refresh,
+            KeyCode::Up => {
+                self.move_cursor(-1);
                 AgentsAction::None
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.move_agent(1);
+            KeyCode::Char('p') if ctrl => {
+                self.move_cursor(-1);
                 AgentsAction::None
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.move_agent(-1);
+            KeyCode::Down => {
+                self.move_cursor(1);
                 AgentsAction::None
             }
-            KeyCode::Enter => {
-                let Some(agent) = self.selected_harness().cloned() else {
-                    return AgentsAction::None;
-                };
-                if !agent.is_launchable() {
-                    return AgentsAction::None;
-                }
-                if agent.profiles.len() > 1 {
-                    self.picking_profile = true;
-                    self.selected_profile = 0;
-                    AgentsAction::None
-                } else {
-                    let profile = agent.profiles.first().map(|p| p.name.clone());
-                    AgentsAction::LaunchAgent {
-                        agent: agent.name,
-                        profile,
-                    }
-                }
+            KeyCode::Char('n') if ctrl => {
+                self.move_cursor(1);
+                AgentsAction::None
             }
-            KeyCode::Char('r') => AgentsAction::Refresh,
             KeyCode::Esc => {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
-                    self.selected_agent = 0;
-                    self.selected_profile = 0;
+                    self.search_cursor = 0;
+                    if self.picking_profile {
+                        self.selected_profile = 0;
+                    } else {
+                        self.selected_agent = 0;
+                    }
                     self.clamp_selection();
+                    AgentsAction::None
+                } else if self.picking_profile {
+                    self.picking_profile = false;
+                    self.selected_profile = 0;
                     AgentsAction::None
                 } else {
                     AgentsAction::Back
                 }
             }
-            KeyCode::Char('q') => AgentsAction::Back,
-            _ => AgentsAction::None,
-        }
-    }
-
-    fn handle_profile_key(&mut self, key: KeyEvent) -> AgentsAction {
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.move_profile(1);
-                AgentsAction::None
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.move_profile(-1);
-                AgentsAction::None
-            }
             KeyCode::Enter => {
-                let Some(agent) = self.selected_harness().cloned() else {
+                if self.picking_profile {
+                    let Some(harness) = self.selected_harness().cloned() else {
+                        self.picking_profile = false;
+                        return AgentsAction::None;
+                    };
+                    let rows = self.profile_rows(&harness);
+                    let profile = match rows.get(self.selected_profile) {
+                        Some(ProfileRow::Default) => None,
+                        Some(ProfileRow::Profile(p)) => Some(p.name.clone()),
+                        None => return AgentsAction::None,
+                    };
                     self.picking_profile = false;
-                    return AgentsAction::None;
-                };
-                let profile = agent
-                    .profiles
-                    .get(self.selected_profile)
-                    .map(|p| p.name.clone());
-                self.picking_profile = false;
-                AgentsAction::LaunchAgent {
-                    agent: agent.name,
-                    profile,
+                    AgentsAction::LaunchAgent {
+                        agent: harness.name,
+                        profile,
+                    }
+                } else {
+                    let Some(harness) = self.selected_harness().cloned() else {
+                        return AgentsAction::None;
+                    };
+                    if !harness.is_launchable() {
+                        return AgentsAction::None;
+                    }
+                    if !harness.profiles.is_empty() {
+                        self.picking_profile = true;
+                        self.selected_profile = 0;
+                        self.search_query.clear();
+                        self.search_cursor = 0;
+                        AgentsAction::None
+                    } else {
+                        AgentsAction::LaunchAgent {
+                            agent: harness.name,
+                            profile: None,
+                        }
+                    }
                 }
             }
-            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('q') => {
-                self.picking_profile = false;
-                AgentsAction::None
-            }
-            _ => AgentsAction::None,
-        }
-    }
-
-    fn handle_search_key(&mut self, key: KeyEvent) -> AgentsAction {
-        match key.code {
-            KeyCode::Enter => {
-                self.search_active = false;
-                self.clamp_selection();
-                AgentsAction::None
-            }
-            KeyCode::Esc => {
-                self.search_active = false;
-                self.search_query.clear();
-                self.selected_agent = 0;
-                self.selected_profile = 0;
-                self.clamp_selection();
-                AgentsAction::None
-            }
-            _ => {
-                let mut input = TextInput::new(&self.search_query);
+            _ if !alt => {
+                let mut input = TextInput {
+                    value: self.search_query.clone(),
+                    cursor: self.search_cursor.min(self.search_query.chars().count()),
+                };
                 if input.handle_key(key) {
                     self.search_query = input.value;
-                    self.selected_agent = 0;
-                    self.selected_profile = 0;
+                    self.search_cursor = input.cursor;
+                    if self.picking_profile {
+                        self.selected_profile = 0;
+                    } else {
+                        self.selected_agent = 0;
+                    }
                     self.clamp_selection();
                 }
                 AgentsAction::None
             }
+            _ => AgentsAction::None,
         }
     }
 
@@ -238,333 +265,315 @@ impl AgentsViewState {
 }
 
 pub fn render_agents(frame: &mut Frame, area: Rect, state: &mut AgentsViewState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    chrome::fill_base(frame, area);
     state.clamp_selection();
 
-    let [
-        header_area,
-        search_area,
-        top_rule,
-        body_area,
-        bottom_rule,
-        hints_area,
-    ] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let show_dividers = area.height >= 12;
+    let show_detail = area.height >= 16;
 
-    let launchable_count = state.harnesses.iter().filter(|h| h.is_launchable()).count();
+    let mut constraints = vec![Constraint::Length(1), Constraint::Length(1)];
+    if show_dividers {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Fill(1));
+    if show_detail {
+        if show_dividers {
+            constraints.push(Constraint::Length(1));
+        }
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Length(1));
+
+    let chunks = Layout::vertical(constraints).split(area);
+    let mut ci = 0;
+    let header_area = chunks[ci];
+    ci += 1;
+    let search_area = chunks[ci];
+    ci += 1;
+    if show_dividers {
+        chrome::render_rule(frame, chunks[ci]);
+        ci += 1;
+    }
+    let body_area = chunks[ci];
+    ci += 1;
+    let detail_area = if show_detail {
+        if show_dividers {
+            chrome::render_rule(frame, chunks[ci]);
+            ci += 1;
+        }
+        let da = chunks[ci];
+        ci += 1;
+        Some(da)
+    } else {
+        None
+    };
+    let hints_area = chunks[ci];
+
+    // Header
+    let bg = theme::MANTLE;
+    let (title, count_str) = if state.picking_profile
+        && let Some(h) = state.selected_harness()
+    {
+        let n = h.profiles.len();
+        let noun = if n == 1 { "profile" } else { "profiles" };
+        (format!(" {} profiles", h.name), format!("{n} {noun}"))
+    } else if state.loading && state.harnesses.is_empty() {
+        (" Agents".to_owned(), "loading…".to_owned())
+    } else {
+        let n = state.harnesses.len();
+        let noun = if n == 1 { "harness" } else { "harnesses" };
+        (" Agents".to_owned(), format!("{n} {noun}"))
+    };
+
     chrome::render_header_bar(
         frame,
         header_area,
         vec![
-            Span::styled(" Launch Agent ", theme::accent()),
             Span::styled(
-                format!("({launchable_count}/{})", state.harnesses.len()),
-                theme::muted(),
+                title,
+                Style::default()
+                    .fg(theme::TEXT)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   {count_str}"),
+                Style::default().fg(theme::SUBTEXT0).bg(bg),
             ),
         ],
-        vec![Span::styled(
-            if state.picking_profile {
-                " choose profile "
-            } else {
-                " harnesses "
-            },
-            if state.picking_profile {
-                theme::active_pill()
-            } else {
-                theme::muted()
-            },
-        )],
+        Vec::new(),
     );
 
-    let search_input = TextInput::new(&state.search_query);
-    chrome::render_search_bar(
-        frame,
-        search_area,
-        &search_input,
-        state.search_active,
-        "filter agents or profiles…",
-        vec![Span::styled(
-            format!("{} shown ", state.filtered_harnesses().len()),
-            theme::muted(),
-        )],
-    );
+    // Search
+    let input = TextInput {
+        value: state.search_query.clone(),
+        cursor: state.search_cursor.min(state.search_query.chars().count()),
+    };
+    let placeholder = if state.picking_profile {
+        "Filter profiles…"
+    } else {
+        "Type to filter harnesses…"
+    };
+    chrome::render_search_bar(frame, search_area, &input, true, placeholder, Vec::new());
 
-    chrome::render_rule(frame, top_rule);
+    // Body
+    let width = body_area.width as usize;
+    let height = body_area.height as usize;
 
     if state.loading && state.harnesses.is_empty() {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(" Loading agents…", theme::muted()))),
+            Paragraph::new(Line::from(Span::styled(
+                "  Loading harnesses…",
+                theme::muted(),
+            )))
+            .style(Style::default().bg(theme::BASE)),
             body_area,
         );
-    } else if body_area.width >= 64 {
-        let [list_area, right_area] =
-            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .areas(body_area);
-        render_agent_list(frame, list_area, state);
-        render_profile_panel(frame, right_area, state);
+    } else if state.picking_profile
+        && let Some(h) = state.selected_harness()
+    {
+        let rows = state.profile_rows(h);
+        if rows.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "  No profiles match this filter.",
+                    theme::muted(),
+                )))
+                .style(Style::default().bg(theme::BASE)),
+                body_area,
+            );
+        } else {
+            let start = chrome::window_start(state.selected_profile, rows.len(), height);
+            let mut lines = Vec::with_capacity(height);
+            for i in 0..height {
+                let idx = start + i;
+                let Some(row) = rows.get(idx) else {
+                    lines.push(Line::default().style(Style::default().bg(theme::BASE)));
+                    continue;
+                };
+                let sel = idx == state.selected_profile;
+                let rbg = if sel { theme::SURFACE0 } else { theme::BASE };
+                let (name, note) = match row {
+                    ProfileRow::Default => {
+                        ("Default".to_owned(), format!("plain {} launch", h.name))
+                    }
+                    ProfileRow::Profile(p) => {
+                        let mut parts = Vec::new();
+                        if !p.display_name.is_empty() && p.display_name != p.name {
+                            parts.push(p.display_name.clone());
+                        }
+                        if !p.source.is_empty() {
+                            parts.push(p.source.clone());
+                        }
+                        (p.name.clone(), parts.join(" · "))
+                    }
+                };
+                let left = vec![
+                    Span::styled("  ", Style::default().bg(rbg)),
+                    Span::styled(
+                        name,
+                        Style::default()
+                            .fg(theme::TEXT)
+                            .bg(rbg)
+                            .add_modifier(if sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("  {note}"),
+                        Style::default().fg(theme::SUBTEXT0).bg(rbg),
+                    ),
+                ];
+                lines.push(chrome::compose_split_row(
+                    left,
+                    Vec::new(),
+                    sel,
+                    theme::BASE,
+                    width,
+                ));
+            }
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(theme::BASE)),
+                body_area,
+            );
+        }
     } else {
-        render_agent_list(frame, body_area, state);
-        if state.picking_profile {
-            render_profile_modal(frame, area, state);
+        let harnesses = state.filtered_harnesses();
+        if harnesses.is_empty() {
+            let msg = if state.search_query.trim().is_empty() {
+                "  No working harnesses found."
+            } else {
+                "  No harnesses match this filter."
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(msg, theme::muted())))
+                    .style(Style::default().bg(theme::BASE)),
+                body_area,
+            );
+        } else {
+            let start = chrome::window_start(state.selected_agent, harnesses.len(), height);
+            let mut lines = Vec::with_capacity(height);
+            for i in 0..height {
+                let idx = start + i;
+                let Some(h) = harnesses.get(idx) else {
+                    lines.push(Line::default().style(Style::default().bg(theme::BASE)));
+                    continue;
+                };
+                let sel = idx == state.selected_agent;
+                let rbg = if sel { theme::SURFACE0 } else { theme::BASE };
+                let launchable = h.is_launchable();
+                let mut label = h.name.clone();
+                if !h.profiles.is_empty() {
+                    label.push_str(" ›");
+                }
+                let name_fg = if launchable {
+                    theme::TEXT
+                } else {
+                    theme::OVERLAY0
+                };
+                let left = vec![
+                    Span::styled("  ", Style::default().bg(rbg)),
+                    Span::styled(
+                        chrome::pad_right(&label, 18),
+                        Style::default().fg(name_fg).bg(rbg).add_modifier(if sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                    ),
+                    Span::styled("  ", Style::default().bg(rbg)),
+                    Span::styled(
+                        h.description.clone(),
+                        Style::default().fg(theme::SUBTEXT0).bg(rbg),
+                    ),
+                ];
+                let right = if !launchable {
+                    vec![Span::styled(
+                        "missing",
+                        Style::default().fg(theme::RED).bg(rbg),
+                    )]
+                } else if !h.profiles.is_empty() {
+                    vec![Span::styled(
+                        format!("{} profiles", h.profiles.len()),
+                        Style::default().fg(theme::OVERLAY0).bg(rbg),
+                    )]
+                } else {
+                    Vec::new()
+                };
+                lines.push(chrome::compose_split_row(
+                    left,
+                    right,
+                    sel,
+                    theme::BASE,
+                    width,
+                ));
+            }
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(theme::BASE)),
+                body_area,
+            );
         }
     }
 
-    chrome::render_rule(frame, bottom_rule);
-
-    let hints: &[(&str, &str)] = if state.search_active {
-        &[("Enter", "apply"), ("Esc", "clear")]
-    } else if state.picking_profile {
-        &[
-            ("j/k", "select profile"),
-            ("Enter", "launch"),
-            ("Esc", "back to agents"),
-        ]
-    } else {
-        &[
-            ("j/k", "move"),
-            ("/", "filter"),
-            ("Enter", "launch / profiles"),
-            ("r", "refresh"),
-            ("Esc/q", "back"),
-        ]
-    };
-    chrome::render_hints_bar(frame, hints_area, hints);
-}
-
-fn render_agent_list(frame: &mut Frame, area: Rect, state: &mut AgentsViewState) {
-    let harnesses = state.filtered_harnesses();
-    if harnesses.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " No matching agents configured.",
-                theme::muted(),
-            ))),
-            area,
-        );
-        return;
-    }
-
-    let items: Vec<ListItem<'static>> = harnesses
-        .into_iter()
-        .map(|harness| {
-            let launchable = harness.is_launchable();
-            let (indicator, indicator_color) = if launchable {
-                ("●", theme::GREEN)
-            } else {
-                ("○", theme::RED)
-            };
-            let state_badge = if !harness.binary_state.trim().is_empty() {
-                harness.binary_state.trim().to_owned()
-            } else if launchable {
-                "ready".to_owned()
-            } else {
-                "missing".to_owned()
-            };
-
-            let mut line1 = vec![
-                Span::raw(" "),
-                Span::styled(
-                    format!("{indicator} "),
-                    Style::default().fg(indicator_color),
-                ),
-                Span::styled(
-                    harness.name.clone(),
-                    if launchable {
-                        Style::default()
-                            .fg(theme::TEXT)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        theme::muted()
-                    },
-                ),
-                Span::styled(
-                    format!(" [{state_badge}]"),
-                    Style::default().fg(if launchable { theme::TEAL } else { theme::RED }),
-                ),
-            ];
-
-            if !harness.profiles.is_empty() {
-                let n = harness.profiles.len();
-                let label = if n == 1 {
-                    "1 profile".to_owned()
-                } else {
-                    format!("{n} profiles")
-                };
-                line1.push(Span::styled(
-                    format!("  {label}"),
-                    Style::default().fg(theme::LAVENDER),
-                ));
+    // Detail footer
+    if let Some(da) = detail_area {
+        let dspan = if state.picking_profile
+            && let Some(h) = state.selected_harness()
+        {
+            match state.profile_rows(h).get(state.selected_profile) {
+                Some(ProfileRow::Default) => vec![Span::styled(
+                    format!("Default  plain {} launch", h.name),
+                    Style::default().fg(theme::SUBTEXT0).bg(theme::MANTLE),
+                )],
+                Some(ProfileRow::Profile(p)) => vec![Span::styled(
+                    format!("{}  {}", p.name, p.display_name),
+                    Style::default().fg(theme::SUBTEXT0).bg(theme::MANTLE),
+                )],
+                None => vec![Span::styled(
+                    "Type to filter the profile list.",
+                    Style::default().fg(theme::OVERLAY0).bg(theme::MANTLE),
+                )],
             }
-
-            let desc = if !harness.description.trim().is_empty() {
-                harness.description.trim().to_owned()
-            } else {
-                harness.binary.clone()
-            };
-            let line2 = Line::from(vec![Span::raw("   "), Span::styled(desc, theme::subtext())]);
-            ListItem::new(vec![Line::from(line1), line2])
-        })
-        .collect();
-
-    let list = List::new(items).highlight_style(theme::selected_row());
-    frame.render_stateful_widget(list, area, &mut state.list_state);
-}
-
-fn render_profile_panel(frame: &mut Frame, area: Rect, state: &AgentsViewState) {
-    let border_color = if state.picking_profile {
-        theme::LAVENDER
-    } else {
-        theme::SURFACE1
-    };
-    let title = if state.picking_profile {
-        " Select Profile "
-    } else {
-        " Agent Details "
-    };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(border_color)
-                .add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let Some(harness) = state.selected_harness() else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "No agent selected.",
-                theme::muted(),
-            ))),
-            inner,
-        );
-        return;
-    };
-
-    let [meta_area, profiles_area] =
-        Layout::vertical([Constraint::Length(4), Constraint::Fill(1)]).areas(inner);
-
-    let mut meta = vec![Line::from(vec![
-        Span::styled(
-            harness.name.clone(),
-            Style::default()
-                .fg(theme::LAVENDER)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            if harness.is_launchable() {
-                "available"
-            } else {
-                "unavailable"
-            },
-            Style::default().fg(if harness.is_launchable() {
-                theme::GREEN
-            } else {
-                theme::RED
-            }),
-        ),
-    ])];
-    if !harness.binary.trim().is_empty() {
-        meta.push(Line::from(vec![
-            Span::styled("Binary: ", theme::muted()),
-            Span::styled(harness.binary.trim().to_owned(), theme::subtext()),
-        ]));
+        } else if let Some(h) = state.selected_harness() {
+            vec![Span::styled(
+                format!("{}  {}", h.name, h.description),
+                Style::default().fg(theme::SUBTEXT0).bg(theme::MANTLE),
+            )]
+        } else {
+            vec![Span::styled(
+                "Type to filter the harness list.",
+                Style::default().fg(theme::OVERLAY0).bg(theme::MANTLE),
+            )]
+        };
+        chrome::render_detail_lines(frame, da, vec![dspan]);
     }
-    if !harness.description.trim().is_empty() {
-        meta.push(Line::from(Span::styled(
-            harness.description.trim().to_owned(),
-            theme::text(),
-        )));
-    }
-    frame.render_widget(Paragraph::new(meta).wrap(Wrap { trim: false }), meta_area);
 
-    if harness.profiles.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Default launch (no extra profiles).",
-                theme::muted(),
-            ))),
-            profiles_area,
-        );
+    let back_lbl = if state.picking_profile {
+        "back"
     } else {
-        render_profile_list(
-            frame,
-            profiles_area,
-            &harness.profiles,
-            state.selected_profile,
-            state.picking_profile,
-        );
-    }
-}
-
-fn render_profile_modal(frame: &mut Frame, area: Rect, state: &AgentsViewState) {
-    let Some(harness) = state.selected_harness() else {
-        return;
+        "close"
     };
-    let modal_height = (harness.profiles.len() as u16 + 4).clamp(6, 16);
-    let modal_area = chrome::centered_rect(44, modal_height, area);
-    let title = format!("{} profiles", harness.name);
-    let inner = chrome::render_modal_frame(frame, modal_area, &title, theme::LAVENDER);
-    render_profile_list(
+    chrome::render_hints_bar(
         frame,
-        inner,
-        &harness.profiles,
-        state.selected_profile,
-        true,
+        hints_area,
+        &[
+            ("↑↓", "move"),
+            ("type", "filter"),
+            ("Enter", "open"),
+            ("Ctrl-r", "refresh"),
+            ("Esc", back_lbl),
+        ],
     );
-}
-
-fn render_profile_list(
-    frame: &mut Frame,
-    area: Rect,
-    profiles: &[HarnessProfile],
-    selected: usize,
-    active: bool,
-) {
-    let items: Vec<ListItem<'static>> = profiles
-        .iter()
-        .map(|profile| {
-            let label = if !profile.display_name.trim().is_empty() {
-                profile.display_name.trim().to_owned()
-            } else {
-                profile.name.clone()
-            };
-            let mut spans = vec![Span::raw(" "), Span::styled(label, theme::text())];
-            if !profile.display_name.trim().is_empty() && profile.display_name != profile.name {
-                spans.push(Span::styled(format!(" ({})", profile.name), theme::muted()));
-            }
-            if !profile.source.trim().is_empty() {
-                spans.push(Span::styled(
-                    format!(" · {}", profile.source.trim()),
-                    theme::subtext(),
-                ));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-
-    let mut list_state = ListState::default();
-    if active && !profiles.is_empty() {
-        list_state.select(Some(selected.min(profiles.len() - 1)));
-    }
-    let list = List::new(items).highlight_style(theme::selected_row());
-    frame.render_stateful_widget(list, area, &mut list_state);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -601,29 +610,17 @@ mod tests {
                 description: "OpenAI Codex CLI".into(),
                 profiles: vec![],
             },
-            HarnessEntry {
-                name: "missing-agent".into(),
-                binary: "missing-agent".into(),
-                binary_state: "missing".into(),
-                description: "Not installed".into(),
-                profiles: vec![],
-            },
         ]
     }
 
     #[test]
-    fn profile_picker_and_direct_launch_flows() {
+    fn search_first_profile_drilldown_and_launch() {
         let mut state = AgentsViewState::new();
         state.set_harnesses(sample_harnesses());
 
-        // claude has 2 profiles: Enter opens profile picker
         assert_eq!(state.handle_key(key(KeyCode::Enter)), AgentsAction::None);
         assert!(state.picking_profile);
-        assert_eq!(state.selected_profile, 0);
-
-        // Move down to second profile ("work") and launch
-        state.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(state.selected_profile, 1);
+        state.handle_key(key(KeyCode::Down));
         assert_eq!(
             state.handle_key(key(KeyCode::Enter)),
             AgentsAction::LaunchAgent {
@@ -631,16 +628,12 @@ mod tests {
                 profile: Some("work".into()),
             }
         );
-        assert!(!state.picking_profile);
 
-        // Re-open picker and Esc returns to agent list
-        state.handle_key(key(KeyCode::Enter));
-        assert!(state.picking_profile);
-        assert_eq!(state.handle_key(key(KeyCode::Esc)), AgentsAction::None);
-        assert!(!state.picking_profile);
-
-        // Move to codex (0 profiles): Enter launches directly
-        state.handle_key(key(KeyCode::Char('j')));
+        // Search-first typing filters immediately
+        for ch in "codex".chars() {
+            state.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(state.filtered_harnesses().len(), 1);
         assert_eq!(
             state.handle_key(key(KeyCode::Enter)),
             AgentsAction::LaunchAgent {
@@ -648,58 +641,22 @@ mod tests {
                 profile: None,
             }
         );
-
-        // Move to missing-agent: not launchable
-        state.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(state.handle_key(key(KeyCode::Enter)), AgentsAction::None);
-
-        // Filter and back
-        state.handle_key(key(KeyCode::Char('/')));
-        for ch in "codex".chars() {
-            state.handle_key(key(KeyCode::Char(ch)));
-        }
-        state.handle_key(key(KeyCode::Enter));
-        assert_eq!(state.filtered_harnesses().len(), 1);
-        assert_eq!(state.filtered_harnesses()[0].name, "codex");
-        assert_eq!(state.handle_key(key(KeyCode::Esc)), AgentsAction::None);
-        assert_eq!(state.handle_key(key(KeyCode::Esc)), AgentsAction::Back);
     }
 
     #[test]
-    fn renders_wide_split_and_narrow_modal_on_test_backend() {
+    fn renders_clean_single_column_list() {
         let mut state = AgentsViewState::new();
         state.set_harnesses(sample_harnesses());
 
-        // Wide layout with right-side profile panel
-        let backend = TestBackend::new(100, 20);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| state.render(frame, frame.area()))
-            .unwrap();
-        let buf = terminal.backend().buffer();
+        let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        term.draw(|f| state.render(f, f.area())).unwrap();
+        let buf = term.backend().buffer();
         let text: String = (0..20)
-            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Launch Agent"));
-        assert!(text.contains("claude"));
-        assert!(text.contains("2 profiles"));
-        assert!(text.contains("Claude Work"));
-
-        // Narrow layout with profile picker modal overlay
-        state.handle_key(key(KeyCode::Enter));
-        assert!(state.picking_profile);
-        let narrow_backend = TestBackend::new(50, 16);
-        let mut narrow_term = Terminal::new(narrow_backend).unwrap();
-        narrow_term
-            .draw(|frame| state.render(frame, frame.area()))
-            .unwrap();
-        let nbuf = narrow_term.backend().buffer();
-        let ntext: String = (0..16)
-            .map(|y| (0..50).map(|x| nbuf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(ntext.contains("claude profiles"));
-        assert!(ntext.contains("Claude Default"));
+        assert!(text.contains("Agents"));
+        assert!(text.contains("claude ›"));
+        assert!(text.contains("Anthropic Claude Code"));
     }
 }

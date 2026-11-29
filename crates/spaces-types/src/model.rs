@@ -758,6 +758,36 @@ pub struct Pane {
     pub pid: u32,
 }
 
+impl Pane {
+    /// Reports whether this pane is running a coding agent harness (mirrors Go `Pane.IsAgent`).
+    pub fn is_agent(&self) -> bool {
+        if self.kind.eq_ignore_ascii_case("agent")
+            || self.hook.is_some()
+            || !self.resume_session.trim().is_empty()
+        {
+            return true;
+        }
+        matches!(
+            self.app.trim().to_ascii_lowercase().as_str(),
+            "claude"
+                | "codex"
+                | "opencode"
+                | "amp"
+                | "gemini"
+                | "aider"
+                | "goose"
+                | "pi"
+                | "antigravity"
+                | "copilot"
+                | "droid"
+                | "cline"
+                | "cursor"
+                | "kilo"
+                | "kimi"
+        )
+    }
+}
+
 /// One workspace session containing windows and panes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
