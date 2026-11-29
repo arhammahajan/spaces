@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 
-export const SCHEMA_VERSION = "v4" as const;
+export const SCHEMA_VERSION = "v5" as const;
 
 interface Migration {
   readonly version: string;
@@ -362,6 +362,38 @@ const V4_STATEMENTS: readonly string[] = [
   );`,
 ];
 
+const V5_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS conversation_imports (
+    agent TEXT NOT NULL,
+    id TEXT NOT NULL,
+    app TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    title TEXT NOT NULL,
+    preview TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    message_count INTEGER NOT NULL,
+    archived INTEGER NOT NULL,
+    source_path TEXT NOT NULL,
+    resume_target TEXT NOT NULL,
+    PRIMARY KEY (agent, id)
+  );`,
+  `CREATE TABLE IF NOT EXISTS conversation_import_messages (
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    truncated INTEGER NOT NULL,
+    PRIMARY KEY (agent, session_id, seq),
+    FOREIGN KEY (agent, session_id) REFERENCES conversation_imports(agent, id)
+  );`,
+];
+
 const MIGRATIONS: readonly Migration[] = [
   {
     version: "v1",
@@ -378,6 +410,10 @@ const MIGRATIONS: readonly Migration[] = [
   {
     version: "v4",
     statements: V4_STATEMENTS,
+  },
+  {
+    version: "v5",
+    statements: V5_STATEMENTS,
   },
 ];
 

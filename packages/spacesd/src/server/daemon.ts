@@ -241,6 +241,7 @@ interface ConnectionState {
   clientKind?: RpcClientKind;
   clientId?: string;
   buffer: string;
+  pendingWrites: Buffer[];
   subscriptions: Set<string>;
   attachedPtys: Set<PtyId>;
 }
@@ -714,6 +715,7 @@ export class SpacesDaemon {
             id: `conn_${randomUUID()}`,
             authenticated: false,
             buffer: "",
+            pendingWrites: [],
             subscriptions: new Set(),
             attachedPtys: new Set(),
           };
@@ -722,6 +724,9 @@ export class SpacesDaemon {
         },
         data(socket, chunk) {
           daemon.onSocketData(socket, chunk);
+        },
+        drain(socket) {
+          daemon.flushWrites(socket);
         },
         close(socket) {
           daemon.onSocketClose(socket);
@@ -2285,10 +2290,31 @@ export class SpacesDaemon {
   }
 
   private writeJsonLine(socket: Socket<ConnectionState>, payload: unknown): void {
+    const pending = this.connections.get(socket)?.pendingWrites;
+    if (!pending) return;
+    pending.push(Buffer.from(`${JSON.stringify(payload)}\n`));
+    if (pending.length === 1) this.flushWrites(socket);
+  }
+
+  private flushWrites(socket: Socket<ConnectionState>): void {
+    const pending = this.connections.get(socket)?.pendingWrites;
+    if (!pending) return;
     try {
-      socket.write(`${JSON.stringify(payload)}\n`);
+      for (let frame = pending[0]; frame; frame = pending[0]) {
+        const written = socket.write(frame);
+        if (written < 0) {
+          pending.length = 0;
+          return;
+        }
+        if (written < frame.length) {
+          pending[0] = frame.subarray(written);
+          return;
+        }
+        pending.shift();
+      }
     } catch {
       // Socket closed concurrently.
+      pending.length = 0;
     }
   }
 }

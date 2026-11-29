@@ -83,7 +83,7 @@ describe("schema & openSpacesDatabase", () => {
       const migrations = db
         .query<{ version: string }, []>("SELECT version FROM schema_migrations")
         .all();
-      expect(migrations.map((m) => m.version)).toEqual(["v1", "v2", "v3", SCHEMA_VERSION]);
+      expect(migrations.map((m) => m.version)).toEqual(["v1", "v2", "v3", "v4", SCHEMA_VERSION]);
 
       const tables = db
         .query<{ name: string }, []>(
@@ -116,6 +116,8 @@ describe("schema & openSpacesDatabase", () => {
         "conversation_sources",
         "conversation_messages",
         "conversation_fts",
+        "conversation_imports",
+        "conversation_import_messages",
       ]) {
         expect(tables).toContain(expectedTable);
       }
@@ -135,7 +137,7 @@ describe("schema & openSpacesDatabase", () => {
     const migrations = store.db
       .query<{ version: string }, []>("SELECT version FROM schema_migrations")
       .all();
-    expect(migrations).toHaveLength(4);
+    expect(migrations).toHaveLength(5);
     store.close(true);
   });
 

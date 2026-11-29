@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
   PROTOCOL_VERSION,
   RPC_METHODS,
+  type BackendConversationsListResult,
+  type ConversationEntry,
   type DaemonStatusResult,
   type EventPushNotification,
   type EventSubscribeResult,
@@ -156,6 +158,44 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
     const endpoint = daemon.start();
     return { dir, daemon, endpoint };
   }
+
+  test("returns a complete conversation list when a socket write fills its buffer", async () => {
+    const { dir } = createTempDaemon();
+    const conversations: ConversationEntry[] = Array.from({ length: 1500 }, (_, i) => ({
+      agent: "claude",
+      id: `session-${i}`,
+      app: "Claude",
+      profile: "",
+      title: `Title ${i}`,
+      preview: "Transcript preview ".repeat(20),
+      cwd: "/repo",
+      branch: "",
+      model: "",
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      message_count: 1,
+      archived: false,
+      source_path: "",
+      resume_target: "",
+      space: "",
+      last_outcome: "",
+      last_opened_ms: 0,
+      launch_cmd: [],
+    }));
+    writeFileSync(path.join(dir, "conversations-cache.json"), JSON.stringify({
+      version: 3,
+      synced_ms: 2,
+      indexed_messages: 0,
+      conversations,
+    }));
+
+    const client = new SpacesRpcClient({ spacesDir: dir, timeoutMs: 2000 });
+    const result = await client.call<BackendConversationsListResult>(
+      RPC_METHODS.BACKEND_CONVERSATIONS_LIST,
+    );
+    expect(result.snapshot.conversations).toHaveLength(conversations.length);
+    expect(result.snapshot.conversations).toContainEqual(conversations[1499]);
+  });
 
   test("enforces 0600 permissions, auth gate, and full thread/lease/turn/mailbox/event flow", async () => {
     const { dir, endpoint } = createTempDaemon();

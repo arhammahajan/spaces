@@ -7,6 +7,7 @@ use clap::Args;
 use serde::Deserialize;
 use spaces_types::rpc::rpc_methods;
 use spaces_types::{HookEmitParams, HookRecordOutcomeParams, TimestampMs};
+use tokio::process::Command;
 
 use crate::endpoint::{load_endpoint, resolve_spaces_dir};
 use crate::rpc::RpcClient;
@@ -110,11 +111,16 @@ pub async fn run_with_client(
         } else {
             now_ms()
         };
+        let session = if parsed.session.is_empty() {
+            tmux_session(&pane).await.unwrap_or_default()
+        } else {
+            parsed.session
+        };
         let _: serde_json::Value = client
             .call(
                 rpc_methods::HOOK_RECORD_OUTCOME,
                 HookRecordOutcomeParams {
-                    session: parsed.session,
+                    session,
                     pane,
                     agent,
                     app,
@@ -196,6 +202,7 @@ pub async fn run_with_client(
             HookEmitParams {
                 agent,
                 event: Some(event),
+                session: tmux_session(&pane).await,
                 pane: if pane.is_empty() { None } else { Some(pane) },
                 cwd: std::env::current_dir()
                     .ok()
@@ -207,6 +214,22 @@ pub async fn run_with_client(
         .await?;
 
     Ok(())
+}
+
+async fn tmux_session(pane: &str) -> Option<String> {
+    if pane.is_empty() {
+        return None;
+    }
+
+    let tmux = std::env::var_os("TMUX_BIN").unwrap_or_else(|| "tmux".into());
+    let output = Command::new(tmux)
+        .args(["display-message", "-p", "-t", pane, "#{session_name}"])
+        .output()
+        .await
+        .ok()?;
+    let session = String::from_utf8(output.stdout).ok()?;
+    let session = session.trim();
+    (output.status.success() && !session.is_empty()).then(|| session.to_owned())
 }
 
 #[cfg(test)]

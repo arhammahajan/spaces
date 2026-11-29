@@ -667,7 +667,7 @@ export class ConversationService {
           : 0;
         return {
           ok: true,
-          conversations: filterArchivedEntries(merged, includeArchived),
+          conversations: this.listWithImports(merged, includeArchived),
           synced_ms: this.cachedSyncedMs,
           indexed_messages: indexedMessages,
           pending_sources: pendingSources,
@@ -689,7 +689,7 @@ export class ConversationService {
           : 0;
         return {
           ok: true,
-          conversations: filterArchivedEntries(merged, includeArchived),
+          conversations: this.listWithImports(merged, includeArchived),
           synced_ms: diskSnap.synced_ms,
           indexed_messages: indexedMessages,
           pending_sources: pendingSources,
@@ -726,7 +726,7 @@ export class ConversationService {
 
     return {
       ok: true,
-      conversations: filterArchivedEntries(entries, includeArchived),
+      conversations: this.listWithImports(entries, includeArchived),
       synced_ms: syncedMs,
       indexed_messages: indexedMessages,
       pending_sources: pendingSources,
@@ -830,7 +830,7 @@ export class ConversationService {
       this.mergeFreshIntoCache(fresh, staleAgents, nowMs);
     }
 
-    const entries = this.cachedEntries;
+    const entries = this.listWithImports(this.cachedEntries, true);
     const byAgentSession = new Map<string, string>();
     const bySessionOnly = new Map<string, string>();
     for (const entry of entries) {
@@ -1253,6 +1253,18 @@ export class ConversationService {
       map.set(overlayKey(canon, sid), ov);
     }
     return map;
+  }
+
+  private listWithImports(
+    entries: ConversationEntry[],
+    includeArchived: boolean,
+  ): ConversationEntry[] {
+    const imports = this.indexStore?.listImports() ?? [];
+    if (imports.length === 0) return filterArchivedEntries(entries, includeArchived);
+
+    const liveKeys = new Set(entries.map((entry) => conversationKey(entry.agent, entry.id)));
+    const importedOnly = imports.filter((entry) => !liveKeys.has(conversationKey(entry.agent, entry.id)));
+    return filterArchivedEntries(this.applyOverlays([...entries, ...importedOnly]), includeArchived);
   }
 
   private applyOverlays(entries: ConversationEntry[]): ConversationEntry[] {

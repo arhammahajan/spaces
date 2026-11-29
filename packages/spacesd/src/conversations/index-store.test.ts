@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
@@ -6,6 +7,7 @@ import type { ConversationEntry } from "@spaces/types";
 import { HarnessPluginRegistry } from "../plugins/registry";
 import type { HarnessPlugin, ParsedLogMessage } from "../plugins/types";
 import { SpacesStore } from "../store/db";
+import { importHarnessConversations } from "./import-harness-db";
 import {
   buildFts5Query,
   computeConversationFingerprint,
@@ -91,6 +93,59 @@ describe("ConversationIndexStore (SQLite FTS5)", () => {
     stores.push(store);
     return { dir, store, index: new ConversationIndexStore(store) };
   }
+
+  test("imported history stays searchable after refreshing the live index", async () => {
+    const { dir, store } = createTempStore();
+    const legacy = new Database(":memory:");
+    try {
+      legacy.run(`
+        CREATE TABLE conversations (
+          row_id INTEGER PRIMARY KEY, agent TEXT, id TEXT, app TEXT, profile TEXT,
+          title TEXT, preview TEXT, cwd TEXT, branch TEXT, model TEXT, created_at_ms INTEGER,
+          updated_at_ms INTEGER, message_count INTEGER, archived INTEGER, source_path TEXT,
+          resume_target TEXT
+        );
+        CREATE TABLE messages (
+          conv_row_id INTEGER, seq INTEGER, role TEXT, ts_ms INTEGER, text TEXT, truncated INTEGER
+        );
+        CREATE TABLE overlay (
+          agent TEXT, session_id TEXT, space TEXT, last_opened_ms INTEGER, last_outcome TEXT,
+          profile TEXT, cwd TEXT, title TEXT, updated_at_ms INTEGER, model TEXT
+        );
+        INSERT INTO conversations VALUES
+          (1, 'claude-code', 'sess-1', 'Claude', '', 'Old title', '', '/repo', '', '', 1, 2, 1, 0, '', 'sess-1'),
+          (2, 'claude', 'legacy-only', 'Claude', '', 'Recovered title', '', '/repo', '', '', 1, 2, 1, 0, '', 'legacy-only');
+        INSERT INTO messages VALUES
+          (1, 0, 'user', 2, 'older-message', 0),
+          (2, 0, 'assistant', 2, 'recovered-message', 0);
+        INSERT INTO overlay VALUES
+          ('claude', 'legacy-only', 'recovered-space', 3, 'done', '', '', '', 3, '');
+      `);
+      const registry = new HarnessPluginRegistry();
+      registry.register(makeFakePlugin(
+        "claude",
+        async () => [{ role: "user", timestampMs: 4, text: "current-message" }],
+        async () => [{ id: "sess-1", title: "Current title", sourcePath: "/unused", updatedAtMs: 4 }],
+      ));
+      const service = new ConversationService({ store, registry, homeDir: dir, spacesDir: dir });
+      await service.reindex();
+
+      expect(importHarnessConversations(legacy, store.db)).toEqual({ conversations: 2, messages: 2, overlays: 1 });
+      expect(importHarnessConversations(legacy, store.db)).toEqual({ conversations: 0, messages: 0, overlays: 0 });
+      await service.reindex({ force: true });
+
+      const { conversations } = await service.list();
+      expect(conversations.map(({ id }) => id).sort()).toEqual(["legacy-only", "sess-1"]);
+      expect(conversations.find(({ id }) => id === "legacy-only")?.space).toBe("recovered-space");
+      expect(conversations.find(({ id }) => id === "sess-1")?.title).toBe("Current title");
+      expect((await service.search({ query: "older-message" })).map(({ conversation }) => conversation.id)).toEqual(["sess-1"]);
+      expect((await service.search({ query: "current-message" })).map(({ conversation }) => conversation.id)).toEqual(["sess-1"]);
+      expect((await service.search({ query: "recovered-message" })).map(({ conversation }) => conversation.id)).toEqual(["legacy-only"]);
+      expect(await service.search({ query: "recovered-message", scope: "user" })).toHaveLength(0);
+    } finally {
+      legacy.close();
+    }
+  });
 
   test("buildFts5Query sanitizes FTS5 syntax and builds AND prefix terms", () => {
     expect(buildFts5Query("")).toBe("");

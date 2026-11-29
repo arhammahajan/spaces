@@ -57,6 +57,11 @@ interface FallbackMessageRow {
   text: string;
 }
 
+type ImportedEntryRow = Omit<
+  ConversationEntry,
+  "archived" | "space" | "last_outcome" | "last_opened_ms" | "launch_cmd"
+> & { archived: number };
+
 export function conversationKey(agent: string, sessionId: string): string {
   const canon = canonicalConversationAgent(agent) || agent.trim().toLowerCase();
   return `${canon}\0${sessionId.trim()}`;
@@ -277,7 +282,9 @@ export class ConversationIndexStore {
   stats(): ConversationIndexStats {
     const row = this.store.db
       .query<{ sources: number; messages: number }, []>(
-        `SELECT COUNT(*) AS sources, COALESCE(SUM(message_count), 0) AS messages
+        `SELECT COUNT(*) AS sources,
+                COALESCE(SUM(message_count), 0) +
+                  (SELECT COUNT(*) FROM conversation_import_messages) AS messages
          FROM conversation_sources`,
       )
       .get();
@@ -285,6 +292,19 @@ export class ConversationIndexStore {
       indexed_sources: row?.sources ?? 0,
       indexed_messages: row?.messages ?? 0,
     };
+  }
+
+  listImports(): ConversationEntry[] {
+    return this.store.db.query<ImportedEntryRow, []>("SELECT * FROM conversation_imports")
+      .all()
+      .map((row) => ({
+        ...row,
+        archived: Boolean(row.archived),
+        space: "",
+        last_outcome: "",
+        last_opened_ms: 0,
+        launch_cmd: [],
+      }));
   }
 
   countPending(entries: readonly ConversationEntry[]): number {
@@ -394,7 +414,8 @@ export class ConversationIndexStore {
       "DELETE FROM conversation_messages WHERE agent = ? AND session_id = ?",
     );
     const delFts = db.prepare<unknown, [string, string]>(
-      "DELETE FROM conversation_fts WHERE agent = ? AND session_id = ?",
+      `DELETE FROM conversation_fts WHERE agent = ? AND session_id = ?
+       AND kind IN ('metadata', 'message')`,
     );
     const upsertSource = db.prepare<
       unknown,
@@ -586,7 +607,10 @@ export class ConversationIndexStore {
     entriesByKey: ReadonlyMap<string, ConversationEntry>,
     hitsByConv: Map<string, ConversationSearchHit>,
   ): void {
-    const where: string[] = ["conversation_fts MATCH ?"];
+    const where: string[] = [
+      "conversation_fts MATCH ?",
+      "(s.session_id IS NOT NULL OR imported.id IS NOT NULL)",
+    ];
     const bindings: Array<string | number> = [ftsQuery];
 
     if (wantAgent) {
@@ -594,12 +618,12 @@ export class ConversationIndexStore {
       bindings.push(wantAgent);
     }
     if (!includeArchived) {
-      where.push("s.archived = 0");
+      where.push("COALESCE(s.archived, imported.archived) = 0");
     }
     if (scope === "titles") {
-      where.push("f.kind = 'metadata'");
+      where.push("f.kind IN ('metadata', 'imported_metadata')");
     } else if (scope === "user") {
-      where.push("(f.kind = 'metadata' OR f.role = 'user')");
+      where.push("(f.kind IN ('metadata', 'imported_metadata') OR f.role = 'user')");
     }
 
     // Generous SQL row limit to allow post-filtering by CWD and per-conversation dedupe.
@@ -620,8 +644,10 @@ export class ConversationIndexStore {
         f.text,
         bm25(conversation_fts) AS rank
       FROM conversation_fts f
-      JOIN conversation_sources s
+      LEFT JOIN conversation_sources s
         ON s.agent = f.agent AND s.session_id = f.session_id
+      LEFT JOIN conversation_imports imported
+        ON imported.agent = f.agent AND imported.id = f.session_id
       WHERE ${where.join(" AND ")}
       ORDER BY rank ASC
       LIMIT ?
@@ -649,11 +675,21 @@ export class ConversationIndexStore {
       let hit: ConversationSearchHit | null = null;
       if (row.kind === "metadata") {
         hit = scoreMetadataHit(entry, rawQuery, boost);
+      } else if (row.kind === "imported_metadata") {
+        hit = scoreMetadataHit({
+          ...entry,
+          title: row.title,
+          preview: row.preview,
+          cwd: row.cwd,
+          branch: row.branch,
+          model: row.model,
+        }, rawQuery, boost);
       } else {
         hit = scoreMessageHit(entry, row.role, row.text, rawQuery, boost);
       }
 
       if (!hit) continue;
+      hit.conversation = entry;
       const prev = hitsByConv.get(key);
       if (!prev || hit.score > prev.score) {
         hitsByConv.set(key, hit);
@@ -682,7 +718,11 @@ export class ConversationIndexStore {
 
     const srcSql = `
       SELECT agent, session_id
-      FROM conversation_sources
+      FROM (
+        SELECT agent, session_id, archived FROM conversation_sources
+        UNION
+        SELECT agent, id, archived FROM conversation_imports
+      )
       ${srcWhere.length > 0 ? `WHERE ${srcWhere.join(" AND ")}` : ""}
     `;
     const srcRows = this.store.db
@@ -718,7 +758,7 @@ export class ConversationIndexStore {
       msgBindings.push(wantAgent);
     }
     if (!includeArchived) {
-      msgWhere.push("s.archived = 0");
+      msgWhere.push("COALESCE(s.archived, imported.archived) = 0");
     }
     if (scope === "user") {
       msgWhere.push("m.role = 'user'");
@@ -726,9 +766,15 @@ export class ConversationIndexStore {
 
     const msgSql = `
       SELECT m.agent, m.session_id, m.role, m.text
-      FROM conversation_messages m
-      JOIN conversation_sources s
+      FROM (
+        SELECT agent, session_id, role, text FROM conversation_messages
+        UNION ALL
+        SELECT agent, session_id, role, text FROM conversation_import_messages
+      ) m
+      LEFT JOIN conversation_sources s
         ON s.agent = m.agent AND s.session_id = m.session_id
+      LEFT JOIN conversation_imports imported
+        ON imported.agent = m.agent AND imported.id = m.session_id
       ${msgWhere.length > 0 ? `WHERE ${msgWhere.join(" AND ")}` : ""}
     `;
     const msgRows = this.store.db
