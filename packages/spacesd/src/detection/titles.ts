@@ -14,7 +14,12 @@ const PLACEHOLDER_TITLES = new Set([
   "untitled",
   "launch overrides",
   "ask codex to do anything",
+  "ask anything",
+  "ask anything...",
+  "ask anything…",
 ]);
+
+const BOX_OR_CURSOR_ONLY_RE = /^[\u2500-\u259F\s|_-]+$/;
 
 const IGNORED_SLASH_COMMANDS = new Set([
   "/model",
@@ -65,8 +70,16 @@ export function cleanViewportTitle(s: string): string {
     return "";
   }
   let normalized = trimmed.split(/\s+/).join(" ");
+  if (BOX_OR_CURSOR_ONLY_RE.test(normalized)) {
+    return "";
+  }
   const lower = normalized.toLowerCase();
-  if (PLACEHOLDER_TITLES.has(lower) || lower.startsWith("new session - ")) {
+  if (
+    PLACEHOLDER_TITLES.has(lower) ||
+    lower.startsWith("new session - ") ||
+    lower.startsWith("ask anything...") ||
+    lower.startsWith("ask anything…")
+  ) {
     return "";
   }
   if (normalized.startsWith("/")) {
@@ -314,6 +327,10 @@ export function extractOpencodeTitle(viewport: string): string {
   for (const raw of splitLines(viewport)) {
     const trimmed = raw.trim();
     if (trimmed.startsWith("┃")) {
+      // Skip notification/toast boxes that have borders on both left and right (`┃ ... ┃`).
+      if (trimmed.length > 1 && trimmed.endsWith("┃")) {
+        continue;
+      }
       const rest = trimmed.slice(1).trim();
       if (rest === "" || rest.includes(" · ")) {
         continue;

@@ -4,7 +4,7 @@ import type {
   HeadlessTurnEvent,
   HeadlessTurnResult,
   InteractiveLaunchSpec,
-} from "../plugins/types";
+} from "../../types";
 
 const DEFAULT_CANCEL_GRACE_MS = 500;
 const STDERR_TAIL_MAX_CHARS = 4096;

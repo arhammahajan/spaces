@@ -1198,7 +1198,15 @@ fn strip_title_decorations(raw: &str) -> String {
             t = t[prefix.len()..].trim();
         }
     }
-    t.trim().to_owned()
+    let cleaned = t.trim();
+    if cleaned.is_empty()
+        || cleaned
+            .chars()
+            .all(|c| ('\u{2500}'..='\u{259F}').contains(&c) || matches!(c, '|' | '_' | '-' | ' '))
+    {
+        return String::new();
+    }
+    cleaned.to_owned()
 }
 
 fn is_path_or_cwd_basename(s: &str, cwd: &str) -> bool {
@@ -1235,8 +1243,13 @@ fn clean_pane_osc_title(raw: &str, app: &str, cmd: &str, cwd: &str) -> String {
         return String::new();
     }
     let lower = t.to_ascii_lowercase();
-    if lower == app.trim().to_ascii_lowercase()
+    let app_lower = app.trim().to_ascii_lowercase();
+    if lower == app_lower
         || lower == cmd.trim().to_ascii_lowercase()
+        || (!app_lower.is_empty()
+            && (lower == format!("{app_lower} cli")
+                || lower == format!("{app_lower} code")
+                || lower == format!("{app_lower} agent")))
         || matches!(lower.as_str(), "zsh" | "bash" | "fish" | "sh" | "dash")
         || is_path_or_cwd_basename(&t, cwd)
     {
@@ -2235,5 +2248,15 @@ mod tests {
             ..Pane::default()
         };
         assert_eq!(pane_display_title(&p5), "opencode");
+
+        let p6 = Pane {
+            app: "kilo".into(),
+            title: "Kilo CLI".into(),
+            screen_title: "┃".into(),
+            window_name: "kilo".into(),
+            cwd: "/home/arhammahajan".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p6), "kilo");
     }
 }

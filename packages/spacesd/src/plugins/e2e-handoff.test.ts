@@ -13,12 +13,12 @@ import {
   type Turn,
   type TurnSendResult,
 } from "@spaces/types";
+import type { Options as ClaudeSdkOptions, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { signOscResumeHint } from "../core/hmac";
 import {
   ClaudeHeadlessExecutor,
-  type ClaudeSpawnFn,
-  type SpawnedProcess,
-} from "../executors/claude";
+  type ClaudeQueryFactory,
+} from "./providers/claude/executor";
 import { SpacesDaemon } from "../server/daemon";
 import { ClaudePlugin, encodeClaudeProjectSlug } from "./providers/claude";
 import { HarnessPluginRegistry } from "./registry";
@@ -75,92 +75,59 @@ async function connectUds(socketPath: string): Promise<MockClient> {
   };
 }
 
-function createMockClaudeSpawn(
-  seenArgvs: string[][],
+function createMockClaudeQueryFactory(
+  seenCalls: Array<{ prompt: string; options?: ClaudeSdkOptions }>,
   onTurnWritten?: (jsonlPath: string) => void,
   jsonlPath = "",
-): ClaudeSpawnFn {
-  return (argv) => {
-    seenArgvs.push([...argv]);
-    let controller!: ReadableStreamDefaultController<Uint8Array>;
-    let resolveExit!: (code: number) => void;
-    const exited = new Promise<number>((resolve) => {
-      resolveExit = resolve;
-    });
-    const encoder = new TextEncoder();
-    const stdout = new ReadableStream<Uint8Array>({
-      start(c) {
-        controller = c;
+): ClaudeQueryFactory {
+  return (params) => {
+    seenCalls.push(params);
+    const sid = params.options?.resume ?? params.options?.sessionId ?? "sess_claude_e2e";
+    const events = [
+      {
+        type: "system",
+        subtype: "init",
+        session_id: sid,
+        model: "claude-sonnet-4-5",
       },
-    });
-    let closed = false;
-    const finish = (code = 0) => {
-      if (closed) return;
-      closed = true;
-      try {
-        controller.close();
-      } catch {
-        // Already closed.
-      }
-      resolveExit(code);
-    };
+      {
+        type: "stream_event",
+        session_id: sid,
+        event: {
+          type: "content_block_delta",
+          delta: { type: "text_delta", text: "AI headless reply" },
+        },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: sid,
+        result: "AI headless reply",
+        total_cost_usd: 0.04,
+        usage: {
+          input_tokens: 120,
+          output_tokens: 45,
+          cache_read_input_tokens: 10,
+          cache_creation_input_tokens: 5,
+        },
+        modelUsage: {},
+        permission_denials: [],
+      },
+    ] as unknown as SDKMessage[];
 
-    const proc: SpawnedProcess = {
-      stdout,
-      exited,
-      stdin: {
-        write(data) {
-          const raw = typeof data === "string" ? data : Buffer.from(data).toString("utf8");
-          if (raw.includes('"type":"user"')) {
-            const sidIdx = argv.indexOf("--resume");
-            const sid = sidIdx >= 0 && argv[sidIdx + 1] ? argv[sidIdx + 1]! : "sess_claude_e2e";
-            const events = [
-              {
-                type: "system",
-                subtype: "init",
-                session_id: sid,
-                model: "claude-sonnet-4-5",
-              },
-              {
-                type: "stream_event",
-                event: {
-                  type: "content_block_delta",
-                  delta: { type: "text_delta", text: "AI headless reply" },
-                },
-              },
-              {
-                type: "result",
-                subtype: "success",
-                is_error: false,
-                session_id: sid,
-                result: "AI headless reply",
-                total_cost_usd: 0.04,
-                usage: {
-                  input_tokens: 120,
-                  output_tokens: 45,
-                  cache_read_input_tokens: 10,
-                  cache_creation_input_tokens: 5,
-                },
-              },
-            ];
-            for (const ev of events) {
-              controller.enqueue(encoder.encode(`${JSON.stringify(ev)}\n`));
-            }
-            if (onTurnWritten && jsonlPath) {
-              onTurnWritten(jsonlPath);
-            }
-          }
-          return raw.length;
-        },
-        end() {
-          finish(0);
-        },
-      },
-      kill() {
-        finish(0);
-      },
+    async function* gen(): AsyncGenerator<SDKMessage, void> {
+      for (const ev of events) {
+        yield ev;
+      }
+      if (onTurnWritten && jsonlPath) {
+        onTurnWritten(jsonlPath);
+      }
+    }
+
+    return {
+      [Symbol.asyncIterator]: () => gen(),
     };
-    return proc;
   };
 }
 
@@ -200,8 +167,8 @@ describe("Step 6 E2E: ClaudePlugin + ClaudeHeadlessExecutor + LeaseMachine stopA
     mkdirSync(repoCwd, { recursive: true });
     const jsonlPath = path.join(projectDir, `${sessionId}.jsonl`);
 
-    const seenHeadlessArgvs: string[][] = [];
-    const mockSpawn = createMockClaudeSpawn(seenHeadlessArgvs, (p) => {
+    const seenHeadlessCalls: Array<{ prompt: string; options?: ClaudeSdkOptions }> = [];
+    const mockQueryFactory = createMockClaudeQueryFactory(seenHeadlessCalls, (p) => {
       // Simulate Claude CLI appending the AI turn to disk JSONL
       writeFileSync(
         p,
@@ -223,7 +190,10 @@ describe("Step 6 E2E: ClaudePlugin + ClaudeHeadlessExecutor + LeaseMachine stopA
           threadId: req.threadId,
           launch,
           sessionId: req.sessionId,
-          spawn: mockSpawn,
+          accessLevel: req.accessLevel,
+          model: req.model,
+          effort: req.effort,
+          queryFactory: mockQueryFactory,
         }),
     });
 
@@ -347,9 +317,9 @@ describe("Step 6 E2E: ClaudePlugin + ClaudeHeadlessExecutor + LeaseMachine stopA
       expect(completedTurn?.reply_preview).toBe("AI headless reply");
       expect(completedTurn?.usage?.input_tokens).toBe(120);
       expect(completedTurn?.usage?.output_tokens).toBe(45);
-      expect(seenHeadlessArgvs.length).toBe(1);
-      expect(seenHeadlessArgvs[0]).toContain("--resume");
-      expect(seenHeadlessArgvs[0]).toContain(sessionId);
+      expect(seenHeadlessCalls.length).toBe(1);
+      expect(seenHeadlessCalls[0]?.prompt).toBe("Summarize next steps");
+      expect(seenHeadlessCalls[0]?.options?.resume).toBe(sessionId);
 
       // 6. AI -> Human handoff (epoch 2 -> DRAIN -> STOP_AND_FLUSH -> epoch 3)
       const handoffToHuman = await client.request<LeaseResult>(RPC_METHODS.LEASE_HANDOFF, {

@@ -167,6 +167,23 @@ describe("Custom plugin title extractors & helpers", () => {
     // Kilo shares OpenCode's top tab bar extractor.
     const kiloTabs = "  ‹3  Main   Fix Kilo Tabs +    ● 1\n";
     expect(extractTitle("kilo", kiloTabs)).toBe("Fix Kilo Tabs");
+
+    // Fresh idle Kilo home screen with notification toast (`┃ ... ┃`) and
+    // composer placeholder (`┃  Ask anything...`) must produce no title.
+    const kiloIdleHome = [
+      "                                  ┃                                          ┃",
+      "                                  ┃  Config Warning                          ┃",
+      "                                  ┃  Automatic indexing is disabled in home  ┃",
+      "                                  ┃                                          ┃",
+      "   ┃",
+      '   ┃  Ask anything... "Fix a TODO in the codebase"',
+      "   ┃",
+      "   ┃  Code  · DeepSeek V4.1 Flash Model Router (Chat) · low",
+      "   ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+      "                     ctrl+t variants  tab agents  ctrl+p commands",
+    ].join("\n");
+    expect(extractTitle("kilo", kiloIdleHome)).toBe("");
+    expect(detect("kilo", kiloIdleHome, "Kilo CLI").title).toBe("");
   });
 
   test("cleanViewportTitle, segment predicates & generic extractors", () => {

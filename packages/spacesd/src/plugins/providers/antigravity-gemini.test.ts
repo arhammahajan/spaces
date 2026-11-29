@@ -9,7 +9,7 @@ import {
   GeminiHeadlessError,
   GeminiHeadlessExecutor,
   type GeminiSpawnedProcess,
-} from "../../executors/gemini";
+} from "./gemini/executor";
 import {
   HeadlessUnsupportedError,
   type HeadlessTurnEvent,

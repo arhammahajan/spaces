@@ -17,7 +17,7 @@ import type {
   HeadlessTurnEvent,
   HeadlessTurnResult,
   InteractiveLaunchSpec,
-} from "../plugins/types";
+} from "../../types";
 
 /**
  * Minimal structural interface satisfied by `@openai/codex-sdk`'s `Thread`

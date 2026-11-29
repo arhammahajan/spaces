@@ -15,11 +15,11 @@ import {
   buildCodexThreadOptions,
   type CodexClientFactory,
   type CodexSdkThreadLike,
-} from "../../executors/codex";
+} from "./executor";
 import type { CodexOptions, ThreadEvent, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
-import { HarnessPluginRegistry } from "../registry";
-import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../types";
-import { CodexPlugin } from "./codex";
+import { HarnessPluginRegistry } from "../../registry";
+import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../../types";
+import { CodexPlugin } from "./index";
 
 const tempDirs: string[] = [];
 

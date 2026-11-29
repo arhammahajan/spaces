@@ -18,8 +18,8 @@ import {
   type TurnUsage,
   type UsageLimitWindow,
 } from "@spaces/types";
-import { CodexHeadlessExecutor } from "../../executors/codex";
-import type { VendorSessionLookup } from "../../resurrect/capture";
+import { CodexHeadlessExecutor } from "./executor";
+import type { VendorSessionLookup } from "../../../resurrect/capture";
 import {
   isSafeRegularFile,
   resolveProfileEnv,
@@ -28,7 +28,7 @@ import {
   sanitizeAndRedact,
   scanJsonlFileIncremental,
   sha256Fingerprint,
-} from "../../telemetry/helpers";
+} from "../../../telemetry/helpers";
 import {
   defaultSpacesDir,
   effectiveProfileHomePath,
@@ -36,7 +36,7 @@ import {
   loadProfileConfig,
   loadRouterConfig,
   realHomeDir,
-} from "../profiles";
+} from "../../profiles";
 import type {
   AccessLevel,
   ConversationListOptions,
@@ -61,7 +61,7 @@ import type {
   StopAndFlushOptions,
   UsageRecordInput,
   UsageScanOptions,
-} from "../types";
+} from "../../types";
 
 const MAX_DERIVED_TITLE_LEN = 120;
 const ROLLOUT_FILE_PREFIX = "rollout-";

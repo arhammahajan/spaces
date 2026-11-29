@@ -189,6 +189,24 @@ function cloneEntry(entry: ConversationEntry): ConversationEntry {
   };
 }
 
+const BOILERPLATE_OVERLAY_TITLE_PREFIXES = [
+  "<local-command-caveat>",
+  "<local-command-stdout>",
+  "<local-command-stderr>",
+  "<command-name>",
+  "<command-message>",
+  "<command-args>",
+  "<task-notification>",
+  "<system-reminder>",
+  "<environment_context>",
+] as const;
+
+function isBoilerplateOverlayTitle(title: string): boolean {
+  const lower = title.trim().toLowerCase();
+  if (!lower) return true;
+  return BOILERPLATE_OVERLAY_TITLE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 function applyOverlayToEntry(
   entry: ConversationEntry,
   ov: ConversationOverlayRecord,
@@ -208,7 +226,7 @@ function applyOverlayToEntry(
   if (!entry.cwd.trim() && ov.cwd) {
     entry.cwd = ov.cwd;
   }
-  if (!entry.title.trim() && ov.title) {
+  if (!entry.title.trim() && ov.title && !isBoilerplateOverlayTitle(ov.title)) {
     entry.title = ov.title;
   }
   if (ov.launch_cmd && ov.launch_cmd.length > 0) {

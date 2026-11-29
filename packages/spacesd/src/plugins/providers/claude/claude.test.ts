@@ -8,14 +8,14 @@ import {
 } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { DriverPane, DriverSession, DriverSnapshot, DriverWindow } from "../../drivers/types";
-import { captureSpaces } from "../../resurrect/capture";
-import { resolveAgentSessions, restoreSpace } from "../../resurrect/restore";
-import { SpacesStore, type ResurrectSpaceSnapshot } from "../../store/db";
-import { loadProfileConfig, loadRouterConfig, realHomeDir } from "../profiles";
-import { HarnessPluginRegistry } from "../registry";
-import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../types";
-import { ClaudePlugin, encodeClaudeProjectSlug } from "./claude";
+import type { DriverPane, DriverSession, DriverSnapshot, DriverWindow } from "../../../drivers/types";
+import { captureSpaces } from "../../../resurrect/capture";
+import { resolveAgentSessions, restoreSpace } from "../../../resurrect/restore";
+import { SpacesStore, type ResurrectSpaceSnapshot } from "../../../store/db";
+import { loadProfileConfig, loadRouterConfig, realHomeDir } from "../../profiles";
+import { HarnessPluginRegistry } from "../../registry";
+import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../../types";
+import { ClaudePlugin, encodeClaudeProjectSlug } from "./index";
 
 const tempDirs: string[] = [];
 
@@ -644,6 +644,102 @@ describe("ClaudePlugin readDelta incremental JSONL parser", () => {
     const res = plugin.readDelta("sess-fallback", "/unrelated/cwd", undefined, configDir);
     expect(res.nextCursor.sessionPath).toBe(fallbackPath);
     expect(res.turns).toEqual([{ role: "user", text: "Found via fallback scan" }]);
+  });
+
+  test("readDelta, listConversations, and parseLog filter meta, local-command wrappers, api-request-blob, and command-only sessions", () => {
+    const home = makeTempDir("claude-boilerplate-");
+    const cwd = "/home/dev/spaces";
+    const projDir = path.join(home, ".claude", "projects", encodeClaudeProjectSlug(cwd));
+
+    // Session 1: local slash commands (/model, /effort) before a real prompt + api-request-blob
+    const realSessionPath = path.join(projDir, "sess-real.jsonl");
+    writeFile(
+      realSessionPath,
+      [
+        JSON.stringify({ type: "file-history-snapshot", cwd }),
+        JSON.stringify({
+          type: "user",
+          isMeta: true,
+          cwd,
+          message: {
+            role: "user",
+            content:
+              "<local-command-caveat>The command below was run directly in Claude Code...</local-command-caveat>",
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          cwd,
+          message: { role: "user", content: "<command-name>/model</command-name>" },
+        }),
+        JSON.stringify({
+          type: "user",
+          cwd,
+          message: {
+            role: "user",
+            content: "<local-command-stdout>Set model to opus</local-command-stdout>",
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          cwd,
+          message: { role: "user", content: "Explain the daemon architecture" },
+        }),
+        JSON.stringify({
+          type: "api-request-blob",
+          cwd,
+          message: { role: "user", content: [{ type: "text", text: "<system-reminder>internal</system-reminder>" }] },
+        }),
+        JSON.stringify({
+          type: "user",
+          cwd,
+          message: { role: "user", content: "<task-notification><task-id>abc</task-id></task-notification>" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          cwd,
+          message: { role: "assistant", content: [{ type: "text", text: "Here is how it works." }] },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // Session 2: ONLY local slash commands and no real user/assistant turns or title -> skipped
+    const cmdOnlyPath = path.join(projDir, "sess-cmd-only.jsonl");
+    writeFile(
+      cmdOnlyPath,
+      [
+        JSON.stringify({
+          type: "user",
+          isMeta: true,
+          cwd,
+          message: { role: "user", content: "<local-command-caveat>Caveat</local-command-caveat>" },
+        }),
+        JSON.stringify({
+          type: "user",
+          cwd,
+          message: { role: "user", content: "<command-name>/effort</command-name>" },
+        }),
+        JSON.stringify({
+          type: "user",
+          cwd,
+          message: { role: "user", content: "<local-command-stdout>Set effort</local-command-stdout>" },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const plugin = new ClaudePlugin({ homeDir: home });
+    const convos = plugin.listConversations({ homeDir: home });
+    expect(convos).toHaveLength(1);
+    expect(convos[0]!.id).toBe("sess-real");
+    expect(convos[0]!.firstMessage).toBe("Explain the daemon architecture");
+    expect(convos[0]!.lastMessage).toBe("Here is how it works.");
+    expect(convos[0]!.messageCount).toBe(2);
+
+    const parsedLog = plugin.parseLog(realSessionPath);
+    expect(parsedLog).toEqual([
+      { role: "user", text: "Explain the daemon architecture" },
+      { role: "assistant", text: "Here is how it works." },
+    ]);
   });
 });
 

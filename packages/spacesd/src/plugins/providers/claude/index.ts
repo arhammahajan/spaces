@@ -16,8 +16,8 @@ import {
   type TurnUsage,
   type UsageLimitWindow,
 } from "@spaces/types";
-import { ClaudeHeadlessExecutor } from "../../executors/claude";
-import type { VendorSessionLookup } from "../../resurrect/capture";
+import { ClaudeHeadlessExecutor } from "./executor";
+import type { VendorSessionLookup } from "../../../resurrect/capture";
 import {
   isSafeRegularFile,
   resolveProfileEnv,
@@ -26,8 +26,8 @@ import {
   sanitizeAndRedact,
   scanJsonlFileIncremental,
   sha256Fingerprint,
-} from "../../telemetry/helpers";
-import { parseJsonOrJsonlLog } from "../helpers/json-store";
+} from "../../../telemetry/helpers";
+import { parseJsonOrJsonlLog } from "../../helpers/json-store";
 import {
   defaultSpacesDir,
   effectiveProfileHomePath,
@@ -35,7 +35,7 @@ import {
   loadProfileConfig,
   loadRouterConfig,
   realHomeDir,
-} from "../profiles";
+} from "../../profiles";
 import type {
   AccessLevel,
   ConversationListOptions,
@@ -58,7 +58,7 @@ import type {
   StopAndFlushOptions,
   UsageRecordInput,
   UsageScanOptions,
-} from "../types";
+} from "../../types";
 
 const MAX_DERIVED_TITLE_LEN = 120;
 const CLAUDE_SYNTHETIC_MODEL = "<synthetic>";
@@ -75,8 +75,12 @@ const CLAUDE_NON_ALNUM_RE = /[^a-z0-9]+/g;
 
 const BOILERPLATE_USER_PREFIXES = [
   "<local-command-caveat>",
+  "<local-command-stdout>",
+  "<local-command-stderr>",
   "<command-name>",
   "<command-message>",
+  "<command-args>",
+  "<task-notification>",
   "<system-reminder>",
   "<ide_opened_file>",
   "<ide_selection>",
@@ -561,6 +565,13 @@ function inspectClaudeSessionFile(filePath: string): SessionFileMetadata {
       customTitle = cleanSingleLine(inlineCustom);
     }
 
+    if (parsed.isMeta === true) {
+      continue;
+    }
+    if (typ && typ !== "user" && typ !== "assistant" && typ !== "message") {
+      continue;
+    }
+
     const msg = isRecord(parsed.message) ? parsed.message : undefined;
     const role = firstNonEmpty(
       strField(msg, "role"),
@@ -730,6 +741,9 @@ export class ClaudePlugin implements HarnessPlugin {
       threadId: req.threadId,
       launch,
       sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
     });
   }
 
@@ -871,6 +885,13 @@ export class ClaudePlugin implements HarnessPlugin {
         customTitle = cleanSingleLine(inlineCustom);
       }
 
+      if (parsed.isMeta === true) {
+        continue;
+      }
+      if (typ && typ !== "user" && typ !== "assistant" && typ !== "message") {
+        continue;
+      }
+
       const msg = isRecord(parsed.message) ? parsed.message : undefined;
       const role = firstNonEmpty(
         strField(msg, "role"),
@@ -902,6 +923,9 @@ export class ClaudePlugin implements HarnessPlugin {
       const text =
         extractTextFromContent(msg?.content ?? parsed.content) || strField(parsed, "text");
       if (!text) {
+        continue;
+      }
+      if (role === "user" && isBoilerplateUserMessage(text)) {
         continue;
       }
 
@@ -1250,6 +1274,9 @@ export class ClaudePlugin implements HarnessPlugin {
             continue;
           }
           const delta = this.readDelta(id, "", { sessionPath: fullPath, byteOffset: 0 });
+          if (!delta.title && delta.turns.length === 0) {
+            continue;
+          }
           const firstUser = delta.turns.find((t) => t.role === "user")?.text;
           const lastTurn =
             delta.turns.length > 0 ? delta.turns[delta.turns.length - 1]!.text : undefined;
@@ -1295,6 +1322,18 @@ export class ClaudePlugin implements HarnessPlugin {
   }
 
   parseLog(sourcePath: string): ParsedLogMessage[] {
+    if (sourcePath.endsWith(".jsonl")) {
+      const delta = this.readDelta(path.basename(sourcePath, ".jsonl"), "", {
+        sessionPath: sourcePath,
+        byteOffset: 0,
+      });
+      return delta.turns.map((t) => ({
+        role: t.role,
+        text: t.text,
+        ...(t.timestampMs !== undefined ? { timestampMs: t.timestampMs } : {}),
+        ...(t.model ? { model: t.model } : {}),
+      }));
+    }
     return parseJsonOrJsonlLog(sourcePath);
   }
 

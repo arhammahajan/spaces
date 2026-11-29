@@ -1,21 +1,21 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { GeminiHeadlessExecutor } from "../../executors/gemini";
+import { GeminiHeadlessExecutor } from "./executor";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   expandTilde,
   runStandardStopAndFlush,
-} from "../helpers/launch";
-import { normalizeEpochMs } from "../helpers/sqlite-store";
+} from "../../helpers/launch";
+import { normalizeEpochMs } from "../../helpers/sqlite-store";
 import {
   defaultSpacesDir,
   loadEffectiveProfileConfig,
   loadProfileConfig,
   realHomeDir,
-} from "../profiles";
+} from "../../profiles";
 import type {
   AccessLevel,
   ConversationListOptions,
@@ -30,7 +30,7 @@ import type {
   InteractiveLaunchSpec,
   ParsedLogMessage,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
 
 const GEMINI_ACCESS_ARGS: Partial<Record<AccessLevel, string[]>> = {
   "read-only": ["--approval-mode", "plan"],
