@@ -229,23 +229,41 @@ async fn start_daemon(
     );
 }
 
+fn validate_pid(pid: u32) -> Result<Pid> {
+    let raw = i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .with_context(|| format!("invalid spacesd pid in endpoint file: {pid}"))?;
+    Ok(Pid::from_raw(raw))
+}
+
+fn print_not_running(json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "status": "not_running" }))?
+        );
+    } else {
+        println!("spacesd is not running");
+    }
+    Ok(())
+}
+
 async fn stop_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
     let ep = match load_endpoint(spaces_dir) {
         Ok(ep) => ep,
-        Err(_) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "status": "not_running" }))?
-                );
-            } else {
-                println!("spacesd is not running");
-            }
-            return Ok(());
-        }
+        Err(_) => return print_not_running(json),
     };
 
-    let pid = Pid::from_raw(ep.pid as i32);
+    let pid = validate_pid(ep.pid)?;
+
+    // Confirm the daemon is actually running and matches this endpoint's boot_id
+    // so a stale endpoint file cannot SIGTERM an unrelated process after PID reuse.
+    match is_daemon_healthy(spaces_dir).await {
+        Some(ping) if ping.boot_id == ep.boot_id => {}
+        _ => return print_not_running(json),
+    }
+
     let _ = kill(pid, Signal::SIGTERM);
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -347,6 +365,18 @@ mod tests {
         fs::write(dir.join("spacesd.log"), "l1\nl2\nl3\nl4\n").unwrap();
         show_logs(&dir, 2).expect("show_logs");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_pid_rejects_zero_and_overflow() {
+        assert!(validate_pid(0).is_err());
+        assert!(validate_pid(u32::MAX).is_err());
+        assert!(validate_pid((i32::MAX as u32) + 1).is_err());
+        assert_eq!(validate_pid(1).unwrap(), Pid::from_raw(1));
+        assert_eq!(
+            validate_pid(i32::MAX as u32).unwrap(),
+            Pid::from_raw(i32::MAX)
+        );
     }
 
     #[tokio::test]
