@@ -12,7 +12,7 @@ crossterm.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+spaces-rpc = { path = "../spaces-rpc" }
 spaces-types = { path = "../spaces-types" }
 tokio.workspace = true
 unicode-width.workspace = true
-uuid.workspace = true

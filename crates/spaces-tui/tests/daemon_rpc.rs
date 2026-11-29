@@ -32,7 +32,7 @@ async fn tui_rpc_client_hydrates_all_views_and_renders_cleanly() {
     let token = "test-secret-token";
     let endpoint_json = serde_json::json!({
         "version": PROTOCOL_VERSION,
-        "protocol": "ndjson-rpc-2.0",
+        "protocol": spaces_rpc::EXPECTED_PROTOCOL,
         "pid": std::process::id(),
         "uid": 1000,
         "socket": sock_path.to_string_lossy(),
