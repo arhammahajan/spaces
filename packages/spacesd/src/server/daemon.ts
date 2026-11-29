@@ -145,6 +145,7 @@ import { CliGitDriver, type LocalGitDriver } from "../git/driver";
 import { HookIngestor } from "../hooks/ingest";
 import { computeStatusBar } from "../hooks/statusbar";
 import { IssueTrackerRegistry } from "../issues/registry";
+import { realHomeDir } from "../plugins/profiles";
 import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import type { HarnessPluginRegistry } from "../plugins/registry";
 import type { DeltaCursor, HeadlessSession } from "../plugins/types";
@@ -1743,21 +1744,32 @@ export class SpacesDaemon {
           throw new RpcFailure(RPC_INVALID_PARAMS, "pty.spawn requires argv, cwd, and size");
         }
         return this.actors.enqueue(threadId, async () => {
-          this.requireThread(threadId);
+          const thread = this.requireThread(threadId);
           this.requirePtyHost();
 
           const ptyId: PtyId = `pty_${randomUUID()}`;
           const secret = this.issuePaneHmacToken(ptyId, threadId);
+          const resolved = this.resolveInteractivePtyLaunch(thread, p);
+          const mergedEnv: Record<string, string> = {
+            ...resolved.env,
+            ...(p.env && typeof p.env === "object" ? p.env : {}),
+            SPACES_PTY_ID: ptyId,
+            SPACES_THREAD_ID: threadId,
+            SPACES_PTY_HMAC_TOKEN: secret,
+          };
+          const mergedUnsetEnv = Array.from(
+            new Set([
+              ...resolved.unsetEnv,
+              ...(Array.isArray(p.unset_env) ? p.unset_env : []),
+            ]),
+          ).filter((key) => !Object.hasOwn(mergedEnv, key));
+
           const forwardedParams: PtySpawnParams = {
             thread_id: threadId,
-            argv: p.argv,
+            argv: resolved.argv,
             cwd: p.cwd,
-            env: {
-              ...(p.env && typeof p.env === "object" ? p.env : {}),
-              SPACES_PTY_ID: ptyId,
-              SPACES_THREAD_ID: threadId,
-              SPACES_PTY_HMAC_TOKEN: secret,
-            },
+            env: mergedEnv,
+            ...(mergedUnsetEnv.length > 0 ? { unset_env: mergedUnsetEnv } : {}),
             size: p.size,
           };
 
@@ -2090,6 +2102,69 @@ export class SpacesDaemon {
           });
         }
       });
+  }
+
+  private resolveInteractivePtyLaunch(
+    thread: Thread,
+    p: PtySpawnParams,
+  ): { argv: string[]; env: Record<string, string>; unsetEnv: string[] } {
+    if (p.argv.length === 0) {
+      return { argv: p.argv, env: {}, unsetEnv: [] };
+    }
+    const plugin = this.plugins.get(thread.agent);
+    if (!plugin) {
+      return { argv: p.argv, env: {}, unsetEnv: [] };
+    }
+    const cmdPlugin = this.plugins.get(p.argv[0]!);
+    if (cmdPlugin !== plugin) {
+      return { argv: p.argv, env: {}, unsetEnv: [] };
+    }
+
+    const extraArgs = p.argv.slice(1);
+    const launch = plugin.buildInteractiveLaunch({
+      cwd: p.cwd || thread.cwd,
+      ...(thread.profile ? { profile: thread.profile } : {}),
+      ...(thread.model ? { model: thread.model } : {}),
+      ...(extraArgs.length > 0 ? { extraArgs } : {}),
+      spacesDir: this.spacesDir,
+    });
+
+    if (launch.shadowHome) {
+      try {
+        mkdirSync(launch.shadowHome, { recursive: true });
+      } catch {
+        // Best-effort shadow home directory creation.
+      }
+    }
+
+    const env: Record<string, string> = { ...launch.env };
+    const baseHome = realHomeDir();
+    if (baseHome) {
+      const dataHome = path.join(baseHome, ".local", "share");
+      const extraPathDirs = [
+        path.join(baseHome, ".local", "bin"),
+        path.join(dataHome, "fnm"),
+        path.join(dataHome, "fnm", "aliases", "default", "bin"),
+        path.join(dataHome, "deepseek-harness", "bin"),
+        path.join(dataHome, "pnpm", "bin"),
+      ].filter((dir) => existsSync(dir));
+      if (extraPathDirs.length > 0) {
+        const curPath = env.PATH ?? p.env?.PATH ?? process.env.PATH ?? "";
+        const existing = new Set(curPath.split(path.delimiter).filter(Boolean));
+        const toPrepend = extraPathDirs.filter((dir) => !existing.has(dir));
+        if (toPrepend.length > 0) {
+          env.PATH = curPath
+            ? `${toPrepend.join(path.delimiter)}${path.delimiter}${curPath}`
+            : toPrepend.join(path.delimiter);
+        }
+      }
+    }
+
+    return {
+      argv: launch.argv,
+      env,
+      unsetEnv: launch.unsetEnv,
+    };
   }
 
   private async handleStopAndFlush(threadId: ThreadId): Promise<void> {

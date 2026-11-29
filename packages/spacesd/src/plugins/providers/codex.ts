@@ -31,6 +31,8 @@ import {
 } from "../../telemetry/helpers";
 import {
   defaultSpacesDir,
+  effectiveProfileHomePath,
+  loadEffectiveProfileConfig,
   loadProfileConfig,
   loadRouterConfig,
   realHomeDir,
@@ -723,19 +725,16 @@ export class CodexPlugin implements HarnessPlugin {
       baseEnv,
     );
 
-    const profileName = (req.profile ?? "").trim();
-    let profile: HarnessProfileConfig | null = null;
-    if (profileName) {
-      profile = loadProfileConfig("codex", profileName, {
-        homeDir: realHome,
-        spacesDir,
-      });
-      if (profile && !profile.enabled) {
-        throw new Error(`profile disabled: codex/${profile.name}`);
-      }
+    const { profile, isExplicit } = loadEffectiveProfileConfig("codex", req.profile, {
+      homeDir: realHome,
+      spacesDir,
+    });
+    if (profile && !profile.enabled) {
+      throw new Error(`profile disabled: codex/${profile.name}`);
     }
 
     const shadowHome = profile?.shadowHomePath?.trim() || undefined;
+    const effectiveHome = effectiveProfileHomePath("codex", profile, realHome, baseEnv);
     const routerEnabled = !req.noRouter && (profile ? profile.router : true);
 
     const env: Record<string, string> = {};
@@ -778,11 +777,11 @@ export class CodexPlugin implements HarnessPlugin {
 
     if (shadowHome) {
       env.CODEX_HOME = shadowHome;
-    } else if (profile?.homePath?.trim()) {
-      env.CODEX_HOME = profile.homePath.trim();
+    } else if (effectiveHome) {
+      env.CODEX_HOME = effectiveHome;
     }
 
-    if (profile) {
+    if (isExplicit && profile) {
       env.HARNESS_PROFILE = profile.name;
     }
 
@@ -796,7 +795,7 @@ export class CodexPlugin implements HarnessPlugin {
     }
 
     const unsetEnvList: string[] = ["HARNESS_AGENT"];
-    if (!profile) {
+    if (!isExplicit || !profile) {
       unsetEnvList.push("HARNESS_PROFILE");
     }
     if (!routerEnabled) {

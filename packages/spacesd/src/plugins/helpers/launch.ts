@@ -2,7 +2,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   defaultSpacesDir,
-  loadProfileConfig,
+  effectiveProfileHomePath,
+  loadEffectiveProfileConfig,
   loadRouterConfig,
   realHomeDir,
   type RouterConfig,
@@ -70,11 +71,12 @@ export function buildStandardInteractiveLaunch(
   const spacesDir = req.spacesDir ?? pluginDefaults?.spacesDir ?? defaultSpacesDir(baseHome);
   const reqEnv = req.env ?? process.env;
 
-  const profile = req.profile
-    ? loadProfileConfig(spec.id, req.profile, { homeDir: baseHome, spacesDir })
-    : null;
+  const { profile } = loadEffectiveProfileConfig(spec.id, req.profile, {
+    homeDir: baseHome,
+    spacesDir,
+  });
   if (profile && !profile.enabled) {
-    throw new Error(`profile disabled for ${spec.id}: ${req.profile}`);
+    throw new Error(`profile disabled for ${spec.id}: ${req.profile || "default"}`);
   }
 
   const binaryRaw = profile?.binaryPath || cfg.defaultBinary || spec.binary;
@@ -89,10 +91,11 @@ export function buildStandardInteractiveLaunch(
   const unsetEnv: string[] = ["HARNESS_AGENT", "HARNESS_PROFILE"];
 
   let shadowHome: string | undefined;
+  const effectiveHome = effectiveProfileHomePath(spec.id, profile, baseHome, reqEnv);
   if (profile?.shadowHomePath) {
     shadowHome = profile.shadowHomePath;
-  } else if (profile?.homePath) {
-    shadowHome = profile.homePath;
+  } else if (effectiveHome) {
+    shadowHome = effectiveHome;
   }
 
   if (shadowHome && cfg.shadowVar) {

@@ -239,4 +239,74 @@ describe("BackendService", () => {
     const harnesses = service.loadHarnesses();
     expect(harnesses.map((h) => h.name)).toEqual(["claude", "codex"]);
   });
+
+  test("LoadHarnesses falls back to ~/.harness/harnesses.json, normalizes camelCase, and merges disk profiles", () => {
+    const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-harness-home-"));
+    tempDirs.push(fakeHome);
+    const spacesDir = path.join(fakeHome, ".spaces");
+    const harnessDir = path.join(fakeHome, ".harness");
+    const profileDir = path.join(harnessDir, "profiles", "claude", "work");
+    const { mkdirSync } = require("node:fs") as typeof import("node:fs");
+    mkdirSync(spacesDir, { recursive: true });
+    mkdirSync(profileDir, { recursive: true });
+
+    writeFileSync(
+      path.join(harnessDir, "harnesses.json"),
+      JSON.stringify({
+        version: 1,
+        generatedAt: 1795182582,
+        agents: [
+          {
+            name: "antigravity",
+            binary: "/opt/bin/agy",
+            binaryState: "ok",
+            note: "Antigravity CLI",
+            profiles: [
+              { name: "saucerf166", displayName: "Saucer", source: "store", agent: "antigravity" },
+            ],
+          },
+          {
+            name: "antigravity-acp",
+            binary: "",
+            binaryState: "missing",
+            note: "Unavailable",
+            profiles: [],
+          },
+          {
+            name: "claude",
+            binary: "claude",
+            binaryState: "ok",
+            note: "Claude Code",
+            profiles: [],
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      path.join(profileDir, "profile.json"),
+      JSON.stringify({
+        agent: "claude",
+        displayName: "Work Claude",
+        enabled: true,
+        router: false,
+      }),
+    );
+
+    const runner = new RecordingTmuxRunner();
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    const service = new BackendService(driver, store, {
+      spacesDir,
+      homeDir: fakeHome,
+    });
+
+    const harnesses = service.loadHarnesses();
+    expect(harnesses.map((h) => h.name)).toEqual(["antigravity", "claude"]);
+    expect(harnesses[0]!.description).toBe("Antigravity CLI");
+    expect(harnesses[0]!.binary_state).toBe("ok");
+    expect(harnesses[0]!.profiles[0]!.display_name).toBe("Saucer");
+    expect(harnesses[1]!.profiles).toEqual([
+      { name: "work", display_name: "Work Claude", source: "store", agent: "claude" },
+    ]);
+  });
 });

@@ -648,6 +648,9 @@ pub struct PtySpawnParams {
     pub cwd: String,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unset_env: Option<Vec<String>>,
     pub size: PtySize,
 }
 
@@ -1116,6 +1119,7 @@ mod tests {
             argv: vec!["claude".into(), "--continue".into()],
             cwd: "/repo".into(),
             env,
+            unset_env: Some(vec!["ANTHROPIC_BASE_URL".into()]),
             size: PtySize {
                 cols: 120,
                 rows: 40,

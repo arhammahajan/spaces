@@ -342,10 +342,7 @@ impl ConversationsViewState {
                     return false;
                 }
             }
-            if !ws_cwd.is_empty() && !cwd_matches_workspace(&c.cwd, ws_cwd) {
-                return false;
-            }
-            true
+            ws_cwd.is_empty() || cwd_matches_workspace(&c.cwd, ws_cwd)
         };
 
         let lookup_live = |c: &ConversationEntry| -> Option<LivePaneRef> {

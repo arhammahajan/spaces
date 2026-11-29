@@ -403,6 +403,7 @@ mod tests {
             argv: vec!["sh".into(), "-c".into(), cmd],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
+            unset_env: None,
             size: PtySize {
                 cols: 80,
                 rows: 24,
@@ -511,6 +512,7 @@ mod tests {
             argv: vec!["cat".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
+            unset_env: None,
             size: PtySize {
                 cols: 80,
                 rows: 24,

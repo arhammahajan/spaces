@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -7,7 +7,7 @@ import {
   type BackendVerbResult,
   type ExitedSpace,
   type HarnessEntry,
-  type HarnessFile,
+  type HarnessProfile,
   type HookSnapshot,
   type HookSummary,
   type Pane,
@@ -15,6 +15,7 @@ import {
   type Status,
   type Window,
 } from "@spaces/types";
+import { realHomeDir } from "../plugins/profiles";
 import {
   Arbitrator,
   commandName,
@@ -49,6 +50,8 @@ export interface BackendServiceOptions {
   selfPath?: string;
   /** Config root directory (defaults to `$SPACES_DIR` or `~/.spaces`). */
   spacesDir?: string;
+  /** User home directory (defaults to real `$HOME`, used for `~/.harness` fallbacks). */
+  homeDir?: string;
   /** Optional override path for `harnesses.json`. */
   harnessesPath?: string;
   /** Optional detection registry (defaults to `defaultDetectionRegistry()`). */
@@ -111,6 +114,7 @@ export class BackendService {
 
   private readonly selfPath: string;
   private readonly spacesDir: string;
+  private readonly homeDir: string;
   private readonly harnessesPath?: string;
   private readonly registry: DetectionRegistry;
   private readonly arbitrator: Arbitrator;
@@ -131,6 +135,7 @@ export class BackendService {
     this.store = store;
     this.selfPath = options.selfPath ?? "spaces";
     this.spacesDir = options.spacesDir ?? defaultSpacesDir();
+    this.homeDir = realHomeDir(options.homeDir);
     this.harnessesPath = options.harnessesPath;
     this.registry = options.registry ?? defaultDetectionRegistry();
     this.arbitrator = new Arbitrator({ registry: this.registry });
@@ -597,7 +602,9 @@ export class BackendService {
 
   /**
    * Loads launchable harnesses from `$SPACES_HARNESSES_PATH`, `$TMUX_SPACES_HARNESSES_FILE`,
-   * or `~/.spaces/harnesses.json`.
+   * `~/.spaces/harnesses.json`, or legacy `~/.harness/harnesses.json`, normalizing both
+   * `snake_case` and legacy `camelCase` fields and merging any enabled profile directories
+   * found under `<spacesDir>/profiles/` and `~/.harness/profiles/`.
    */
   loadHarnesses(): HarnessEntry[] {
     const candidates = [
@@ -605,29 +612,55 @@ export class BackendService {
       process.env.SPACES_HARNESSES_PATH?.trim(),
       process.env.TMUX_SPACES_HARNESSES_FILE?.trim(),
       path.join(this.spacesDir, "harnesses.json"),
+      this.homeDir ? path.join(this.homeDir, ".harness", "harnesses.json") : "",
     ].filter((p): p is string => Boolean(p && p.length > 0));
 
+    let rawEntries: HarnessEntry[] = [];
     for (const filePath of candidates) {
       if (!existsSync(filePath)) {
         continue;
       }
       try {
         const raw = readFileSync(filePath, "utf8");
-        const parsed = JSON.parse(raw) as Partial<HarnessFile>;
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
         if (!Array.isArray(parsed.agents)) {
           continue;
         }
-        return parsed.agents.filter((entry) => {
-          if (entry.profiles && entry.profiles.length > 0) {
-            return true;
-          }
-          const state = (entry.binary_state ?? "").trim().toLowerCase();
-          return state === "" || state === "ok";
-        });
+        rawEntries = parsed.agents
+          .map((item) => normalizeHarnessEntry(item))
+          .filter((entry): entry is HarnessEntry => entry !== null);
+        break;
       } catch {
         continue;
       }
     }
+
+    const diskProfiles = discoverDiskProfiles(this.spacesDir, this.homeDir);
+    if (rawEntries.length > 0) {
+      const merged = rawEntries.map((entry) => {
+        const extra = diskProfiles.get(entry.name.toLowerCase());
+        if (!extra || extra.length === 0) {
+          return entry;
+        }
+        const seen = new Set(entry.profiles.map((p) => p.name.toLowerCase()));
+        const profiles = [...entry.profiles];
+        for (const p of extra) {
+          if (!seen.has(p.name.toLowerCase())) {
+            seen.add(p.name.toLowerCase());
+            profiles.push(p);
+          }
+        }
+        return { ...entry, profiles };
+      });
+      return merged.filter((entry) => {
+        if (entry.profiles && entry.profiles.length > 0) {
+          return true;
+        }
+        const state = (entry.binary_state ?? "").trim().toLowerCase();
+        return state === "" || state === "ok";
+      });
+    }
+
     return [];
   }
 
@@ -835,4 +868,128 @@ export class BackendService {
       pid: p.pid,
     };
   }
+}
+
+function asNonEmptyString(val: unknown): string {
+  return typeof val === "string" ? val.trim() : "";
+}
+
+function normalizeHarnessProfile(raw: unknown, fallbackAgent: string): HarnessProfile | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const name = asNonEmptyString(obj.name);
+  if (!name) {
+    return null;
+  }
+  const displayName = asNonEmptyString(obj.display_name) || asNonEmptyString(obj.displayName);
+  const source = asNonEmptyString(obj.source);
+  const agent = asNonEmptyString(obj.agent) || fallbackAgent;
+  return {
+    name,
+    display_name: displayName,
+    source,
+    agent,
+  };
+}
+
+function normalizeHarnessEntry(raw: unknown): HarnessEntry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const name = asNonEmptyString(obj.name);
+  if (!name) {
+    return null;
+  }
+  const binary = asNonEmptyString(obj.binary);
+  const binaryState = asNonEmptyString(obj.binary_state) || asNonEmptyString(obj.binaryState);
+  const description = asNonEmptyString(obj.description) || asNonEmptyString(obj.note);
+  const profiles: HarnessProfile[] = Array.isArray(obj.profiles)
+    ? obj.profiles
+        .map((p) => normalizeHarnessProfile(p, name))
+        .filter((p): p is HarnessProfile => p !== null)
+    : [];
+  return {
+    name,
+    binary,
+    binary_state: binaryState,
+    description,
+    profiles,
+  };
+}
+
+function discoverDiskProfiles(spacesDir: string, homeDir: string): Map<string, HarnessProfile[]> {
+  const out = new Map<string, HarnessProfile[]>();
+  const roots = [path.join(spacesDir, "profiles")];
+  if (homeDir) {
+    const harnessProfiles = path.join(homeDir, ".harness", "profiles");
+    if (path.resolve(harnessProfiles) !== path.resolve(roots[0]!)) {
+      roots.push(harnessProfiles);
+    }
+  }
+
+  for (const root of roots) {
+    if (!existsSync(root)) {
+      continue;
+    }
+    let agentDirs;
+    try {
+      agentDirs = readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const agentEntry of agentDirs) {
+      if (!agentEntry.isDirectory()) {
+        continue;
+      }
+      const agent = agentEntry.name.trim().toLowerCase();
+      if (!agent) {
+        continue;
+      }
+      let profDirs;
+      try {
+        profDirs = readdirSync(path.join(root, agentEntry.name), { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const profEntry of profDirs) {
+        if (!profEntry.isDirectory()) {
+          continue;
+        }
+        const profName = profEntry.name.trim();
+        if (!profName || profName.toLowerCase() === "default") {
+          continue;
+        }
+        const profPath = path.join(root, agentEntry.name, profEntry.name, "profile.json");
+        if (!existsSync(profPath)) {
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(readFileSync(profPath, "utf8")) as Record<string, unknown>;
+          if (parsed.enabled === false) {
+            continue;
+          }
+          const list = out.get(agent) ?? [];
+          if (!list.some((existing) => existing.name.toLowerCase() === profName.toLowerCase())) {
+            list.push({
+              name: profName,
+              display_name:
+                asNonEmptyString(parsed.display_name) ||
+                asNonEmptyString(parsed.displayName) ||
+                profName,
+              source: "store",
+              agent,
+            });
+            out.set(agent, list);
+          }
+        } catch {
+          // Ignore unreadable profile.json files.
+        }
+      }
+    }
+  }
+
+  return out;
 }

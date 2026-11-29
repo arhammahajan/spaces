@@ -306,7 +306,7 @@ function shimTargetAgent(argv: string[]): string {
     if (tok === "--") {
       return i + 1 < argv.length ? canonicalAgent(argv[i + 1]!) : "";
     }
-    if (tok === "--hold" || tok === "--attach") {
+    if (tok === "--hold" || tok === "--attach" || tok === "--detach" || tok === "-d") {
       continue;
     }
     if (

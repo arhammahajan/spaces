@@ -288,17 +288,16 @@ impl SpacesViewState {
         if self.selected >= rows.len() {
             self.selected = rows.len() - 1;
         }
-        if !rows[self.selected].is_selectable() {
-            if let Some(pos) = rows
+        if !rows[self.selected].is_selectable()
+            && let Some(pos) = rows
                 .iter()
                 .enumerate()
                 .skip(self.selected)
                 .find(|(_, r)| r.is_selectable())
                 .map(|(i, _)| i)
                 .or_else(|| rows.iter().rposition(Row::is_selectable))
-            {
-                self.selected = pos;
-            }
+        {
+            self.selected = pos;
         }
     }
 

@@ -35,8 +35,11 @@ pub struct SpawnArgs {
     /// Optional model identifier
     #[arg(long)]
     pub model: Option<String>,
-    /// Immediately attach to the spawned PTY after creation
-    #[arg(long)]
+    /// Start the PTY detached in the background instead of attaching immediately
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+    /// Legacy compatibility flag (attaching is now the default)
+    #[arg(long, hide = true, conflicts_with = "detach")]
     pub attach: bool,
     /// Arguments forwarded to the spawned command after `--`
     #[arg(last = true, allow_hyphen_values = true)]
@@ -52,9 +55,9 @@ struct SpawnOutput<'a> {
     thread: &'a Thread,
 }
 
-/// Spawns a managed thread and underlying PTY, optionally attaching immediately.
+/// Spawns a managed thread and underlying PTY, attaching immediately unless `--detach` is set.
 pub async fn run(client: RpcClient, args: SpawnArgs, json: bool) -> Result<()> {
-    let attach = args.attach;
+    let should_attach = !args.detach;
     let (spawn_res, pty_res) = spawn_thread_and_pty(&client, args).await?;
 
     let summary = SpawnOutput {
@@ -65,7 +68,7 @@ pub async fn run(client: RpcClient, args: SpawnArgs, json: bool) -> Result<()> {
         thread: &spawn_res.thread,
     };
 
-    if attach {
+    if should_attach {
         if json {
             eprintln!("{}", serde_json::to_string(&summary)?);
         } else if std::io::stderr().is_terminal() {
@@ -141,6 +144,7 @@ async fn spawn_thread_and_pty(
                 argv,
                 cwd: cwd_str,
                 env: BTreeMap::new(),
+                unset_env: None,
                 size,
             },
         )
@@ -276,6 +280,7 @@ mod tests {
                 space: Some("dev".to_owned()),
                 title: Some("t".to_owned()),
                 model: Some("m".to_owned()),
+                detach: true,
                 attach: false,
                 args: vec!["--resume".to_owned(), "abc".to_owned()],
             },

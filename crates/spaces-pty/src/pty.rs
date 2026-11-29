@@ -99,6 +99,13 @@ impl PtyChild {
         if !params.env.contains_key("TERM") && std::env::var_os("TERM").is_none() {
             cmd.env("TERM", "xterm-256color");
         }
+        if let Some(unset_env) = &params.unset_env {
+            for key in unset_env {
+                if !params.env.contains_key(key) {
+                    cmd.env_remove(key);
+                }
+            }
+        }
         cmd.envs(&params.env);
 
         // SAFETY: The closure runs in the forked child before `exec` and invokes
@@ -349,6 +356,7 @@ mod tests {
             argv: argv.into_iter().map(str::to_owned).collect(),
             cwd: "/tmp".into(),
             env,
+            unset_env: None,
             size: PtySize {
                 cols: 80,
                 rows: 24,
@@ -489,6 +497,31 @@ mod tests {
         let output = read_master_until_eof(child.master_raw_fd());
         assert!(
             output.contains("deadbeefcafebabe0123456789|pty_env_test|thr_env_test"),
+            "output={output:?}"
+        );
+        assert_eq!(child.wait_exit().expect("wait_exit"), (Some(0), None));
+    }
+
+    #[test]
+    fn pty_unsets_requested_env_vars_without_clobbering_explicit_env() {
+        let mut env = BTreeMap::new();
+        env.insert("SPACES_TEST_KEEP".into(), "explicit-value".into());
+
+        // Use PATH (guaranteed inherited) + an explicit env var also present in unset_env.
+        let mut params = base_params(
+            vec![
+                "/bin/sh",
+                "-c",
+                "printf 'HOME=%s|KEEP=%s\\n' \"${HOME:-<unset>}\" \"${SPACES_TEST_KEEP:-<unset>}\"",
+            ],
+            env,
+        );
+        params.unset_env = Some(vec!["HOME".into(), "SPACES_TEST_KEEP".into()]);
+
+        let mut child = PtyChild::spawn(&params).expect("spawn unset check");
+        let output = read_master_until_eof(child.master_raw_fd());
+        assert!(
+            output.contains("HOME=<unset>|KEEP=explicit-value"),
             "output={output:?}"
         );
         assert_eq!(child.wait_exit().expect("wait_exit"), (Some(0), None));

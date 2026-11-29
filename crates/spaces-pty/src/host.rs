@@ -694,6 +694,7 @@ mod tests {
             ],
             cwd: "/tmp".into(),
             env,
+            unset_env: None,
             size: PtySize {
                 cols: 80,
                 rows: 24,
@@ -1115,6 +1116,7 @@ mod tests {
             argv: vec!["sh".into(), "-c".into(), "sleep 60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
+            unset_env: None,
             size: PtySize {
                 cols: 80,
                 rows: 24,

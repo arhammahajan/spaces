@@ -117,10 +117,35 @@ export * from "./telemetry/aggregator";
 export * from "./telemetry/usage-collector";
 export * from "./telemetry/limits-collector";
 
+import { existsSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { SpacesDaemon } from "./server/daemon";
 
+function resolveSpacesBinary(): string | null {
+  const explicit = process.env.SPACES_BIN?.trim();
+  if (explicit && existsSync(explicit)) {
+    return explicit;
+  }
+  const repoRoot = path.resolve(import.meta.dir, "../../..");
+  const candidates = [
+    path.join(repoRoot, "target", "release", "spaces"),
+    path.join(repoRoot, "spaces"),
+    path.join(repoRoot, "target", "debug", "spaces"),
+    path.join(os.homedir(), ".local", "bin", "spaces"),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(cand)) {
+      return cand;
+    }
+  }
+  return Bun.which("spaces");
+}
+
 if (import.meta.main) {
-  const daemon = new SpacesDaemon();
+  const spacesDir =
+    process.env.SPACES_DIR?.trim() || path.join(os.homedir(), ".spaces");
+  const daemon = new SpacesDaemon({ spacesDir });
   const endpoint = daemon.start();
   console.log(
     JSON.stringify({
@@ -131,7 +156,77 @@ if (import.meta.main) {
     }),
   );
 
+  let shuttingDown = false;
+  let ptyHostProc: ReturnType<typeof Bun.spawn> | null = null;
+  let respawnTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const spawnPtyHost = (): void => {
+    if (shuttingDown) {
+      return;
+    }
+    const spacesBin = resolveSpacesBinary();
+    if (!spacesBin) {
+      console.error(
+        JSON.stringify({
+          event: "pty_host_missing_binary",
+          message: "could not locate spaces binary for __pty-host",
+        }),
+      );
+      return;
+    }
+    const proc = Bun.spawn([spacesBin, "--spaces-dir", spacesDir, "__pty-host"], {
+      stdin: "ignore",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: { ...process.env, SPACES_DIR: spacesDir },
+    });
+    ptyHostProc = proc;
+    console.log(
+      JSON.stringify({
+        event: "pty_host_started",
+        pid: proc.pid,
+        bin: spacesBin,
+      }),
+    );
+    void proc.exited.then((code) => {
+      if (ptyHostProc === proc) {
+        ptyHostProc = null;
+      }
+      if (shuttingDown) {
+        return;
+      }
+      console.error(
+        JSON.stringify({
+          event: "pty_host_exited",
+          code,
+        }),
+      );
+      respawnTimer = setTimeout(() => {
+        respawnTimer = null;
+        spawnPtyHost();
+      }, 500);
+    });
+  };
+
+  spawnPtyHost();
+
   const shutdown = () => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    if (respawnTimer) {
+      clearTimeout(respawnTimer);
+      respawnTimer = null;
+    }
+    if (ptyHostProc) {
+      try {
+        ptyHostProc.kill("SIGTERM");
+      } catch {
+        // Ignore if already exited.
+      }
+      ptyHostProc = null;
+    }
     void daemon.stop().then(() => process.exit(0));
   };
   process.on("SIGINT", shutdown);

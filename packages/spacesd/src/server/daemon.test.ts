@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -932,6 +940,99 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
     } finally {
       cli.close();
       watcher.close();
+      ptyHost.close();
+    }
+  });
+
+  test("pty.spawn resolves harness profile binaryPath, shadowHome env, prependArgs, and unset_env", async () => {
+    const { dir: spacesDir, endpoint } = createTempDaemon();
+    const customShadow = path.join(spacesDir, "profiles", "antigravity", "work", "home");
+    mkdirSync(path.dirname(customShadow), { recursive: true });
+    writeFileSync(
+      path.join(path.dirname(customShadow), "profile.json"),
+      JSON.stringify({
+        agent: "antigravity",
+        displayName: "Work",
+        enabled: true,
+        binaryPath: "/opt/custom/agy",
+        shadowHomePath: customShadow,
+        prependArgs: ["--flag-from-profile"],
+        env: { CUSTOM_PROFILE_VAR: "hello" },
+        router: false,
+      }),
+    );
+
+    const spawnedParams: PtySpawnParams[] = [];
+    const ptyHost = await connectUdsClient(endpoint.socket, {
+      onServerRequest(req) {
+        if (req.method === RPC_METHODS.PTY_SPAWN) {
+          const p = req.params as PtySpawnParams;
+          spawnedParams.push(p);
+          return { pty_id: p.env.SPACES_PTY_ID!, pid: 6161, pgid: 6161 } satisfies PtySpawnResult;
+        }
+        return { ok: true };
+      },
+    });
+    const cli = await connectUdsClient(endpoint.socket);
+
+    try {
+      await ptyHost.request(RPC_METHODS.AUTH, {
+        token: endpoint.token,
+        client_kind: "pty_host",
+        client_id: "pty-host-profile",
+        protocol_version: PROTOCOL_VERSION,
+      });
+      await cli.request(RPC_METHODS.AUTH, {
+        token: endpoint.token,
+        client_kind: "cli",
+        client_id: "cli-profile",
+        protocol_version: PROTOCOL_VERSION,
+      });
+
+      const thr = await cli.request<ThreadSpawnResult>(RPC_METHODS.THREAD_SPAWN, {
+        agent: "agy",
+        profile: "work",
+        cwd: "/tmp",
+      });
+      expect(thr.error).toBeUndefined();
+      const threadId = thr.result!.thread.id;
+
+      const spawned = await cli.request<PtySpawnResult>(RPC_METHODS.PTY_SPAWN, {
+        thread_id: threadId,
+        argv: ["agy", "--conversation", "sess-123"],
+        cwd: "/tmp",
+        env: {},
+        size: { cols: 100, rows: 30 },
+      });
+      expect(spawned.error).toBeUndefined();
+      expect(spawnedParams).toHaveLength(1);
+      const forwarded = spawnedParams[0]!;
+      expect(forwarded.argv).toEqual([
+        "/opt/custom/agy",
+        "--flag-from-profile",
+        "--conversation",
+        "sess-123",
+      ]);
+      expect(forwarded.env.HOME).toBe(customShadow);
+      expect(forwarded.env.ANTIGRAVITY_GEMINI_DIR).toBe(path.join(customShadow, ".gemini"));
+      expect(forwarded.env.DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
+      expect(forwarded.env.CUSTOM_PROFILE_VAR).toBe("hello");
+      expect(forwarded.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+      expect(forwarded.unset_env).toEqual(
+        expect.arrayContaining(["GOOGLE_GEMINI_BASE_URL", "GOOGLE_API_KEY", "GEMINI_API_KEY"]),
+      );
+
+      // Raw non-plugin commands on a plugin thread still pass through untouched.
+      await cli.request<PtySpawnResult>(RPC_METHODS.PTY_SPAWN, {
+        thread_id: threadId,
+        argv: ["sh", "-c", "echo raw"],
+        cwd: "/tmp",
+        env: {},
+        size: { cols: 80, rows: 24 },
+      });
+      expect(spawnedParams[1]!.argv).toEqual(["sh", "-c", "echo raw"]);
+    } finally {
+      cli.close();
       ptyHost.close();
     }
   });

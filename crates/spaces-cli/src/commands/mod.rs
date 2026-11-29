@@ -1,4 +1,3 @@
-pub mod agent;
 pub mod attach;
 pub mod daemon;
 pub mod doctor;

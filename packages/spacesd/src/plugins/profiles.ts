@@ -492,3 +492,138 @@ export function loadProfileConfig(
 
   return null;
 }
+
+const DEFAULT_SHARED_HOME_RELS: Record<string, { base: "home" | "data"; rel: string }> = {
+  claude: { base: "home", rel: ".claude" },
+  codex: { base: "home", rel: ".codex" },
+  gemini: { base: "home", rel: ".gemini" },
+  antigravity: { base: "home", rel: ".gemini" },
+  grok: { base: "home", rel: ".grok" },
+  copilot: { base: "home", rel: ".copilot" },
+  deepseek: { base: "home", rel: ".dsh" },
+  cline: { base: "home", rel: ".cline" },
+  opencode: { base: "data", rel: "opencode" },
+  kilo: { base: "data", rel: "kilo" },
+  pi: { base: "home", rel: path.join(".pi", "agent") },
+  qwen: { base: "home", rel: ".qwen" },
+  kimi: { base: "home", rel: ".kimi" },
+  "kimi-cli": { base: "home", rel: ".kimi" },
+  mcode: { base: "home", rel: ".mcode" },
+  fx: { base: "home", rel: ".fx" },
+  vibe: { base: "home", rel: ".vibe" },
+};
+
+/**
+ * Reports whether `candidateHomePath` points at the agent's shared dotfiles
+ * package (e.g. `~/dev/dots/<agent>`) or its default unisolated home
+ * (e.g. `~/.claude`, `~/.codex`), matching legacy Go `LaunchSpecFromPaths`.
+ * Such paths must not be injected as isolated `shadowHome` / `CLAUDE_CONFIG_DIR` /
+ * `CODEX_HOME` / `HOME` overrides.
+ */
+export function isSharedDefaultHomePath(
+  agent: string,
+  candidateHomePath: string,
+  realHome: string,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const trimmed = candidateHomePath.trim();
+  if (!trimmed || !realHome) {
+    return false;
+  }
+  const normAgent = agent.trim().toLowerCase();
+  const resolved = path.resolve(expandHomePath(trimmed, realHome));
+
+  const dotsRoots = new Set<string>([
+    path.join(realHome, "dev", "dots"),
+    path.join(realHome, "dots"),
+    path.join(realHome, ".dotfiles"),
+  ]);
+  const envDots = (env.DOTFILES_DIR ?? "").trim();
+  if (envDots) {
+    dotsRoots.add(path.resolve(expandHomePath(envDots, realHome)));
+  }
+  for (const root of dotsRoots) {
+    if (resolved === path.resolve(path.join(root, normAgent))) {
+      return true;
+    }
+  }
+
+  const sharedSpec = DEFAULT_SHARED_HOME_RELS[normAgent];
+  if (sharedSpec) {
+    const base =
+      sharedSpec.base === "data" ? path.join(realHome, ".local", "share") : realHome;
+    if (resolved === path.resolve(path.join(base, sharedSpec.rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns `profile.homePath` only when it designates an actual isolated home
+ * rather than the agent's shared dotfiles or default home directory.
+ */
+export function effectiveProfileHomePath(
+  agent: string,
+  profile: HarnessProfileConfig | null,
+  realHome: string,
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const raw = profile?.homePath?.trim();
+  if (!raw) {
+    return undefined;
+  }
+  if (isSharedDefaultHomePath(agent, raw, realHome, env)) {
+    return undefined;
+  }
+  return raw;
+}
+
+/**
+ * Loads the effective profile config for an interactive launch.
+ * When `requestedProfile` is omitted/empty, falls back to loading the stored
+ * `"default"` profile (if one exists) so user defaults such as `router: false`
+ * and custom `binaryPath` are honored without breaking bare launches on hosts
+ * that have no `default/profile.json`.
+ */
+export function loadEffectiveProfileConfig(
+  agent: string,
+  requestedProfile: string | undefined,
+  opts?: LoadProfileConfigOptions,
+): { profile: HarnessProfileConfig | null; isExplicit: boolean; isExplicitNamed: boolean } {
+  const trimmed = (requestedProfile ?? "").trim();
+  if (trimmed) {
+    const profile = loadProfileConfig(agent, trimmed, opts);
+    const isDefault = trimmed.toLowerCase() === "default";
+    return {
+      profile,
+      isExplicit: true,
+      isExplicitNamed: Boolean(profile && !isDefault),
+    };
+  }
+  const profile = loadProfileConfig(agent, "default", opts);
+  return {
+    profile,
+    isExplicit: false,
+    isExplicitNamed: false,
+  };
+}
+
+/**
+ * Resolves the `harness-restore-env.sh` helper script used as `BASH_ENV` by
+ * shadow-HOME agents (e.g. Antigravity), checking `<spacesDir>` first and
+ * falling back to `<realHome>/.harness` when present on disk.
+ */
+export function resolveRestoreEnvScriptPath(spacesDir: string, realHome: string): string {
+  const spacesScript = path.join(spacesDir, "harness-restore-env.sh");
+  if (existsSync(spacesScript)) {
+    return spacesScript;
+  }
+  if (realHome) {
+    const harnessScript = path.join(realHome, ".harness", "harness-restore-env.sh");
+    if (existsSync(harnessScript)) {
+      return harnessScript;
+    }
+  }
+  return spacesScript;
+}

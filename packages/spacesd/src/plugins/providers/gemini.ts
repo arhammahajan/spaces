@@ -10,7 +10,12 @@ import {
   runStandardStopAndFlush,
 } from "../helpers/launch";
 import { normalizeEpochMs } from "../helpers/sqlite-store";
-import { defaultSpacesDir, loadProfileConfig, realHomeDir } from "../profiles";
+import {
+  defaultSpacesDir,
+  loadEffectiveProfileConfig,
+  loadProfileConfig,
+  realHomeDir,
+} from "../profiles";
 import type {
   AccessLevel,
   ConversationListOptions,
@@ -465,12 +470,10 @@ export class GeminiPlugin implements HarnessPlugin {
     const spacesDir =
       req.spacesDir ?? this.spacesDir ?? defaultSpacesDir(baseHome, reqEnv);
 
-    const profile = req.profile
-      ? loadProfileConfig(this.spec.id, req.profile, {
-          homeDir: baseHome,
-          spacesDir,
-        })
-      : null;
+    const { profile } = loadEffectiveProfileConfig(this.spec.id, req.profile, {
+      homeDir: baseHome,
+      spacesDir,
+    });
 
     return buildStandardInteractiveLaunch(
       this.spec,

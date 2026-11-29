@@ -2577,8 +2577,8 @@ fn build_stacked_bar_chart(
                     let row_mid = ((r as f64 + 0.5) / plot_h as f64 * peak).min(tot);
                     let mut chosen = 0usize;
                     let mut cum = 0.0;
-                    for s in 0..4 {
-                        cum += day_slots[i][s];
+                    for (s, &slot_val) in day_slots[i].iter().enumerate() {
+                        cum += slot_val;
                         if row_mid <= cum || s == 3 {
                             chosen = s;
                             break;
@@ -2713,7 +2713,7 @@ fn build_activity_heatmap(daily: &[DailyBucket], width: usize, now_ms: i64) -> V
     for (w, &pos) in col_starts.iter().enumerate() {
         let (_, m, _) = civil_from_days(start_sun + w as i64 * 7);
         if w == 0 || m != last_month {
-            if pos as isize >= last_end + 1 && pos + 3 <= hdr.len() {
+            if pos as isize > last_end && pos + 3 <= hdr.len() {
                 for (k, ch) in month_abbr(m).chars().enumerate() {
                     hdr[pos + k] = ch;
                 }

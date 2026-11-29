@@ -739,12 +739,12 @@ impl InboxViewState {
                 color,
                 count: j - i,
             });
-            for k in i..j {
+            for (k, item) in items.iter().enumerate().take(j).skip(i) {
                 entries.push(InboxEntry::Primary(k));
                 if let InboxItem::Live {
                     space_idx,
                     pane_idx,
-                } = items[k]
+                } = *item
                 {
                     let sp = &self.spaces[space_idx];
                     let p = &sp.panes[pane_idx];

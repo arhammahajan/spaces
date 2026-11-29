@@ -5,4 +5,4 @@ import type { ThreadId } from "./ThreadId";
 /**
  * Params for `pty.spawn`.
  */
-export type PtySpawnParams = { thread_id: ThreadId, argv: Array<string>, cwd: string, env: { [key in string]?: string }, size: PtySize, };
+export type PtySpawnParams = { thread_id: ThreadId, argv: Array<string>, cwd: string, env: { [key in string]?: string }, unset_env?: Array<string>, size: PtySize, };

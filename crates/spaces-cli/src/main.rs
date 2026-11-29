@@ -10,7 +10,6 @@ use clap::{Parser, Subcommand};
 use spaces_types::DaemonPingResult;
 use spaces_types::rpc::rpc_methods;
 
-use crate::commands::agent::AgentArgs;
 use crate::commands::attach::AttachArgs;
 use crate::commands::daemon::DaemonArgs;
 use crate::commands::handoff::HandoffArgs;
@@ -75,8 +74,6 @@ pub enum Command {
     Next,
     /// Poll a pane or space until it reaches a target status
     Wait(WaitArgs),
-    /// Launch a coding agent in a new window/tab via spacesd
-    Agent(AgentArgs),
     /// Send literal text + Enter to a target pane
     Prompt(PromptArgs),
     /// Capture and print a pane's viewport text
@@ -218,7 +215,6 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Command::Panes(args) => commands::panes::run(client, args, cli.json).await,
         Command::Next => commands::next::run(client, cli.json).await,
         Command::Wait(args) => commands::wait::run(client, args).await,
-        Command::Agent(args) => commands::agent::run(client, args).await,
         Command::Prompt(args) => commands::prompt::run_prompt(client, args).await,
         Command::Read(args) => commands::prompt::run_read(client, args).await,
         Command::Resurrect(args) => commands::resurrect::run(client, args, cli.json).await,
@@ -280,7 +276,6 @@ mod tests {
             "fix bug",
             "--model",
             "claude-sonnet",
-            "--attach",
             "--",
             "--resume",
             "sess_1",
@@ -297,8 +292,25 @@ mod tests {
                 assert_eq!(args.space.as_deref(), Some("main"));
                 assert_eq!(args.title.as_deref(), Some("fix bug"));
                 assert_eq!(args.model.as_deref(), Some("claude-sonnet"));
-                assert!(args.attach);
+                assert!(!args.detach);
                 assert_eq!(args.args, vec!["--resume", "sess_1"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let detached =
+            Cli::try_parse_from(["spaces", "spawn", "claude", "-d"]).expect("parse spawn -d");
+        match detached.command {
+            Command::Spawn(args) => assert!(args.detach),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let legacy_attach = Cli::try_parse_from(["spaces", "spawn", "claude", "--attach"])
+            .expect("parse spawn --attach");
+        match legacy_attach.command {
+            Command::Spawn(args) => {
+                assert!(!args.detach);
+                assert!(args.attach);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -474,19 +486,6 @@ mod tests {
                 "done",
                 "--timeout",
                 "30s"
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "spaces",
-                "agent",
-                "claude",
-                "--profile",
-                "work",
-                "--",
-                "--resume",
-                "abc"
             ])
             .is_ok()
         );

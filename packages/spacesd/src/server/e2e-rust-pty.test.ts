@@ -103,6 +103,7 @@ describe("Cross-language E2E: Rust __pty-host + spaces CLI <-> TS spacesd", () =
         "--json",
         "spawn",
         bunBin,
+        "--detach",
         "--cwd",
         "/tmp",
         "--",

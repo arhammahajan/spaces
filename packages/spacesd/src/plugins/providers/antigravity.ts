@@ -25,9 +25,12 @@ import {
 } from "../helpers/sqlite-store";
 import {
   defaultSpacesDir,
+  effectiveProfileHomePath,
+  loadEffectiveProfileConfig,
   loadProfileConfig,
   loadRouterConfig,
   realHomeDir,
+  resolveRestoreEnvScriptPath,
 } from "../profiles";
 import {
   HeadlessUnsupportedError,
@@ -726,24 +729,46 @@ export class AntigravityPlugin implements HarnessPlugin {
     const spacesDir =
       req.spacesDir ?? this.spacesDir ?? defaultSpacesDir(baseHome, reqEnv);
 
-    const profile = req.profile
-      ? loadProfileConfig(this.spec.id, req.profile, {
-          homeDir: baseHome,
-          spacesDir,
-        })
-      : null;
+    const { profile } = loadEffectiveProfileConfig(
+      this.spec.id,
+      req.profile,
+      {
+        homeDir: baseHome,
+        spacesDir,
+      },
+    );
     if (profile && !profile.enabled) {
-      throw new Error(`profile disabled for ${this.spec.id}: ${req.profile}`);
+      throw new Error(`profile disabled for ${this.spec.id}: ${req.profile || "default"}`);
     }
 
     const routerEnabled =
       req.noRouter === true ? false : profile ? profile.router : true;
 
+    const effectiveHome = effectiveProfileHomePath(this.spec.id, profile, baseHome, reqEnv);
     let shadowHome: string | undefined;
     if (profile?.shadowHomePath) {
       shadowHome = profile.shadowHomePath;
-    } else if (profile?.homePath) {
-      shadowHome = profile.homePath;
+    } else if (effectiveHome) {
+      shadowHome = effectiveHome;
+    } else if (profile && !routerEnabled) {
+      // Match legacy Go LaunchSpecFromPaths: antigravity profiles without an
+      // explicit shadowHomePath still isolate into profiles/antigravity/<name>/home.
+      const spacesDefaultHome = path.join(spacesDir, "profiles", "antigravity", profile.name, "home");
+      const harnessDefaultHome = path.join(
+        baseHome,
+        ".harness",
+        "profiles",
+        "antigravity",
+        profile.name,
+        "home",
+      );
+      if (existsSync(spacesDefaultHome)) {
+        shadowHome = spacesDefaultHome;
+      } else if (existsSync(harnessDefaultHome)) {
+        shadowHome = harnessDefaultHome;
+      } else {
+        shadowHome = spacesDefaultHome;
+      }
     } else if (routerEnabled) {
       shadowHome = path.join(spacesDir, "profiles", "antigravity", "router", "home");
     }
@@ -792,7 +817,22 @@ export class AntigravityPlugin implements HarnessPlugin {
       env.DBUS_SESSION_BUS_ADDRESS = "disabled:";
       env.ANTIGRAVITY_CREDENTIAL_SCOPE = `harness-profile-${scopeHash}`;
       env.HARNESS_REAL_HOME = baseHome;
-      env.BASH_ENV = path.join(spacesDir, "harness-restore-env.sh");
+      if (reqEnv.XDG_CONFIG_HOME) {
+        env.HARNESS_REAL_XDG_CONFIG_HOME = reqEnv.XDG_CONFIG_HOME;
+      }
+      if (reqEnv.XDG_DATA_HOME) {
+        env.HARNESS_REAL_XDG_DATA_HOME = reqEnv.XDG_DATA_HOME;
+      }
+      if (reqEnv.XDG_STATE_HOME) {
+        env.HARNESS_REAL_XDG_STATE_HOME = reqEnv.XDG_STATE_HOME;
+      }
+      if (reqEnv.XDG_CACHE_HOME) {
+        env.HARNESS_REAL_XDG_CACHE_HOME = reqEnv.XDG_CACHE_HOME;
+      }
+      if (reqEnv.DBUS_SESSION_BUS_ADDRESS) {
+        env.HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS = reqEnv.DBUS_SESSION_BUS_ADDRESS;
+      }
+      env.BASH_ENV = resolveRestoreEnvScriptPath(spacesDir, baseHome);
 
       unsetEnv.push(...SHADOW_UNSET_ENV);
     }

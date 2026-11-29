@@ -161,11 +161,15 @@ async fn start_daemon(
     fs::create_dir_all(spaces_dir)
         .with_context(|| format!("failed to create {}", spaces_dir.display()))?;
 
+    let self_bin = std::env::current_exe().ok();
+
     if foreground {
-        let status = Command::new(&bun)
-            .arg("run")
-            .arg(&entry)
-            .env("SPACES_DIR", spaces_dir)
+        let mut cmd = Command::new(&bun);
+        cmd.arg("run").arg(&entry).env("SPACES_DIR", spaces_dir);
+        if let Some(ref exe) = self_bin {
+            cmd.env("SPACES_BIN", exe);
+        }
+        let status = cmd
             .status()
             .context("failed to run spacesd in foreground")?;
         if !status.success() {
@@ -182,15 +186,17 @@ async fn start_daemon(
         .with_context(|| format!("failed to open {}", log_path.display()))?;
     let log_err = log_out.try_clone()?;
 
-    let mut child = Command::new(&bun)
-        .arg("run")
+    let mut cmd = Command::new(&bun);
+    cmd.arg("run")
         .arg(&entry)
         .env("SPACES_DIR", spaces_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .context("failed to spawn spacesd")?;
+        .stderr(Stdio::from(log_err));
+    if let Some(ref exe) = self_bin {
+        cmd.env("SPACES_BIN", exe);
+    }
+    let mut child = cmd.spawn().context("failed to spawn spacesd")?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {

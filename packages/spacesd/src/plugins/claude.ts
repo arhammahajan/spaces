@@ -30,6 +30,8 @@ import {
 import { parseJsonOrJsonlLog } from "./helpers/json-store";
 import {
   defaultSpacesDir,
+  effectiveProfileHomePath,
+  loadEffectiveProfileConfig,
   loadProfileConfig,
   loadRouterConfig,
   realHomeDir,
@@ -616,19 +618,16 @@ export class ClaudePlugin implements HarnessPlugin {
       baseEnv,
     );
 
-    const profileName = (req.profile ?? "").trim();
-    let profile: HarnessProfileConfig | null = null;
-    if (profileName) {
-      profile = loadProfileConfig("claude", profileName, {
-        homeDir: realHome,
-        spacesDir,
-      });
-      if (profile && !profile.enabled) {
-        throw new Error(`profile disabled: claude/${profile.name}`);
-      }
+    const { profile, isExplicit } = loadEffectiveProfileConfig("claude", req.profile, {
+      homeDir: realHome,
+      spacesDir,
+    });
+    if (profile && !profile.enabled) {
+      throw new Error(`profile disabled: claude/${profile.name}`);
     }
 
     const shadowHome = profile?.shadowHomePath?.trim() || undefined;
+    const effectiveHome = effectiveProfileHomePath("claude", profile, realHome, baseEnv);
     const routerEnabled = !req.noRouter && (profile ? profile.router : true);
 
     const env: Record<string, string> = {};
@@ -649,11 +648,11 @@ export class ClaudePlugin implements HarnessPlugin {
 
     if (shadowHome) {
       env.CLAUDE_CONFIG_DIR = shadowHome;
-    } else if (profile?.homePath?.trim()) {
-      env.CLAUDE_CONFIG_DIR = profile.homePath.trim();
+    } else if (effectiveHome) {
+      env.CLAUDE_CONFIG_DIR = effectiveHome;
     }
 
-    if (profile) {
+    if (isExplicit && profile) {
       env.HARNESS_PROFILE = profile.name;
     }
 
@@ -667,7 +666,7 @@ export class ClaudePlugin implements HarnessPlugin {
     }
 
     const unsetEnvList: string[] = ["HARNESS_AGENT"];
-    if (!profile) {
+    if (!isExplicit || !profile) {
       unsetEnvList.push("HARNESS_PROFILE");
     }
     if (!routerEnabled) {
