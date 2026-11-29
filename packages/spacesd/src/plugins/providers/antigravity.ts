@@ -30,6 +30,8 @@ import {
   loadProfileConfig,
   loadRouterConfig,
   realHomeDir,
+  resolveRealDBusAddress,
+  resolveRealXdgPaths,
   resolveRestoreEnvScriptPath,
 } from "../profiles";
 import {
@@ -804,43 +806,6 @@ export class AntigravityPlugin implements HarnessPlugin {
       env.HARNESS_PROFILE = explicitProfile;
     }
 
-    if (shadowHome) {
-      const geminiDir = path.join(shadowHome, ".gemini");
-      const scopeHash = createHash("sha256")
-        .update(shadowHome)
-        .digest("hex")
-        .slice(0, 6);
-
-      env.HOME = shadowHome;
-      env.XDG_CONFIG_HOME = path.join(shadowHome, ".config");
-      env.XDG_DATA_HOME = path.join(shadowHome, ".local", "share");
-      env.XDG_STATE_HOME = path.join(shadowHome, ".local", "state");
-      env.XDG_CACHE_HOME = path.join(shadowHome, ".cache");
-      env.ANTIGRAVITY_GEMINI_DIR = geminiDir;
-      env.GEMINI_HOME = geminiDir;
-      env.DBUS_SESSION_BUS_ADDRESS = "disabled:";
-      env.ANTIGRAVITY_CREDENTIAL_SCOPE = `harness-profile-${scopeHash}`;
-      env.HARNESS_REAL_HOME = baseHome;
-      if (reqEnv.XDG_CONFIG_HOME) {
-        env.HARNESS_REAL_XDG_CONFIG_HOME = reqEnv.XDG_CONFIG_HOME;
-      }
-      if (reqEnv.XDG_DATA_HOME) {
-        env.HARNESS_REAL_XDG_DATA_HOME = reqEnv.XDG_DATA_HOME;
-      }
-      if (reqEnv.XDG_STATE_HOME) {
-        env.HARNESS_REAL_XDG_STATE_HOME = reqEnv.XDG_STATE_HOME;
-      }
-      if (reqEnv.XDG_CACHE_HOME) {
-        env.HARNESS_REAL_XDG_CACHE_HOME = reqEnv.XDG_CACHE_HOME;
-      }
-      if (reqEnv.DBUS_SESSION_BUS_ADDRESS) {
-        env.HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS = reqEnv.DBUS_SESSION_BUS_ADDRESS;
-      }
-      env.BASH_ENV = resolveRestoreEnvScriptPath(spacesDir, baseHome);
-
-      unsetEnv.push(...SHADOW_UNSET_ENV);
-    }
-
     if (routerEnabled) {
       const explicitHome = req.homeDir ?? this.homeDir;
       const routerEnvInput =
@@ -871,6 +836,56 @@ export class AntigravityPlugin implements HarnessPlugin {
 
     if (profile?.env) {
       Object.assign(env, profile.env);
+    }
+
+    if (shadowHome) {
+      const geminiDir = path.join(shadowHome, ".gemini");
+      const scopeHash = createHash("sha256")
+        .update(shadowHome)
+        .digest("hex")
+        .slice(0, 6);
+      const realXdg = resolveRealXdgPaths(baseHome, reqEnv, spacesDir);
+      const realDBus = resolveRealDBusAddress(reqEnv);
+      const restoreScript = resolveRestoreEnvScriptPath(spacesDir, baseHome);
+
+      // Apply the credential-store boundary after profile.env overrides so the
+      // profile cannot reconnect to a desktop keyring or another provider's home.
+      env.HOME = shadowHome;
+      env.XDG_CONFIG_HOME = path.join(shadowHome, ".config");
+      env.XDG_DATA_HOME = path.join(shadowHome, ".local", "share");
+      env.XDG_STATE_HOME = path.join(shadowHome, ".local", "state");
+      env.XDG_CACHE_HOME = path.join(shadowHome, ".cache");
+      env.ANTIGRAVITY_GEMINI_DIR = geminiDir;
+      env.GEMINI_HOME = geminiDir;
+      env.DBUS_SESSION_BUS_ADDRESS = "disabled:";
+      env.ANTIGRAVITY_CREDENTIAL_SCOPE = `harness-profile-${scopeHash}`;
+
+      // Record real user HOME, XDG_*, and D-Bus so child bash shells spawned by
+      // agy source BASH_ENV and regain access to tools such as gh, git, and ssh.
+      env.HARNESS_REAL_HOME = baseHome;
+      env.HARNESS_REAL_XDG_CONFIG_HOME = realXdg.configHome;
+      env.HARNESS_REAL_XDG_DATA_HOME = realXdg.dataHome;
+      env.HARNESS_REAL_XDG_STATE_HOME = realXdg.stateHome;
+      env.HARNESS_REAL_XDG_CACHE_HOME = realXdg.cacheHome;
+      if (realDBus) {
+        env.HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS = realDBus;
+      }
+
+      const prevBashEnv = (profile?.env?.BASH_ENV ?? reqEnv.BASH_ENV ?? "").trim();
+      if (
+        prevBashEnv &&
+        prevBashEnv !== restoreScript &&
+        !prevBashEnv.endsWith("/harness-restore-env.sh")
+      ) {
+        env.HARNESS_PREV_BASH_ENV = prevBashEnv;
+      } else if (reqEnv.HARNESS_PREV_BASH_ENV?.trim()) {
+        env.HARNESS_PREV_BASH_ENV = reqEnv.HARNESS_PREV_BASH_ENV.trim();
+      }
+      env.BASH_ENV = restoreScript;
+
+      delete env.ANTIGRAVITY_APP_DATA_DIR;
+      delete env.ANTIGRAVITY_CONFIG_REL_DIR;
+      unsetEnv.push(...SHADOW_UNSET_ENV);
     }
 
     return {

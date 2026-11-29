@@ -1,6 +1,15 @@
-import { existsSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { SPACES_CONFIG_DIR_NAME } from "@spaces/types";
 import type { HarnessProfileConfig } from "./types";
 
@@ -609,18 +618,166 @@ export function loadEffectiveProfileConfig(
   };
 }
 
+export const RESTORE_ENV_SCRIPT_NAME = "harness-restore-env.sh";
+
+export const RESTORE_ENV_SCRIPT_BODY = `# Managed by harness: restore real user HOME, XDG, and D-Bus for child
+# bash shells spawned by shadow-HOME agents (e.g. antigravity CLI).
+if [ -n "\${HARNESS_REAL_HOME:-}" ]; then
+    export HOME="$HARNESS_REAL_HOME"
+fi
+if [ -n "\${HARNESS_REAL_XDG_CONFIG_HOME:-}" ]; then
+    export XDG_CONFIG_HOME="$HARNESS_REAL_XDG_CONFIG_HOME"
+fi
+if [ -n "\${HARNESS_REAL_XDG_DATA_HOME:-}" ]; then
+    export XDG_DATA_HOME="$HARNESS_REAL_XDG_DATA_HOME"
+fi
+if [ -n "\${HARNESS_REAL_XDG_STATE_HOME:-}" ]; then
+    export XDG_STATE_HOME="$HARNESS_REAL_XDG_STATE_HOME"
+fi
+if [ -n "\${HARNESS_REAL_XDG_CACHE_HOME:-}" ]; then
+    export XDG_CACHE_HOME="$HARNESS_REAL_XDG_CACHE_HOME"
+fi
+if [ -n "\${HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="$HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS"
+elif [ "\${DBUS_SESSION_BUS_ADDRESS:-}" = "disabled:" ]; then
+    unset DBUS_SESSION_BUS_ADDRESS
+fi
+if [ -n "\${HARNESS_PREV_BASH_ENV:-}" ]; then
+    export BASH_ENV="$HARNESS_PREV_BASH_ENV"
+    unset HARNESS_PREV_BASH_ENV
+    if [ -r "$BASH_ENV" ]; then
+        . "$BASH_ENV"
+    fi
+else
+    unset BASH_ENV
+fi
+`;
+
+export interface RealXdgPaths {
+  configHome: string;
+  dataHome: string;
+  stateHome: string;
+  cacheHome: string;
+}
+
+/**
+ * Resolves the user's real XDG base directories (matching Go `harnessenv.DefaultPaths`),
+ * ignoring shadow-home paths (`/.spaces/`, `/.harness/`) and relative paths so
+ * child shells spawned by shadow-HOME agents always restore real XDG defaults
+ * (such as `~/.config` for `gh` auth).
+ */
+export function resolveRealXdgPaths(
+  realHome: string,
+  env: Record<string, string | undefined> = process.env,
+  spacesDir?: string,
+): RealXdgPaths {
+  const normSpacesDir = spacesDir?.trim()
+    ? path.resolve(spacesDir.trim()).replaceAll("\\", "/")
+    : "";
+  const isShadowPath = (candidate: string): boolean => {
+    if (containsShadowMarker(candidate)) {
+      return true;
+    }
+    if (normSpacesDir) {
+      const resolved = path.resolve(candidate).replaceAll("\\", "/");
+      if (resolved === normSpacesDir || resolved.startsWith(`${normSpacesDir}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const pick = (envKey: string, realEnvKey: string, fallback: string): string => {
+    for (const key of [envKey, realEnvKey]) {
+      const val = (env[key] ?? "").trim();
+      if (val !== "" && path.isAbsolute(val) && !isShadowPath(val)) {
+        return val;
+      }
+    }
+    return fallback;
+  };
+  return {
+    configHome: pick(
+      "XDG_CONFIG_HOME",
+      "HARNESS_REAL_XDG_CONFIG_HOME",
+      path.join(realHome, ".config"),
+    ),
+    dataHome: pick(
+      "XDG_DATA_HOME",
+      "HARNESS_REAL_XDG_DATA_HOME",
+      path.join(realHome, ".local", "share"),
+    ),
+    stateHome: pick(
+      "XDG_STATE_HOME",
+      "HARNESS_REAL_XDG_STATE_HOME",
+      path.join(realHome, ".local", "state"),
+    ),
+    cacheHome: pick(
+      "XDG_CACHE_HOME",
+      "HARNESS_REAL_XDG_CACHE_HOME",
+      path.join(realHome, ".cache"),
+    ),
+  };
+}
+
+/**
+ * Resolves the real user D-Bus session bus address, skipping `"disabled:"`
+ * set by shadow-HOME isolation and falling back to `HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS`.
+ */
+export function resolveRealDBusAddress(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  for (const key of ["DBUS_SESSION_BUS_ADDRESS", "HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS"]) {
+    const val = (env[key] ?? "").trim();
+    if (val !== "" && val !== "disabled:") {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Atomically writes `<spacesDir>/harness-restore-env.sh` (mode `0644`) when
+ * missing or stale and returns its path.
+ */
+export function ensureRestoreEnvScript(spacesDir: string): string {
+  const target = path.join(spacesDir, RESTORE_ENV_SCRIPT_NAME);
+  try {
+    if (existsSync(target) && readFileSync(target, "utf8") === RESTORE_ENV_SCRIPT_BODY) {
+      return target;
+    }
+  } catch {
+    // Fall through and rewrite atomically.
+  }
+
+  mkdirSync(spacesDir, { recursive: true });
+  const tmpPath = path.join(spacesDir, `.${RESTORE_ENV_SCRIPT_NAME}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmpPath, RESTORE_ENV_SCRIPT_BODY, { encoding: "utf8", mode: 0o644 });
+    chmodSync(tmpPath, 0o644);
+    renameSync(tmpPath, target);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw err;
+  }
+  return target;
+}
+
 /**
  * Resolves the `harness-restore-env.sh` helper script used as `BASH_ENV` by
  * shadow-HOME agents (e.g. Antigravity), checking `<spacesDir>` first and
  * falling back to `<realHome>/.harness` when present on disk.
  */
 export function resolveRestoreEnvScriptPath(spacesDir: string, realHome: string): string {
-  const spacesScript = path.join(spacesDir, "harness-restore-env.sh");
+  const spacesScript = path.join(spacesDir, RESTORE_ENV_SCRIPT_NAME);
   if (existsSync(spacesScript)) {
     return spacesScript;
   }
   if (realHome) {
-    const harnessScript = path.join(realHome, ".harness", "harness-restore-env.sh");
+    const harnessScript = path.join(realHome, ".harness", RESTORE_ENV_SCRIPT_NAME);
     if (existsSync(harnessScript)) {
       return harnessScript;
     }

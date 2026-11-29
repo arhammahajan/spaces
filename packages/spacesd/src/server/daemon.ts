@@ -151,7 +151,7 @@ import { canonicalAgent as canonicalHookAgent, HookIngestor } from "../hooks/ing
 import { OpenCodeSseManager, type OpenCodeWatchTarget } from "../hooks/opencode-sse";
 import { computeStatusBar } from "../hooks/statusbar";
 import { IssueTrackerRegistry } from "../issues/registry";
-import { realHomeDir } from "../plugins/profiles";
+import { ensureRestoreEnvScript, realHomeDir } from "../plugins/profiles";
 import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import type { HarnessPluginRegistry } from "../plugins/registry";
 import type { DeltaCursor, HeadlessSession } from "../plugins/types";
@@ -2700,11 +2700,17 @@ export class SpacesDaemon {
     }
 
     const extraArgs = p.argv.slice(1);
+    const callerEnv = p.env && typeof p.env === "object" ? p.env : undefined;
+    const launchEnv =
+      callerEnv && Object.keys(callerEnv).length > 0
+        ? { ...process.env, ...callerEnv }
+        : process.env;
     const launch = plugin.buildInteractiveLaunch({
       cwd: p.cwd || thread.cwd,
       ...(thread.profile ? { profile: thread.profile } : {}),
       ...(thread.model ? { model: thread.model } : {}),
       ...(extraArgs.length > 0 ? { extraArgs } : {}),
+      env: launchEnv,
       spacesDir: this.spacesDir,
     });
 
@@ -2717,6 +2723,13 @@ export class SpacesDaemon {
     }
 
     const env: Record<string, string> = { ...launch.env };
+    if (env.BASH_ENV && env.BASH_ENV.endsWith("/harness-restore-env.sh")) {
+      try {
+        env.BASH_ENV = ensureRestoreEnvScript(this.spacesDir);
+      } catch {
+        // Best-effort restore script materialization.
+      }
+    }
     const baseHome = realHomeDir();
     if (baseHome) {
       const dataHome = path.join(baseHome, ".local", "share");

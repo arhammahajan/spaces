@@ -11,6 +11,9 @@ import {
   type GeminiSpawnedProcess,
 } from "./gemini/executor";
 import {
+  ensureRestoreEnvScript,
+} from "../profiles";
+import {
   HeadlessUnsupportedError,
   type HeadlessTurnEvent,
   type InteractiveLaunchSpec,
@@ -235,6 +238,10 @@ describe("AntigravityPlugin", () => {
       DBUS_SESSION_BUS_ADDRESS: "disabled:",
       ANTIGRAVITY_CREDENTIAL_SCOPE: `harness-profile-${expectedHash}`,
       HARNESS_REAL_HOME: homeDir,
+      HARNESS_REAL_XDG_CONFIG_HOME: path.join(homeDir, ".config"),
+      HARNESS_REAL_XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
+      HARNESS_REAL_XDG_STATE_HOME: path.join(homeDir, ".local", "state"),
+      HARNESS_REAL_XDG_CACHE_HOME: path.join(homeDir, ".cache"),
       BASH_ENV: path.join(spacesDir, "harness-restore-env.sh"),
       GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:4123",
       GEMINI_API_KEY: "router-secret",
@@ -251,6 +258,113 @@ describe("AntigravityPlugin", () => {
     );
     expect(launch.unsetEnv).not.toContain("GEMINI_API_KEY");
     expect(launch.unsetEnv).not.toContain("HARNESS_PROFILE");
+  });
+
+  test("buildInteractiveLaunch BASH_ENV restores real HOME, XDG dirs (for gh auth), D-Bus, and chains prior BASH_ENV", () => {
+    const profileDir = path.join(spacesDir, "profiles", "antigravity", "pratham");
+    const shadowHome = path.join(profileDir, "home");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(
+      path.join(profileDir, "profile.json"),
+      JSON.stringify({
+        agent: "antigravity",
+        name: "pratham",
+        enabled: true,
+        router: false,
+        shadow_home_path: shadowHome,
+        env: {
+          HOME: "/attempted-escape",
+          XDG_CONFIG_HOME: "/attempted-escape/.config",
+          DBUS_SESSION_BUS_ADDRESS: "unix:path=/attempted-escape/bus",
+          ANTIGRAVITY_CONFIG_REL_DIR: "/attempted-escape",
+          BROWSER: "my-browser",
+        },
+      }),
+    );
+
+    const scriptPath = ensureRestoreEnvScript(spacesDir);
+    const plugin = new AntigravityPlugin({ homeDir, spacesDir });
+
+    // Host has no XDG_* set (standard Linux default), real D-Bus set, and no prior BASH_ENV.
+    const launch = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      profile: "pratham",
+      env: {
+        HOME: homeDir,
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      },
+    });
+
+    // Profile env cannot break shadow-HOME credential isolation.
+    expect(launch.env.HOME).toBe(shadowHome);
+    expect(launch.env.XDG_CONFIG_HOME).toBe(path.join(shadowHome, ".config"));
+    expect(launch.env.DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
+    expect(launch.env.ANTIGRAVITY_CONFIG_REL_DIR).toBeUndefined();
+    expect(launch.unsetEnv).toContain("ANTIGRAVITY_CONFIG_REL_DIR");
+    expect(launch.env.BROWSER).toBe("my-browser");
+    expect(launch.env.BASH_ENV).toBe(scriptPath);
+
+    // Real bash spawned by agy restores HOME, all XDG_* dirs, D-Bus, and unsets BASH_ENV.
+    const proc1 = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `printf '%s|%s|%s|%s|%s|%s|%s\\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$DBUS_SESSION_BUS_ADDRESS" "\${BASH_ENV:-}"; HOME=/tmp/custom-nested bash -c 'printf "%s\\n" "$HOME"'`,
+      ],
+      {
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          ...launch.env,
+        },
+      },
+    );
+    expect(proc1.exitCode).toBe(0);
+    const lines1 = new TextDecoder().decode(proc1.stdout).trim().split("\n");
+    expect(lines1).toEqual([
+      [
+        homeDir,
+        path.join(homeDir, ".config"),
+        path.join(homeDir, ".local", "share"),
+        path.join(homeDir, ".local", "state"),
+        path.join(homeDir, ".cache"),
+        "unix:path=/run/user/1000/bus",
+        "",
+      ].join("|"),
+      "/tmp/custom-nested",
+    ]);
+
+    // Prior BASH_ENV is chained and disabled D-Bus is unset when originally unset.
+    const priorScript = path.join(tmpRoot, "prior.sh");
+    writeFileSync(priorScript, "export PRIOR_MARKER=ok\n");
+    const launchChained = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      profile: "pratham",
+      env: {
+        HOME: path.join(spacesDir, "profiles", "antigravity", "other", "home"),
+        XDG_CONFIG_HOME: path.join(spacesDir, "profiles", "antigravity", "other", "home", ".config"),
+        DBUS_SESSION_BUS_ADDRESS: "disabled:",
+        BASH_ENV: priorScript,
+      },
+    });
+    expect(launchChained.env.HARNESS_REAL_XDG_CONFIG_HOME).toBe(path.join(homeDir, ".config"));
+    expect(launchChained.env.HARNESS_REAL_DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(launchChained.env.HARNESS_PREV_BASH_ENV).toBe(priorScript);
+
+    const proc2 = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `printf '%s|%s|%s\\n' "\${DBUS_SESSION_BUS_ADDRESS+set}" "\${PRIOR_MARKER:-}" "\${BASH_ENV:-}"`,
+      ],
+      {
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          ...launchChained.env,
+        },
+      },
+    );
+    expect(proc2.exitCode).toBe(0);
+    expect(new TextDecoder().decode(proc2.stdout).trim()).toBe(`|ok|${priorScript}`);
   });
 
   test("buildInteractiveLaunch router default model, flag deduplication, access levels, and noRouter", () => {
