@@ -165,7 +165,7 @@ async fn attach_with_io<W: AsyncWrite + Unpin>(
     let mut pty_attached = false;
 
     let session_result: Result<ExitReason> = async {
-        let _attach_res: PtyAttachResult = client
+        let attach_res: PtyAttachResult = client
             .call(
                 rpc_methods::PTY_ATTACH,
                 PtyAttachParams {
@@ -177,6 +177,10 @@ async fn attach_with_io<W: AsyncWrite + Unpin>(
             .await
             .context("pty.attach RPC failed")?;
         pty_attached = true;
+
+        if is_tty && !opts.no_replay && attach_res.replay_truncated {
+            eprintln!("[replay truncated: earlier buffered output for {pty_id} was dropped]");
+        }
 
         let _raw_guard = if is_tty {
             Some(RawModeGuard::enter(stdin_fd)?)
