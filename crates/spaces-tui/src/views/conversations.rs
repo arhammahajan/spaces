@@ -931,8 +931,14 @@ mod tests {
         assert!(text.contains("2 pending"));
         assert!(text.contains("[scope: all]"));
         assert!(text.contains("Refactor daemon RPC"));
-        assert!(text.contains(&format!(" {} Refactor daemon RPC", theme::harness_icon("claude"))));
-        assert!(text.contains(&format!(" {} Fix worktree prune", theme::harness_icon("codex"))));
+        assert!(text.contains(&format!(
+            " {} Refactor daemon RPC",
+            theme::harness_icon("claude")
+        )));
+        assert!(text.contains(&format!(
+            " {} Fix worktree prune",
+            theme::harness_icon("codex")
+        )));
         assert!(!text.contains("[claude]"));
         assert!(!text.contains("[codex]"));
 
@@ -955,7 +961,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(hit_text.contains("1 hits"));
-        assert!(hit_text.contains(&format!(" {} Refactor daemon RPC", theme::harness_icon("claude"))));
+        assert!(hit_text.contains(&format!(
+            " {} Refactor daemon RPC",
+            theme::harness_icon("claude")
+        )));
         assert!(!hit_text.contains("[claude]"));
         assert!(hit_text.contains("user:"));
     }
@@ -979,16 +988,32 @@ mod tests {
         let codex_fg = HarnessIconId::Codex.fg_color();
         for col in 0..kitty_icons::ICON_COLS {
             let x = (1 + col) as u16;
-            assert!(buf[(x, 3)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert!(
+                buf[(x, 3)]
+                    .symbol()
+                    .starts_with(kitty_icons::PLACEHOLDER_CHAR)
+            );
             assert_eq!(buf[(x, 3)].fg, claude_fg);
             assert_eq!(buf[(x, 3)].bg, theme::SURFACE0);
-            assert!(buf[(x, 4)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert!(
+                buf[(x, 4)]
+                    .symbol()
+                    .starts_with(kitty_icons::PLACEHOLDER_CHAR)
+            );
             assert_eq!(buf[(x, 4)].fg, claude_fg);
             assert_eq!(buf[(x, 4)].bg, theme::SURFACE0);
 
-            assert!(buf[(x, 5)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert!(
+                buf[(x, 5)]
+                    .symbol()
+                    .starts_with(kitty_icons::PLACEHOLDER_CHAR)
+            );
             assert_eq!(buf[(x, 5)].fg, codex_fg);
-            assert!(buf[(x, 6)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert!(
+                buf[(x, 6)]
+                    .symbol()
+                    .starts_with(kitty_icons::PLACEHOLDER_CHAR)
+            );
             assert_eq!(buf[(x, 6)].fg, codex_fg);
         }
         // Title begins immediately after " " + 4 icon cells + " " (x = 6).

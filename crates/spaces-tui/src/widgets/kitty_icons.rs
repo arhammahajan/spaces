@@ -329,7 +329,11 @@ fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
     // Inside a tmux popup, $TERM is usually `tmux-256color` and KITTY_WINDOW_ID may
     // not be propagated; inspect the attached tmux client's outer terminal name/type.
     let Ok(output) = Command::new("tmux")
-        .args(["display-message", "-p", "#{client_termname} #{client_termtype}"])
+        .args([
+            "display-message",
+            "-p",
+            "#{client_termname} #{client_termtype}",
+        ])
         .output()
     else {
         return false;
@@ -384,7 +388,10 @@ mod tests {
         ];
         let mut ids = HashSet::new();
         for icon in all {
-            assert!(ids.insert(icon.image_id()), "duplicate image_id for {icon:?}");
+            assert!(
+                ids.insert(icon.image_id()),
+                "duplicate image_id for {icon:?}"
+            );
             assert!(
                 icon.image_id() <= 0x00ff_ffff,
                 "image_id must fit in 24-bit RGB"
