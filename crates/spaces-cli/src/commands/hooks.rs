@@ -305,6 +305,7 @@ fn read_linux_ppid(pid: u32) -> Option<u32> {
     fields.get(1)?.parse::<u32>().ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn argv_is_codex_app_server(argv: &[String]) -> bool {
     if argv.len() < 2 {
         return false;
