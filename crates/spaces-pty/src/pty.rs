@@ -142,7 +142,8 @@ impl PtyChild {
                     return Err(std::io::Error::last_os_error());
                 }
 
-                if libc::ioctl(slave_raw_fd, libc::TIOCSCTTY, 0 as libc::c_int) != 0 {
+                #[allow(clippy::useless_conversion)]
+                if libc::ioctl(slave_raw_fd, libc::TIOCSCTTY.into(), 0 as libc::c_int) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
 
