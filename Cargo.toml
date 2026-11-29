@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/spaces-types",
+    "crates/spaces-rpc",
     "crates/spaces-pty",
     "crates/spaces-tui",
     "crates/spaces-cli",

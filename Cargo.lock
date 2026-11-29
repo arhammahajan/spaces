@@ -710,6 +710,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "spaces-rpc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "spaces-types",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "spaces-tui"
 version = "0.1.0"
 dependencies = [
