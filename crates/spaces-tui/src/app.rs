@@ -35,6 +35,7 @@ use crate::views::spaces::{SpacesAction, SpacesViewState};
 use crate::views::tabs::{TabsAction, TabsViewState};
 use crate::views::usage::{UsageAction, UsageTab, UsageViewState};
 use crate::views::worktrees::{WorktreesAction, WorktreesViewState};
+use crate::widgets::kitty_icons::KittyIconSession;
 
 /// Top-level view selectable at launch or via global navigation shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1635,6 +1636,8 @@ pub async fn run(opts: LaunchOptions) -> Result<()> {
     terminal.clear()?;
 
     let mut app = App::new(&opts);
+    let mut kitty_icons = KittyIconSession::detect();
+    app.conversations.kitty_icons = kitty_icons.is_enabled();
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<AppMessage>();
 
     // Kick off initial data fetches for the requested view.
@@ -1662,6 +1665,10 @@ pub async fn run(opts: LaunchOptions) -> Result<()> {
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !app.should_quit {
+        if app.active_view == InitialView::Conversations && kitty_icons.is_enabled() {
+            let agents = app.conversations.active_agents();
+            let _ = kitty_icons.sync_agents(&mut io::stdout(), agents.iter().map(String::as_str));
+        }
         terminal.draw(|frame| app.render(frame))?;
 
         tokio::select! {
@@ -1694,6 +1701,7 @@ pub async fn run(opts: LaunchOptions) -> Result<()> {
         }
     }
 
+    let _ = kitty_icons.cleanup(&mut io::stdout());
     stop_reader.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }

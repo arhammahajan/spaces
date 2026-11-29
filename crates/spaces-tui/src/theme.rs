@@ -104,6 +104,86 @@ pub fn status_label(status: Status) -> &'static str {
     }
 }
 
+/// Single-cell Unicode icon for a coding harness ID or display name.
+pub fn harness_icon(agent: &str) -> &'static str {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude_code" | "claudecode" | "claude code" => "✻",
+        "codex" | "openai-codex" | "openai" => "⬡",
+        "gemini" | "gemini-cli" | "gemini cli" => "✦",
+        "antigravity" | "agy" | "antigravity-cli" => "▲",
+        "opencode" | "open-code" | "herdr:opencode" | "oc" => "▣",
+        "cursor" | "cursor-agent" | "cursor_agent" | "cursor-cli" => "▸",
+        "pi" | "herdr:pi" | "pi-coding-agent" => "π",
+        "kilo" | "kilo-code" | "kilo code" | "kilocode" | "herdr:kilo" => "◆",
+        "muse" | "muse-code" | "muse-cli" => "♪",
+        "deepseek" | "dsh" | "dsh-tui" => "◉",
+        "kimi" | "kimi-cli" | "kimi-code" | "kimi code" => "☽",
+        "copilot" | "github-copilot" | "ghcs" => "⊕",
+        "grok" | "grok-build" => "⊘",
+        "amp" | "amp-local" => "∆",
+        "aider" => "◇",
+        "cline" => "⊞",
+        "qwen" | "qwen-code" | "qwen code" => "✧",
+        "windsurf" => "≈",
+        "goose" => "◊",
+        "devin" | "devin-cli" | "devin cli" => "◈",
+        "droid" => "■",
+        "kiro" | "kiro-cli" => "◩",
+        "roo" | "roo-code" => "▹",
+        "crush" => "❖",
+        "hermes" | "hermes-agent" => "»",
+        "letta" | "letta-code" | "letta code" => "○",
+        "vibe" | "vibe-acp" => "∿",
+        "fx" | "fx-router" => "ƒ",
+        "maki" => "◒",
+        "mcode" => "▪",
+        "omp" => "Ω",
+        "qodercli" | "qoderclicn" | "qoder" | "qodercn" => "◧",
+        _ => "◇",
+    }
+}
+
+/// Accent color for a coding harness ID or display name.
+pub fn harness_color(agent: &str) -> Color {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude_code" | "claudecode" | "claude code" => {
+            Color::Rgb(0xd9, 0x77, 0x57)
+        }
+        "codex" | "openai-codex" | "openai" => TEAL,
+        "gemini" | "gemini-cli" | "gemini cli" => Color::Rgb(0x8a, 0xb4, 0xf8),
+        "antigravity" | "agy" | "antigravity-cli" => SERIES_COLORS[0],
+        "opencode" | "open-code" | "herdr:opencode" | "oc" => GREEN,
+        "cursor" | "cursor-agent" | "cursor_agent" | "cursor-cli" => TEAL,
+        "pi" | "herdr:pi" | "pi-coding-agent" => SERIES_COLORS[1],
+        "kilo" | "kilo-code" | "kilo code" | "kilocode" | "herdr:kilo" => YELLOW,
+        "muse" | "muse-code" | "muse-cli" => Color::Rgb(0xf4, 0x72, 0xb6),
+        "deepseek" | "dsh" | "dsh-tui" => Color::Rgb(0x6e, 0x8b, 0xff),
+        "kimi" | "kimi-cli" | "kimi-code" | "kimi code" => LAVENDER,
+        "copilot" | "github-copilot" | "ghcs" => SERIES_COLORS[3],
+        "grok" | "grok-build" => TEXT,
+        "amp" | "amp-local" => SERIES_COLORS[2],
+        "aider" => GREEN,
+        "cline" => TEAL,
+        "qwen" | "qwen-code" | "qwen code" => SERIES_COLORS[1],
+        "windsurf" => SERIES_COLORS[3],
+        "goose" => YELLOW,
+        "devin" | "devin-cli" | "devin cli" => SERIES_COLORS[3],
+        "droid" => SERIES_COLORS[2],
+        "kiro" | "kiro-cli" => SERIES_COLORS[1],
+        "roo" | "roo-code" => RED,
+        "crush" => Color::Rgb(0xf4, 0x72, 0xb6),
+        "hermes" | "hermes-agent" => YELLOW,
+        "letta" | "letta-code" | "letta code" => LAVENDER,
+        "vibe" | "vibe-acp" => SERIES_COLORS[2],
+        "fx" | "fx-router" => TEAL,
+        "maki" => GREEN,
+        "mcode" => BLUE,
+        "omp" => MAUVE,
+        "qodercli" | "qoderclicn" | "qoder" | "qodercn" => TEAL,
+        _ => MAUVE,
+    }
+}
+
 /// 3-stop RGB gradient interpolation: `0%` -> Green, `50%` -> Yellow, `100%` -> Red.
 pub fn lerp_gradient_pct(pct: f64) -> Color {
     let clamped = pct.clamp(0.0, 100.0);
@@ -131,5 +211,93 @@ mod tests {
         assert_eq!(lerp_gradient_pct(0.0), GREEN);
         assert_eq!(lerp_gradient_pct(50.0), YELLOW);
         assert_eq!(lerp_gradient_pct(100.0), RED);
+    }
+
+    #[test]
+    fn harness_icons_are_single_cell_and_alias_consistent() {
+        let canonical = [
+            "claude",
+            "codex",
+            "gemini",
+            "antigravity",
+            "opencode",
+            "cursor-agent",
+            "pi",
+            "kilo",
+            "muse",
+            "deepseek",
+            "kimi",
+            "kimi-cli",
+            "copilot",
+            "grok",
+            "amp",
+            "aider",
+            "cline",
+            "qwen",
+            "windsurf",
+            "goose",
+            "devin",
+            "droid",
+            "kiro",
+            "roo",
+            "crush",
+            "hermes",
+            "letta",
+            "vibe",
+            "fx",
+            "maki",
+            "mcode",
+            "omp",
+            "qodercli",
+            "unknown-agent",
+        ];
+        for agent in canonical {
+            let icon = harness_icon(agent);
+            assert_eq!(
+                unicode_width::UnicodeWidthStr::width(icon),
+                1,
+                "harness icon for {agent} ({icon:?}) must be 1 display cell wide"
+            );
+        }
+
+        // Aliases resolve to the same icon and color as their canonical harness.
+        for (alias, canon) in [
+            ("claude-code", "claude"),
+            ("Claude Code", "claude"),
+            ("openai-codex", "codex"),
+            ("gemini-cli", "gemini"),
+            ("agy", "antigravity"),
+            ("open-code", "opencode"),
+            ("cursor", "cursor-agent"),
+            ("herdr:pi", "pi"),
+            ("kilo-code", "kilo"),
+            ("dsh", "deepseek"),
+            ("kimi-code", "kimi"),
+        ] {
+            assert_eq!(harness_icon(alias), harness_icon(canon));
+            assert_eq!(harness_color(alias), harness_color(canon));
+        }
+
+        // Core conversation harnesses have distinct icons.
+        let core = [
+            "claude",
+            "codex",
+            "gemini",
+            "antigravity",
+            "opencode",
+            "cursor-agent",
+            "pi",
+            "kilo",
+            "muse",
+            "deepseek",
+            "kimi",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for agent in core {
+            assert!(
+                seen.insert(harness_icon(agent)),
+                "duplicate icon for core harness {agent}"
+            );
+        }
     }
 }

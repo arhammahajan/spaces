@@ -80,8 +80,8 @@ if [ "$PANE_BORDER" = "on" ] || [ "$PANE_BORDER" = "1" ] || [ "$PANE_BORDER" = "
 	tmux set-option -gw pane-border-format " #{?#{@spaces_app},#{@spaces_app}#{?#{@spaces_profile}, — #{@spaces_profile},},#{pane_current_command}} "
 fi
 
-# Stabilize full-screen coding harness TUIs inside tmux.
-tmux set-option -gq allow-passthrough on
+# Stabilize full-screen coding harness TUIs and Kitty graphics passthrough inside tmux popups.
+tmux set-option -gq allow-passthrough all
 term_features="$(tmux show-options -s terminal-features 2>/dev/null || true)"
 case "$term_features" in
 	*'xterm*:sync'*) ;;

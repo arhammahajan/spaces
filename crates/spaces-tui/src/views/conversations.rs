@@ -11,6 +11,7 @@ use spaces_types::{ConversationEntry, ConversationSearchHit, SnippetSpan};
 
 use crate::theme;
 use crate::widgets::chrome::{self, TextInput};
+use crate::widgets::kitty_icons::{self, HarnessIconId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SearchScope {
@@ -74,6 +75,8 @@ pub struct ConversationsViewState {
     pub list_state: ListState,
     pub loading: bool,
     pub searching: bool,
+    /// When true, render embedded PNG brand icons via Kitty Unicode placeholders (`U+10EEEE`).
+    pub kitty_icons: bool,
 }
 
 impl ConversationsViewState {
@@ -113,6 +116,24 @@ impl ConversationsViewState {
         let mut set = BTreeSet::new();
         for entry in &self.entries {
             let agent = canonical_agent(entry);
+            if !agent.is_empty() {
+                set.insert(agent);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns every distinct canonical agent present in loaded entries or search hits.
+    pub fn active_agents(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for entry in &self.entries {
+            let agent = canonical_agent(entry);
+            if !agent.is_empty() {
+                set.insert(agent);
+            }
+        }
+        for hit in &self.search_hits {
+            let agent = canonical_agent(&hit.conversation);
             if !agent.is_empty() {
                 set.insert(agent);
             }
@@ -341,7 +362,7 @@ pub fn render_conversations(frame: &mut Frame, area: Rect, state: &mut Conversat
     let agent_label = state
         .agent_filter
         .as_deref()
-        .map(|a| format!("agent: {a}"))
+        .map(|a| format!("agent: {} {a}", theme::harness_icon(a)))
         .unwrap_or_else(|| "agent: all".to_owned());
 
     let mut right_header = vec![
@@ -434,11 +455,12 @@ pub fn render_conversations(frame: &mut Frame, area: Rect, state: &mut Conversat
                 body_area,
             );
         } else {
+            let kitty_icons = state.kitty_icons;
             let items: Vec<ListItem<'static>> = hits
                 .into_iter()
-                .map(|hit| build_search_hit_item(hit, now_ms))
+                .map(|hit| build_search_hit_item(hit, now_ms, kitty_icons))
                 .collect();
-            let list = List::new(items).highlight_style(theme::selected_row());
+            let list = List::new(items).highlight_style(row_highlight_style());
             frame.render_stateful_widget(list, body_area, &mut state.list_state);
         }
     } else {
@@ -454,11 +476,12 @@ pub fn render_conversations(frame: &mut Frame, area: Rect, state: &mut Conversat
                 body_area,
             );
         } else {
+            let kitty_icons = state.kitty_icons;
             let items: Vec<ListItem<'static>> = entries
                 .into_iter()
-                .map(|entry| build_entry_item(entry, now_ms))
+                .map(|entry| build_entry_item(entry, now_ms, kitty_icons))
                 .collect();
-            let list = List::new(items).highlight_style(theme::selected_row());
+            let list = List::new(items).highlight_style(row_highlight_style());
             frame.render_stateful_widget(list, body_area, &mut state.list_state);
         }
     }
@@ -482,28 +505,59 @@ pub fn render_conversations(frame: &mut Frame, area: Rect, state: &mut Conversat
     chrome::render_hints_bar(frame, hints_area, hints);
 }
 
-fn build_entry_item(entry: &ConversationEntry, now_ms: i64) -> ListItem<'static> {
+/// Background-only row highlight so per-span foreground colors (including Kitty
+/// graphics image IDs encoded in RGB foreground color) are preserved on the selected row.
+fn row_highlight_style() -> Style {
+    Style::default().bg(theme::SURFACE0)
+}
+
+fn build_icon_prefixes(agent: &str, kitty_icons: bool) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    if kitty_icons {
+        let icon = HarnessIconId::from_agent(agent);
+        let mut row0 = Vec::with_capacity(kitty_icons::ICON_COLS + 2);
+        row0.push(Span::raw(" "));
+        row0.extend(kitty_icons::placeholder_row_spans(icon, 0));
+        row0.push(Span::raw(" "));
+
+        let mut row1 = Vec::with_capacity(kitty_icons::ICON_COLS + 2);
+        row1.push(Span::raw(" "));
+        row1.extend(kitty_icons::placeholder_row_spans(icon, 1));
+        row1.push(Span::raw(" "));
+        (row0, row1)
+    } else {
+        let row0 = vec![
+            Span::raw(" "),
+            Span::styled(
+                theme::harness_icon(agent),
+                Style::default()
+                    .fg(theme::harness_color(agent))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ];
+        let row1 = vec![Span::raw("   ")];
+        (row0, row1)
+    }
+}
+
+fn build_entry_item(
+    entry: &ConversationEntry,
+    now_ms: i64,
+    kitty_icons: bool,
+) -> ListItem<'static> {
     let agent = canonical_agent(entry);
     let title = display_title(entry);
     let rel = format_relative_time(entry.effective_time_ms().0, now_ms);
     let project = short_project_path(&entry.cwd);
 
-    let mut line1 = vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("[{agent}]"),
-            Style::default()
-                .fg(agent_color(&agent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(title, theme::text()),
-    ];
+    let (mut line1, mut line2) = build_icon_prefixes(&agent, kitty_icons);
+    let line2_prefix_len = line2.len();
+
+    line1.push(Span::styled(title, theme::text()));
     if !rel.is_empty() {
         line1.push(Span::styled(format!("  {rel}"), theme::muted()));
     }
 
-    let mut line2 = vec![Span::raw("   ")];
     let has_project = !project.is_empty();
     if has_project {
         line2.push(Span::styled(project, theme::subtext()));
@@ -518,7 +572,7 @@ fn build_entry_item(entry: &ConversationEntry, now_ms: i64) -> ListItem<'static>
         ));
     }
     if entry.message_count > 0 {
-        if line2.len() > 1 {
+        if line2.len() > line2_prefix_len {
             line2.push(Span::styled(" · ", theme::muted()));
         }
         line2.push(Span::styled(
@@ -530,24 +584,20 @@ fn build_entry_item(entry: &ConversationEntry, now_ms: i64) -> ListItem<'static>
     ListItem::new(vec![Line::from(line1), Line::from(line2)])
 }
 
-fn build_search_hit_item(hit: &ConversationSearchHit, now_ms: i64) -> ListItem<'static> {
+fn build_search_hit_item(
+    hit: &ConversationSearchHit,
+    now_ms: i64,
+    kitty_icons: bool,
+) -> ListItem<'static> {
     let entry = &hit.conversation;
     let agent = canonical_agent(entry);
     let title = display_title(entry);
     let rel = format_relative_time(entry.effective_time_ms().0, now_ms);
     let project = short_project_path(&entry.cwd);
 
-    let mut line1 = vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("[{agent}]"),
-            Style::default()
-                .fg(agent_color(&agent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(title, theme::text()),
-    ];
+    let (mut line1, mut line2) = build_icon_prefixes(&agent, kitty_icons);
+
+    line1.push(Span::styled(title, theme::text()));
     if !project.is_empty() {
         line1.push(Span::styled(format!("  {project}"), theme::subtext()));
     }
@@ -555,7 +605,6 @@ fn build_search_hit_item(hit: &ConversationSearchHit, now_ms: i64) -> ListItem<'
         line1.push(Span::styled(format!("  {rel}"), theme::muted()));
     }
 
-    let mut line2 = vec![Span::raw("   ")];
     let role_tag = if !hit.match_role.trim().is_empty() {
         hit.match_role.trim()
     } else if !hit.match_kind.trim().is_empty() {
@@ -642,16 +691,6 @@ fn canonical_agent(entry: &ConversationEntry) -> String {
         } else {
             "agent".to_owned()
         }
-    }
-}
-
-fn agent_color(agent: &str) -> ratatui::style::Color {
-    match agent {
-        "claude" => theme::LAVENDER,
-        "codex" => theme::TEAL,
-        "gemini" => theme::GREEN,
-        "opencode" | "amp" => theme::YELLOW,
-        _ => theme::MAUVE,
     }
 }
 
@@ -892,7 +931,10 @@ mod tests {
         assert!(text.contains("2 pending"));
         assert!(text.contains("[scope: all]"));
         assert!(text.contains("Refactor daemon RPC"));
-        assert!(text.contains("[claude]"));
+        assert!(text.contains(&format!(" {} Refactor daemon RPC", theme::harness_icon("claude"))));
+        assert!(text.contains(&format!(" {} Fix worktree prune", theme::harness_icon("codex"))));
+        assert!(!text.contains("[claude]"));
+        assert!(!text.contains("[codex]"));
 
         // Switch to search hits view
         state.search_query = "daemon".into();
@@ -913,6 +955,44 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(hit_text.contains("1 hits"));
+        assert!(hit_text.contains(&format!(" {} Refactor daemon RPC", theme::harness_icon("claude"))));
+        assert!(!hit_text.contains("[claude]"));
         assert!(hit_text.contains("user:"));
+    }
+
+    #[test]
+    fn renders_kitty_unicode_placeholder_icons_and_preserves_image_id_on_selected_row() {
+        let mut state = ConversationsViewState::new();
+        state.kitty_icons = true;
+        state.set_entries(sample_entries());
+
+        let backend = TestBackend::new(110, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| state.render(frame, frame.area()))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        // Body starts at row 3 (header=0, search=1, top_rule=2).
+        // Row 3 & 4 are the selected Claude entry; row 5 & 6 are Codex.
+        let claude_fg = HarnessIconId::Claude.fg_color();
+        let codex_fg = HarnessIconId::Codex.fg_color();
+        for col in 0..kitty_icons::ICON_COLS {
+            let x = (1 + col) as u16;
+            assert!(buf[(x, 3)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert_eq!(buf[(x, 3)].fg, claude_fg);
+            assert_eq!(buf[(x, 3)].bg, theme::SURFACE0);
+            assert!(buf[(x, 4)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert_eq!(buf[(x, 4)].fg, claude_fg);
+            assert_eq!(buf[(x, 4)].bg, theme::SURFACE0);
+
+            assert!(buf[(x, 5)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert_eq!(buf[(x, 5)].fg, codex_fg);
+            assert!(buf[(x, 6)].symbol().starts_with(kitty_icons::PLACEHOLDER_CHAR));
+            assert_eq!(buf[(x, 6)].fg, codex_fg);
+        }
+        // Title begins immediately after " " + 4 icon cells + " " (x = 6).
+        let title_slice: String = (6..25).map(|x| buf[(x, 3)].symbol()).collect();
+        assert_eq!(title_slice, "Refactor daemon RPC");
     }
 }
