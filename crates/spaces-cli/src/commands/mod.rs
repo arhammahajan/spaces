@@ -53,3 +53,13 @@ pub fn format_lease_state(state: LeaseState) -> &'static str {
         LeaseState::StoppingAndFlushing => "stopping_and_flushing",
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_temp_dir(prefix: &str) -> std::path::PathBuf {
+    // Keep Unix socket test paths well below macOS's 104-byte SUN_LEN limit
+    // (`$TMPDIR` on macOS is ~50 bytes under `/var/folders/...`).
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = std::path::PathBuf::from("/tmp").join(format!("scli-{prefix}-{short_id}"));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}

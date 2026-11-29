@@ -177,8 +177,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_issues_thread_spawn_then_pty_spawn() {
-        let dir = std::env::temp_dir().join(format!("spaces-cli-spawn-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::commands::test_temp_dir("spawn");
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 

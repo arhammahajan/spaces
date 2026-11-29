@@ -167,8 +167,7 @@ mod tests {
 
     #[tokio::test]
     async fn handoff_queries_status_and_forwards_from_epoch_and_force() {
-        let dir = std::env::temp_dir().join(format!("spaces-cli-handoff-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::commands::test_temp_dir("hoff");
         let sock_path: PathBuf = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 

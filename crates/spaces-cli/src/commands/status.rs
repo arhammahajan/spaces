@@ -169,12 +169,7 @@ mod tests {
     }
 
     fn temp_socket_dir(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "spaces-cli-status-{prefix}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        crate::commands::test_temp_dir(&format!("stat-{prefix}"))
     }
 
     async fn write_frame<T: Serialize>(writer: &mut tokio::net::unix::OwnedWriteHalf, frame: &T) {

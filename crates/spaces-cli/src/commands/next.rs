@@ -111,10 +111,7 @@ mod tests {
     use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("spaces-cli-next-{prefix}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        crate::commands::test_temp_dir(&format!("next-{prefix}"))
     }
 
     async fn write_frame<T: Serialize>(writer: &mut tokio::net::unix::OwnedWriteHalf, frame: &T) {

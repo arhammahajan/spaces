@@ -504,10 +504,16 @@ mod tests {
         }
     }
 
+    fn temp_socket_dir(prefix: &str) -> std::path::PathBuf {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let dir = std::path::PathBuf::from("/tmp").join(format!("spty-{prefix}-{short_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[tokio::test]
     async fn host_handles_auth_spawn_attach_input_resize_kill_and_shutdown() {
-        let tmp = std::env::temp_dir().join(format!("spaces-pty-host-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = temp_socket_dir("host");
         let sock_path = tmp.join("daemon.sock");
         let token = "test-secret-token";
         let endpoint_json = json!({
@@ -909,8 +915,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_host_reads_endpoint_and_exits_on_daemon_close() {
-        let tmp = std::env::temp_dir().join(format!("spaces-pty-run-host-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = temp_socket_dir("run");
         let sock_path = tmp.join("daemon.sock");
         let token = "ep-token-123";
         std::fs::write(
@@ -969,8 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_graceful_shutdown_kills_active_child_process_groups() {
-        let tmp = std::env::temp_dir().join(format!("spaces-pty-shutdown-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = temp_socket_dir("shut");
         let sock_path = tmp.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
         let shutdown = std::sync::Arc::new(Notify::new());

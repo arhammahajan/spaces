@@ -517,12 +517,7 @@ mod tests {
     use spaces_rpc::DaemonEndpoint;
 
     fn temp_dir(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "spaces-cli-attach-{prefix}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        crate::commands::test_temp_dir(&format!("att-{prefix}"))
     }
 
     fn make_thread(id: &str, pty_id: Option<&str>) -> Thread {

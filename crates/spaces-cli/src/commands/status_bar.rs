@@ -149,9 +149,7 @@ mod tests {
 
     #[tokio::test]
     async fn calls_backend_status_bar_get_with_skip_autosave() {
-        let dir =
-            std::env::temp_dir().join(format!("spaces-cli-status-bar-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = crate::commands::test_temp_dir("sbar");
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
 

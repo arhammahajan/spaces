@@ -490,8 +490,6 @@ end
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use serde::Serialize;
     use spaces_types::rpc_core::{RpcAuthParams, RpcAuthResult, RpcRequest, RpcResponse};
     use spaces_types::{BootId, PROTOCOL_VERSION, Seq, TimestampMs};
@@ -561,12 +559,7 @@ mod tests {
         assert!(offline_zsh.contains("antigravity"));
 
         // Now spin up a mock daemon returning custom harnesses.
-        let dir = PathBuf::from(format!(
-            "{}/spaces-cli-shell-init-online-{}",
-            std::env::temp_dir().display(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).expect("create dir");
+        let dir = crate::commands::test_temp_dir("shinit");
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
 
