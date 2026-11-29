@@ -262,10 +262,15 @@ fn decode_b64_or_raw(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
-        if let Ok(bytes) = engine.decode(trimmed) {
-            let decoded = String::from_utf8_lossy(&bytes);
-            return sanitize_text(&decoded);
+    // Never treat filesystem paths (e.g. `/tmp/app` or `~/repo`) as base64.
+    if !trimmed.starts_with('/') && !trimmed.starts_with("~/") {
+        for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+            if let Ok(bytes) = engine.decode(trimmed)
+                && let Ok(decoded) = std::str::from_utf8(&bytes)
+                && !decoded.contains('\0')
+            {
+                return sanitize_text(decoded);
+            }
         }
     }
     sanitize_text(trimmed)
@@ -531,6 +536,21 @@ mod tests {
                     "a".repeat(64)
                 )),
             })
+        );
+    }
+
+    #[test]
+    fn decode_b64_or_raw_preserves_plain_words_and_paths() {
+        assert_eq!(decode_b64_or_raw("done").as_deref(), Some("done"));
+        assert_eq!(decode_b64_or_raw("finished").as_deref(), Some("finished"));
+        assert_eq!(decode_b64_or_raw("/tmp/app").as_deref(), Some("/tmp/app"));
+        assert_eq!(
+            decode_b64_or_raw("/home/user/repo").as_deref(),
+            Some("/home/user/repo")
+        );
+        assert_eq!(
+            decode_b64_or_raw(&STANDARD.encode("Approve bash: go test")).as_deref(),
+            Some("Approve bash: go test")
         );
     }
 }

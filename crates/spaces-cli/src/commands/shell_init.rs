@@ -212,11 +212,18 @@ _tmux_spaces_preexec() {
   case "$cmd" in
     harness|spaces|tmux-spaces)
       if (( idx + 1 <= n )); then
-        local sub="${(Q)words[$(( idx + 1 ))]}"
+        local sub_idx=$(( idx + 1 ))
+        local sub="${(Q)words[$sub_idx]}"
+        if [[ "$sub" == "spawn" ]] && (( sub_idx + 1 <= n )); then
+          sub_idx=$(( sub_idx + 1 ))
+          sub="${(Q)words[$sub_idx]}"
+        fi
         if _tmux_spaces_is_agent "$sub"; then
           _TMUX_SPACES_ACTIVE_APP="$sub"
-          if (( idx + 3 <= n )) && [[ "${(Q)words[$(( idx + 2 ))]}" == "profile" ]]; then
-            _TMUX_SPACES_ACTIVE_PROFILE="${(Q)words[$(( idx + 3 ))]}"
+          if (( sub_idx + 2 <= n )) && [[ "${(Q)words[$(( sub_idx + 1 ))]}" == "profile" ]]; then
+            _TMUX_SPACES_ACTIVE_PROFILE="${(Q)words[$(( sub_idx + 2 ))]}"
+          elif (( sub_idx + 2 <= n )) && [[ "${(Q)words[$(( sub_idx + 1 ))]}" == "--profile" || "${(Q)words[$(( sub_idx + 1 ))]}" == "-p" ]]; then
+            _TMUX_SPACES_ACTIVE_PROFILE="${(Q)words[$(( sub_idx + 2 ))]}"
           fi
         fi
       fi
@@ -235,14 +242,13 @@ _tmux_spaces_precmd() {
   if [[ -z "${TMUX_PANE:-}" || -z "$app" ]]; then
     return $ec
   fi
+  if (( ec == 0 )); then
+    return 0
+  fi
   command -v spaces >/dev/null 2>&1 || return $ec
 
-  local outcome="done"
-  local text="finished"
-  if (( ec != 0 )); then
-    outcome="failed"
-    text="exited with status ${ec}"
-  fi
+  local outcome="failed"
+  local text="exited with status ${ec}"
 
   local ts_ms
   ts_ms="$(date +%s%3N 2>/dev/null)"
@@ -328,13 +334,22 @@ _tmux_spaces_preexec() {
   case "$cmd" in
     harness|spaces|tmux-spaces)
       if [ $((idx + 1)) -lt "$n" ]; then
+        local sub_idx=$((idx + 1))
         local sub
-        sub="$(_tmux_spaces_strip_quotes "${words[$((idx + 1))]}")"
+        sub="$(_tmux_spaces_strip_quotes "${words[$sub_idx]}")"
+        if [ "$sub" = "spawn" ] && [ $((sub_idx + 1)) -lt "$n" ]; then
+          sub_idx=$((sub_idx + 1))
+          sub="$(_tmux_spaces_strip_quotes "${words[$sub_idx]}")"
+        fi
         if _tmux_spaces_is_agent "$sub"; then
           _TMUX_SPACES_ACTIVE_APP="$sub"
           _TMUX_SPACES_ACTIVE_PROFILE=""
-          if [ $((idx + 3)) -lt "$n" ] && [ "$(_tmux_spaces_strip_quotes "${words[$((idx + 2))]}")" = "profile" ]; then
-            _TMUX_SPACES_ACTIVE_PROFILE="$(_tmux_spaces_strip_quotes "${words[$((idx + 3))]}")"
+          if [ $((sub_idx + 2)) -lt "$n" ]; then
+            local next_arg
+            next_arg="$(_tmux_spaces_strip_quotes "${words[$((sub_idx + 1))]}")"
+            if [ "$next_arg" = "profile" ] || [ "$next_arg" = "--profile" ] || [ "$next_arg" = "-p" ]; then
+              _TMUX_SPACES_ACTIVE_PROFILE="$(_tmux_spaces_strip_quotes "${words[$((sub_idx + 2))]}")"
+            fi
           fi
         fi
       fi
@@ -350,13 +365,9 @@ _tmux_spaces_precmd() {
   _TMUX_SPACES_ACTIVE_APP=""
   _TMUX_SPACES_ACTIVE_PROFILE=""
 
-  if [ -n "${TMUX_PANE:-}" ] && [ -n "$app" ] && command -v spaces >/dev/null 2>&1; then
-    local outcome="done"
-    local text="finished"
-    if [ "$ec" -ne 0 ]; then
-      outcome="failed"
-      text="exited with status ${ec}"
-    fi
+  if [ "$ec" -ne 0 ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$app" ] && command -v spaces >/dev/null 2>&1; then
+    local outcome="failed"
+    local text="exited with status ${ec}"
 
     local ts_ms
     ts_ms="$(date +%s%3N 2>/dev/null)"
@@ -440,23 +451,28 @@ function _tmux_spaces_postexec --on-event fish_postexec
     if _tmux_spaces_is_agent "$cmd"
         set app "$cmd"
     else if contains -- "$cmd" harness spaces tmux-spaces; and test (math $idx + 1) -le $n
-        set -l sub (string trim -c "\"'" -- $words[(math $idx + 1)])
+        set -l sub_idx (math $idx + 1)
+        set -l sub (string trim -c "\"'" -- $words[$sub_idx])
+        if test "$sub" = "spawn"; and test (math $sub_idx + 1) -le $n
+            set sub_idx (math $sub_idx + 1)
+            set sub (string trim -c "\"'" -- $words[$sub_idx])
+        end
         if _tmux_spaces_is_agent "$sub"
             set app "$sub"
-            if test (math $idx + 3) -le $n; and test (string trim -c "\"'" -- $words[(math $idx + 2)]) = "profile"
-                set profile (string trim -c "\"'" -- $words[(math $idx + 3)])
+            if test (math $sub_idx + 2) -le $n
+                set -l next_arg (string trim -c "\"'" -- $words[(math $sub_idx + 1)])
+                if contains -- "$next_arg" profile --profile -p
+                    set profile (string trim -c "\"'" -- $words[(math $sub_idx + 2)])
+                end
             end
         end
     end
 
     test -z "$app"; and return
+    test $ec -eq 0; and return
 
-    set -l outcome "done"
-    set -l text "finished"
-    if test $ec -ne 0
-        set outcome "failed"
-        set text "exited with status $ec"
-    end
+    set -l outcome "failed"
+    set -l text "exited with status $ec"
 
     set -l ts_ms (date +%s%3N 2>/dev/null)
     if not string match -qr '^[0-9]+$' -- "$ts_ms"

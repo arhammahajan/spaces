@@ -125,7 +125,7 @@ import {
   type WorktreeResolveResult,
   type WorktreeSuggestParams,
 } from "@spaces/types";
-import { BackendService } from "../backend/service";
+import { BackendService, type ActivePaneThread } from "../backend/service";
 import { ConversationService } from "../conversations/service";
 import { ThreadActorRegistry } from "../core/actor";
 import { EventBus, type EventStoreAdapter } from "../core/event-bus";
@@ -135,6 +135,11 @@ import {
   verifyOscResumeHint,
 } from "../core/hmac";
 import { LeaseError, LeaseMachine, type LeaseHooks, type LeaseStoreAdapter } from "../core/lease-fsm";
+import {
+  commandName,
+  defaultDetectionRegistry,
+  detectDescendantAgent,
+} from "../detection/index";
 import { TmuxDriver } from "../drivers/tmux";
 import type { MultiplexerDriver } from "../drivers/types";
 import { createDefaultForgeRegistry, type ForgeRegistry } from "../forge/registry";
@@ -142,7 +147,8 @@ import { aggregateCheckRuns } from "../forge/types";
 import { GitCollector } from "../git/collector";
 import { parseUnifiedDiff } from "../git/diff-parser";
 import { CliGitDriver, type LocalGitDriver } from "../git/driver";
-import { HookIngestor } from "../hooks/ingest";
+import { canonicalAgent as canonicalHookAgent, HookIngestor } from "../hooks/ingest";
+import { OpenCodeSseManager, type OpenCodeWatchTarget } from "../hooks/opencode-sse";
 import { computeStatusBar } from "../hooks/statusbar";
 import { IssueTrackerRegistry } from "../issues/registry";
 import { realHomeDir } from "../plugins/profiles";
@@ -150,7 +156,11 @@ import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import type { HarnessPluginRegistry } from "../plugins/registry";
 import type { DeltaCursor, HeadlessSession } from "../plugins/types";
 import { loadShared } from "../shared/index";
-import { SpacesStore, type VerifiedResumeHintRecord } from "../store/db";
+import {
+  SpacesStore,
+  type HookPaneRecord,
+  type VerifiedResumeHintRecord,
+} from "../store/db";
 import { LimitsCollector } from "../telemetry/limits-collector";
 import { LiveTelemetryCollector } from "../telemetry/live-collector";
 import { LiteLlmPricingService } from "../telemetry/pricing";
@@ -222,6 +232,8 @@ export interface SpacesDaemonOptions {
   now?: () => number;
   /** Timeout (ms) for server-initiated RPC calls to `__pty-host` (defaults to 10_000). */
   hostRpcTimeoutMs?: number;
+  /** Enable background agent-native SSE watchers (e.g. OpenCode SSE, defaults to `false`). */
+  enableDaemonWatchers?: boolean;
 }
 
 class RpcFailure extends Error {
@@ -346,7 +358,9 @@ export class SpacesDaemon {
   private readonly headlessSessions = new Map<ThreadId, HeadlessSession>();
   private readonly deltaCursors = new Map<ThreadId, DeltaCursor>();
   private readonly pendingHostCalls = new Map<string, PendingHostCall>();
+  private readonly paneOptionQueues = new Map<string, Promise<void>>();
   private readonly hostRpcTimeoutMs: number;
+  private readonly opencodeSse: OpenCodeSseManager | null;
   private ptyHostSocket: Socket<ConnectionState> | null = null;
   private nextHostRpcSeq = 1;
   private listener: UnixSocketListener<ConnectionState> | null = null;
@@ -396,6 +410,7 @@ export class SpacesDaemon {
       new LiveTelemetryCollector({
         registry: this.plugins,
         rateLookup: this.pricing,
+        resolvePanePid: (paneId) => this.resolveActivePaneThread(paneId)?.ptyPid ?? null,
         nowFn: this.now,
       });
     this.usageCollector =
@@ -465,10 +480,14 @@ export class SpacesDaemon {
     this.backend =
       options.backend ??
       new BackendService(options.driver ?? new TmuxDriver(), this.store, {
+        selfPath: process.env.SPACES_BIN?.trim() || undefined,
         spacesDir: this.spacesDir,
+        plugins: this.plugins,
         resumePolicy: this.plugins.asResumePolicy(),
         worktrees: this.worktrees,
         gitCollector: this.gitCollector,
+        resolveActivePaneThread: (paneId) => this.resolveActivePaneThread(paneId),
+        resolveTitles: (queries, opts) => this.conversations.resolveTitles(queries, opts),
         now: this.now,
       });
     this.actors = new ThreadActorRegistry();
@@ -538,6 +557,16 @@ export class SpacesDaemon {
       hooks: combinedLeaseHooks,
       now: this.now,
     });
+
+    this.opencodeSse = options.enableDaemonWatchers
+      ? new OpenCodeSseManager({
+          listTargets: () => this.listOpenCodeWatchTargets(),
+          onEmit: async (hookParams) => {
+            await this.ingestHookAndProject(hookParams);
+          },
+          now: this.now,
+        })
+      : null;
   }
 
   getStore(): SpacesStore {
@@ -647,9 +676,15 @@ export class SpacesDaemon {
     }
 
     const nowMs = this.now();
+    const resolvedThreadId =
+      hint.thread_id ?? tokenRecord.thread_id ?? this.activePtys.get(paneId)?.threadId;
+    const thread = resolvedThreadId ? this.store.getThread(resolvedThreadId) : null;
+    const tmuxPaneId = (thread?.pane_id ?? "").trim();
+    const primaryPaneId = tmuxPaneId !== "" ? tmuxPaneId : paneId;
+
     const record = this.store.upsertVerifiedResumeHint({
-      pane_id: paneId,
-      thread_id: hint.thread_id ?? tokenRecord.thread_id ?? this.activePtys.get(paneId)?.threadId,
+      pane_id: primaryPaneId,
+      thread_id: resolvedThreadId,
       agent: hint.agent,
       session_id: hint.session_id,
       profile: hint.profile,
@@ -660,6 +695,21 @@ export class SpacesDaemon {
       verified_at_ms: nowMs,
       updated_at_ms: nowMs,
     });
+    if (tmuxPaneId !== "" && tmuxPaneId !== paneId) {
+      this.store.upsertVerifiedResumeHint({
+        pane_id: paneId,
+        thread_id: resolvedThreadId,
+        agent: hint.agent,
+        session_id: hint.session_id,
+        profile: hint.profile,
+        cwd: hint.cwd,
+        resume_target: hint.resume_target,
+        resume_cmd: validatedArgv,
+        signature_hex: hint.signature!,
+        verified_at_ms: nowMs,
+        updated_at_ms: nowMs,
+      });
+    }
 
     this.eventBus.publish({
       threadId: record.thread_id,
@@ -746,6 +796,7 @@ export class SpacesDaemon {
 
     const endpoint = this.endpointMetadata();
     atomicWriteFile(this.endpointPath, JSON.stringify(endpoint, null, 2) + "\n", 0o600);
+    this.opencodeSse?.start();
     return endpoint;
   }
 
@@ -758,6 +809,7 @@ export class SpacesDaemon {
       return;
     }
     this.stopped = true;
+    this.opencodeSse?.stop();
 
     this.ptyHostSocket = null;
     this.rejectPendingHostCalls("spacesd stopping");
@@ -1160,7 +1212,7 @@ export class SpacesDaemon {
             payload: { type: "turn_updated", turn },
           });
 
-          if (thread.driver === "claude_sdk") {
+          if (thread.driver !== "native_pty") {
             const plugin = this.plugins.get(thread.agent);
             if (plugin) {
               this.dispatchHeadlessTurn(thread, turn, plugin);
@@ -1418,7 +1470,8 @@ export class SpacesDaemon {
       }
 
       case RPC_METHODS.BACKEND_OUTCOMES_LIST: {
-        const outcomes = this.store.listOutcomes(this.now());
+        const rawOutcomes = this.store.listOutcomes(this.now());
+        const outcomes = await this.backend.enrichOutcomes(rawOutcomes);
         const res: BackendOutcomesListResult = { outcomes };
         return res;
       }
@@ -1474,6 +1527,7 @@ export class SpacesDaemon {
 
       case RPC_METHODS.BACKEND_TELEMETRY_GET: {
         const p = (params ?? {}) as BackendTelemetryGetParams;
+        await this.pricing.load().catch(() => {});
         const spaces = await this.backend.loadSpaces();
         const snapshot = await this.liveTelemetry.collect(spaces, { force: Boolean(p.force) });
         const res: BackendTelemetryGetResult = { snapshot };
@@ -1706,7 +1760,7 @@ export class SpacesDaemon {
 
       case RPC_METHODS.HOOK_EMIT: {
         const p = requireObject<HookEmitParams>(params, "hook.emit params required");
-        const res: HookEmitResult = this.hooks.emit(p);
+        const res: HookEmitResult = await this.ingestHookAndProject(p);
         return res;
       }
 
@@ -1750,19 +1804,50 @@ export class SpacesDaemon {
           const ptyId: PtyId = `pty_${randomUUID()}`;
           const secret = this.issuePaneHmacToken(ptyId, threadId);
           const resolved = this.resolveInteractivePtyLaunch(thread, p);
+          const callerEnv = p.env && typeof p.env === "object" ? p.env : {};
+          const paneId = (thread.pane_id ?? "").trim();
+          const threadProfile = (thread.profile ?? "").trim();
           const mergedEnv: Record<string, string> = {
+            ...callerEnv,
             ...resolved.env,
-            ...(p.env && typeof p.env === "object" ? p.env : {}),
             SPACES_PTY_ID: ptyId,
             SPACES_THREAD_ID: threadId,
             SPACES_PTY_HMAC_TOKEN: secret,
           };
-          const mergedUnsetEnv = Array.from(
+          if (paneId !== "" && !Object.hasOwn(mergedEnv, "TMUX_PANE")) {
+            mergedEnv.TMUX_PANE = paneId;
+          }
+          if (
+            threadProfile !== "" &&
+            threadProfile !== "default" &&
+            !Object.hasOwn(mergedEnv, "HARNESS_PROFILE")
+          ) {
+            mergedEnv.HARNESS_PROFILE = threadProfile;
+          }
+          const extraUnset =
+            paneId === "" && !Object.hasOwn(callerEnv, "TMUX_PANE") ? ["TMUX_PANE"] : [];
+          const rawUnset = Array.from(
             new Set([
               ...resolved.unsetEnv,
               ...(Array.isArray(p.unset_env) ? p.unset_env : []),
+              ...extraUnset,
             ]),
-          ).filter((key) => !Object.hasOwn(mergedEnv, key));
+          );
+          const protectedKeys = new Set([
+            "SPACES_PTY_ID",
+            "SPACES_THREAD_ID",
+            "SPACES_PTY_HMAC_TOKEN",
+            ...(paneId !== "" ? ["TMUX_PANE"] : []),
+            ...(threadProfile !== "" && threadProfile !== "default" ? ["HARNESS_PROFILE"] : []),
+          ]);
+          const mergedUnsetEnv: string[] = [];
+          for (const key of rawUnset) {
+            if (Object.hasOwn(resolved.env, key) || protectedKeys.has(key)) {
+              continue;
+            }
+            delete mergedEnv[key];
+            mergedUnsetEnv.push(key);
+          }
 
           const forwardedParams: PtySpawnParams = {
             thread_id: threadId,
@@ -1782,6 +1867,9 @@ export class SpacesDaemon {
           }
 
           const resolvedPtyId = res.pty_id ?? ptyId;
+          if (resolvedPtyId !== ptyId) {
+            this.store.upsertPaneToken(resolvedPtyId, secret, threadId, this.now());
+          }
           this.activePtys.set(resolvedPtyId, {
             ptyId: resolvedPtyId,
             threadId,
@@ -1796,6 +1884,44 @@ export class SpacesDaemon {
             state: "active",
             updated_at_ms: nowMs,
           });
+          if (paneId !== "") {
+            this.backend.resetPaneState(paneId);
+            this.clearPaneHooksByPaneId(paneId, thread.space);
+            const displayApp = this.backend.displayApp(thread.agent);
+            const driver = this.backend.driver;
+            void this.enqueuePaneOptionUpdate(paneId, async () => {
+              if (typeof driver.unsetPaneOption === "function") {
+                for (const opt of [
+                  "@spaces_state",
+                  "@spaces_kind",
+                  "@spaces_msg",
+                  "@spaces_ts",
+                  "@spaces_source",
+                  "@spaces_title",
+                  "@spaces_resume_session",
+                  "@spaces_resume_agent",
+                  "@spaces_prior_outcome",
+                ]) {
+                  await driver.unsetPaneOption(paneId, opt).catch(() => {});
+                }
+              }
+              if (displayApp !== "" && typeof driver.setPaneOption === "function") {
+                await driver.setPaneOption(paneId, "@spaces_app", displayApp).catch(() => {});
+              }
+              if (threadProfile !== "" && threadProfile !== "default") {
+                if (typeof driver.setPaneOption === "function") {
+                  await driver
+                    .setPaneOption(paneId, "@spaces_profile", threadProfile)
+                    .catch(() => {});
+                }
+              } else if (typeof driver.unsetPaneOption === "function") {
+                await driver.unsetPaneOption(paneId, "@spaces_profile").catch(() => {});
+              }
+            });
+          }
+          if (canonicalHookAgent(thread.agent) === "opencode" && this.opencodeSse) {
+            void this.opencodeSse.reconcile().catch(() => {});
+          }
           if (updated) {
             this.eventBus.publish({
               threadId: updated.id,
@@ -1936,6 +2062,11 @@ export class SpacesDaemon {
           const existingThread = this.store.getThread(entry.threadId);
           let updated: Thread | null = null;
           if (existingThread) {
+            const exitedPaneId = (existingThread.pane_id ?? "").trim();
+            if (exitedPaneId !== "") {
+              this.backend.resetPaneState(exitedPaneId);
+              this.clearPaneHooksByPaneId(exitedPaneId, existingThread.space);
+            }
             updated = this.store.updateThread(entry.threadId, {
               pty_id: null,
               ...(existingThread.state !== "closed"
@@ -1986,6 +2117,68 @@ export class SpacesDaemon {
         if (p.status) {
           const threadId =
             this.activePtys.get(ptyId)?.threadId ?? this.store.getPaneToken(ptyId)?.thread_id;
+          const thread = threadId ? this.store.getThread(threadId) : null;
+          const paneId = (thread?.pane_id ?? "").trim();
+          if (paneId !== "") {
+            const driver = this.backend.driver;
+            const oscState = p.status.state.trim().toLowerCase();
+            if (oscState === "clear") {
+              this.backend.resetPaneState(paneId);
+              this.clearPaneHooksByPaneId(paneId, thread?.space);
+              await this.enqueuePaneOptionUpdate(paneId, async () => {
+                if (typeof driver.unsetPaneOption === "function") {
+                  for (const opt of [
+                    "@spaces_state",
+                    "@spaces_app",
+                    "@spaces_profile",
+                    "@spaces_kind",
+                    "@spaces_msg",
+                    "@spaces_ts",
+                    "@spaces_source",
+                    "@spaces_title",
+                    "@spaces_resume_session",
+                    "@spaces_resume_agent",
+                    "@spaces_prior_outcome",
+                    "@spaces_launch_cmd",
+                  ]) {
+                    await driver.unsetPaneOption(paneId, opt).catch(() => {});
+                  }
+                }
+              });
+            } else {
+              const app =
+                (p.status.app ?? "").trim() ||
+                (thread ? this.backend.displayApp(thread.agent) : "");
+              const tsMs = typeof p.ts_ms === "number" && p.ts_ms > 0 ? p.ts_ms : this.now();
+              if (oscState === "idle") {
+                // Explicit OSC 7501 `idle` (e.g. Codex startup init finishing)
+                // clears screen working/done memory so the next loadSpaces tick
+                // does not synthesize a false `done` transition.
+                this.backend.resetPaneState(paneId);
+              } else {
+                this.backend.invalidateScreenCache(paneId);
+              }
+              await this.enqueuePaneOptionUpdate(paneId, async () => {
+                if (typeof driver.setSpacesStatus === "function") {
+                  await driver
+                    .setSpacesStatus(
+                      paneId,
+                      p.status!.state,
+                      app,
+                      p.status!.kind ?? "",
+                      p.status!.msg ?? "",
+                      tsMs,
+                    )
+                    .catch(() => {});
+                  if (typeof driver.setPaneOption === "function") {
+                    await driver
+                      .setPaneOption(paneId, "@spaces_source", "osc7501")
+                      .catch(() => {});
+                  }
+                }
+              });
+            }
+          }
           this.eventBus.publish({
             ...(threadId !== undefined ? { threadId } : {}),
             tsMs: p.ts_ms,
@@ -2009,6 +2202,392 @@ export class SpacesDaemon {
       default:
         throw new RpcFailure(RPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
     }
+  }
+
+  private resolveActivePaneThread(paneId: string): ActivePaneThread | null {
+    const target = paneId.trim();
+    if (!target) {
+      return null;
+    }
+    let best: { result: ActivePaneThread; updatedAtMs: number } | null = null;
+    for (const entry of this.activePtys.values()) {
+      const thread = this.store.getThread(entry.threadId);
+      if (!thread || (thread.pane_id ?? "").trim() !== target) {
+        continue;
+      }
+      const attached = entry.attachments.size > 0;
+      const candidate: ActivePaneThread = {
+        threadId: thread.id,
+        agent: thread.agent,
+        ...(thread.profile ? { profile: thread.profile } : {}),
+        ...(thread.title ? { title: thread.title } : {}),
+        ...(thread.vendor_session_id ? { vendorSessionId: thread.vendor_session_id } : {}),
+        ptyId: entry.ptyId,
+        ptyPid: entry.pid,
+        attached,
+        createdAtMs: thread.created_at_ms,
+      };
+      if (
+        !best ||
+        (attached && !best.result.attached) ||
+        (attached === best.result.attached && thread.updated_at_ms > best.updatedAtMs)
+      ) {
+        best = { result: candidate, updatedAtMs: thread.updated_at_ms };
+      }
+    }
+    return best ? best.result : null;
+  }
+
+  private clearPaneHooksByPaneId(paneId: string, knownSession?: string): void {
+    const paneNum = paneId.trim().replace(/^%/, "");
+    if (!paneNum) {
+      return;
+    }
+    const session = (knownSession ?? "").trim();
+    if (session) {
+      this.store.clearHookPane(session, paneNum);
+    }
+    for (const rec of this.store.listHookPanes(this.now())) {
+      if (rec.pane === paneNum) {
+        this.store.clearHookPane(rec.session, rec.pane);
+      }
+    }
+  }
+
+  private async ingestHookAndProject(params: HookEmitParams): Promise<HookEmitResult> {
+    let resolvedParams = params;
+    const hasSession = Boolean((params.session ?? "").trim());
+    const hasPane = Boolean((params.pane ?? "").trim() || (params.pane_ref ?? "").trim());
+    if (!hasSession || !hasPane) {
+      const target = await this.resolveHookTarget(params);
+      if (target) {
+        resolvedParams = {
+          ...params,
+          session: target.session,
+          pane: target.paneNum,
+          pane_ref: target.paneRef,
+        };
+      }
+    }
+
+    const detailed = this.hooks.emitDetailed(resolvedParams);
+    if (detailed.record && !detailed.isChild) {
+      await this.projectHookRecordToTmux(detailed.record);
+    }
+    return detailed.result;
+  }
+
+  private async resolveHookTarget(
+    params: HookEmitParams,
+  ): Promise<{ session: string; paneNum: string; paneRef: string } | null> {
+    const rawPane = (params.pane ?? "").trim() || (params.pane_ref ?? "").trim();
+    const canonAgent = canonicalHookAgent(params.agent, {});
+
+    if (rawPane !== "") {
+      const paneRef = rawPane.startsWith("%") ? rawPane : `%${rawPane}`;
+      const paneNum = paneRef.slice(1);
+      const existingSession = (params.session ?? "").trim();
+      if (existingSession) {
+        return { session: existingSession, paneNum, paneRef };
+      }
+      const snap = await this.backend.driver.snapshot().catch(() => null);
+      const found = snap?.panes.find((p) => p.id === paneRef || String(p.numericId) === paneNum);
+      if (found) {
+        return { session: found.sessionName, paneNum: String(found.numericId), paneRef: found.id };
+      }
+      return null;
+    }
+
+    if (canonAgent === "codex") {
+      return this.resolveCodexHookTarget(params);
+    }
+
+    return null;
+  }
+
+  /**
+   * Mirrors `cd8fdba:internal/hooks/client/tmux.go:resolveCodexDaemonTmuxTarget`
+   * for hooks invoked from Codex's shared detached `codex app-server` daemon
+   * (which has no per-pane `$TMUX_PANE` or carries a stale one).
+   */
+  private async resolveCodexHookTarget(
+    params: HookEmitParams,
+  ): Promise<{ session: string; paneNum: string; paneRef: string } | null> {
+    const snap = await this.backend.driver.snapshot().catch(() => null);
+    if (!snap || snap.panes.length === 0) {
+      return null;
+    }
+    const attachedSessions = new Set(
+      snap.sessions.filter((s) => s.attached > 0).map((s) => s.name),
+    );
+    const reg = defaultDetectionRegistry();
+    const hookRecords = this.store.listHookPanes(this.now());
+    const hookSidByKey = new Map<string, string>();
+    for (const rec of hookRecords) {
+      if (rec.session_id) {
+        hookSidByKey.set(`${rec.session}\x1f${rec.pane}`, rec.session_id.trim());
+      }
+    }
+
+    interface CodexCandidate {
+      session: string;
+      paneRef: string;
+      paneNum: string;
+      cwd: string;
+      resumeSid: string;
+      hookSid: string;
+      tsMs: number;
+      paneActive: boolean;
+      winActive: boolean;
+      attached: boolean;
+    }
+
+    const candidates: CodexCandidate[] = [];
+    for (const p of snap.panes) {
+      if (p.dead || p.numericId < 0) {
+        continue;
+      }
+      const activeThread = this.resolveActivePaneThread(p.id);
+      const cmd = commandName(p.currentCommand);
+      const isManagedCodex =
+        activeThread !== null &&
+        reg.canonicalOrNormalized(activeThread.agent) === "codex" &&
+        (cmd.toLowerCase() === "spaces" ||
+          cmd.toLowerCase() === "tmux-spaces" ||
+          activeThread.attached);
+      const isDirectCodex =
+        reg.canonicalOrNormalized(cmd) === "codex" ||
+        reg.canonicalOrNormalized(p.spacesApp) === "codex" ||
+        (p.pid > 0 && detectDescendantAgent(p.pid, reg) === "codex");
+      if (!isManagedCodex && !isDirectCodex) {
+        continue;
+      }
+      const paneNum = String(p.numericId);
+      const resumeSid = (p.resumeSession || activeThread?.vendorSessionId || "").trim();
+      const hookSid = hookSidByKey.get(`${p.sessionName}\x1f${paneNum}`) ?? "";
+      candidates.push({
+        session: p.sessionName,
+        paneRef: p.id,
+        paneNum,
+        cwd: p.currentPath ? path.resolve(p.currentPath) : "",
+        resumeSid,
+        hookSid,
+        tsMs: p.spacesTsMs,
+        paneActive: p.active,
+        winActive: p.windowActive,
+        attached: attachedSessions.has(p.sessionName),
+      });
+    }
+
+    if (candidates.length === 0) {
+      return null;
+    }
+
+    const payload =
+      params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
+        ? (params.payload as Record<string, unknown>)
+        : {};
+    const extractStr = (...keys: string[]): string => {
+      for (const k of keys) {
+        const v = payload[k];
+        if (typeof v === "string" && v.trim() !== "") {
+          return v.trim();
+        }
+      }
+      return "";
+    };
+
+    const sid =
+      (params.session_id ?? "").trim() ||
+      extractStr("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId");
+    const rawCwd =
+      extractStr("cwd", "working_directory", "workingDirectory", "workspaceRoot") ||
+      (params.cwd ?? "").trim();
+    const cwd = rawCwd ? path.resolve(rawCwd) : "";
+
+    // Priority 1: Exact session_id match via @spaces_resume_session, active thread, or hook_panes.
+    if (sid !== "") {
+      for (const c of candidates) {
+        if (c.resumeSid === sid || c.hookSid === sid) {
+          return { session: c.session, paneNum: c.paneNum, paneRef: c.paneRef };
+        }
+      }
+    }
+
+    const isUnbound = (c: CodexCandidate): boolean => {
+      if (sid === "") {
+        return true;
+      }
+      if (c.resumeSid !== "" && c.resumeSid !== sid) {
+        return false;
+      }
+      return true;
+    };
+
+    const pickBest = (list: CodexCandidate[]): CodexCandidate => {
+      let best = list[0]!;
+      const score = (c: CodexCandidate): [number, number] => {
+        const act =
+          c.attached && c.winActive && c.paneActive
+            ? 3
+            : c.winActive && c.paneActive
+              ? 2
+              : c.paneActive
+                ? 1
+                : 0;
+        return [c.tsMs, act];
+      };
+      let [bestTs, bestAct] = score(best);
+      for (let i = 1; i < list.length; i += 1) {
+        const cand = list[i]!;
+        const [ts, act] = score(cand);
+        if (ts > bestTs || (ts === bestTs && act > bestAct)) {
+          best = cand;
+          bestTs = ts;
+          bestAct = act;
+        }
+      }
+      return best;
+    };
+
+    // Priority 2: Unbound live Codex panes matching payload CWD.
+    if (cwd !== "") {
+      const cwdMatches = candidates.filter((c) => isUnbound(c) && c.cwd === cwd);
+      if (cwdMatches.length > 0) {
+        const best = pickBest(cwdMatches);
+        return { session: best.session, paneNum: best.paneNum, paneRef: best.paneRef };
+      }
+    }
+
+    // Priority 3: Single unbound live Codex pane (when payload lacks CWD or no CWD matched).
+    const unbound = candidates.filter(isUnbound);
+    if (unbound.length === 1) {
+      const only = unbound[0]!;
+      return { session: only.session, paneNum: only.paneNum, paneRef: only.paneRef };
+    }
+
+    return null;
+  }
+
+  private enqueuePaneOptionUpdate(paneId: string, fn: () => Promise<void>): Promise<void> {
+    const key = paneId.trim();
+    if (!key) {
+      return Promise.resolve();
+    }
+    const prev = this.paneOptionQueues.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(fn)
+      .catch(() => {});
+    this.paneOptionQueues.set(key, next);
+    void next.finally(() => {
+      if (this.paneOptionQueues.get(key) === next) {
+        this.paneOptionQueues.delete(key);
+      }
+    });
+    return next;
+  }
+
+  private async projectHookRecordToTmux(record: HookPaneRecord): Promise<void> {
+    const paneRef = record.pane.startsWith("%") ? record.pane : `%${record.pane}`;
+    if (record.event === "session_start" || record.event === "session_end") {
+      this.backend.resetPaneState(paneRef);
+    } else {
+      this.backend.invalidateScreenCache(paneRef);
+    }
+
+    await this.enqueuePaneOptionUpdate(paneRef, async () => {
+      const driver = this.backend.driver;
+      const setOpt = (opt: string, val: string): Promise<void> =>
+        typeof driver.setPaneOption === "function"
+          ? driver.setPaneOption(paneRef, opt, val).catch(() => {})
+          : Promise.resolve();
+      const unsetOpt = (opt: string): Promise<void> =>
+        typeof driver.unsetPaneOption === "function"
+          ? driver.unsetPaneOption(paneRef, opt).catch(() => {})
+          : Promise.resolve();
+
+      const ops: Promise<void>[] = [
+        setOpt("@spaces_state", record.state),
+        setOpt("@spaces_app", record.app || record.agent),
+        setOpt("@spaces_ts", String(record.ts_ms)),
+        setOpt("@spaces_source", record.source || "hook"),
+      ];
+      if (record.kind) {
+        ops.push(setOpt("@spaces_kind", record.kind));
+      } else {
+        ops.push(unsetOpt("@spaces_kind"));
+      }
+      if (record.text) {
+        ops.push(setOpt("@spaces_msg", record.text));
+      } else {
+        ops.push(unsetOpt("@spaces_msg"));
+      }
+      if (record.profile && record.profile !== "default") {
+        ops.push(setOpt("@spaces_profile", record.profile));
+      }
+      if (record.title) {
+        ops.push(setOpt("@spaces_title", record.title));
+      } else if (record.event === "session_start" || record.event === "session_end") {
+        ops.push(unsetOpt("@spaces_title"));
+      }
+      if (record.session_id) {
+        ops.push(setOpt("@spaces_resume_session", record.session_id));
+        ops.push(setOpt("@spaces_resume_agent", record.agent));
+      }
+      if (record.event === "stop" && record.state === "done") {
+        ops.push(unsetOpt("@spaces_prior_outcome"));
+      }
+      await Promise.all(ops);
+    });
+  }
+
+  private async listOpenCodeWatchTargets(): Promise<OpenCodeWatchTarget[]> {
+    const snap = await this.backend.driver.snapshot().catch(() => null);
+    if (!snap) {
+      return [];
+    }
+    const reg = defaultDetectionRegistry();
+    const out: OpenCodeWatchTarget[] = [];
+    for (const p of snap.panes) {
+      if (p.dead || p.numericId < 0) {
+        continue;
+      }
+      const activeThread = this.resolveActivePaneThread(p.id);
+      const cmd = commandName(p.currentCommand);
+      const isManagedOc =
+        activeThread !== null &&
+        reg.canonicalOrNormalized(activeThread.agent) === "opencode" &&
+        (cmd.toLowerCase() === "spaces" ||
+          cmd.toLowerCase() === "tmux-spaces" ||
+          activeThread.attached);
+      if (isManagedOc && activeThread.ptyPid > 1) {
+        out.push({
+          session: p.sessionName,
+          paneId: p.id,
+          paneNum: String(p.numericId),
+          rootPid: activeThread.ptyPid,
+          cwd: p.currentPath,
+          profile: (activeThread.profile ?? p.profile ?? "").trim(),
+        });
+        continue;
+      }
+      const isDirectOc =
+        reg.canonicalOrNormalized(cmd) === "opencode" ||
+        reg.canonicalOrNormalized(p.spacesApp) === "opencode" ||
+        (p.pid > 1 && detectDescendantAgent(p.pid, reg) === "opencode");
+      if (isDirectOc && p.pid > 1) {
+        out.push({
+          session: p.sessionName,
+          paneId: p.id,
+          paneNum: String(p.numericId),
+          rootPid: p.pid,
+          cwd: p.currentPath,
+          profile: p.profile.trim(),
+        });
+      }
+    }
+    return out;
   }
 
   private dispatchHeadlessTurn(
@@ -2324,7 +2903,7 @@ export class SpacesDaemon {
       });
 
       try {
-        hostSocket.write(`${JSON.stringify(req)}\n`);
+        this.writeJsonLine(hostSocket, req);
       } catch (err) {
         this.pendingHostCalls.delete(id);
         clearTimeout(timer);

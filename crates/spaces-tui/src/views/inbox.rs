@@ -11,6 +11,7 @@ use spaces_types::{AttentionFilter, Counts, HookChild, OutcomeEntry, Pane, Space
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme;
+use crate::widgets::kitty_icons::{self, HarnessIconId};
 use crate::widgets::{chrome, git_badges};
 
 /// Alias for [`OutcomeEntry`] representing a recorded hook outcome in the inbox.
@@ -29,6 +30,7 @@ pub enum InboxAction {
     OpenOutcome(OutcomeEntry),
     DismissOutcome(String),
     InspectHook {
+        session: Option<String>,
         pane_id: String,
     },
     Back,
@@ -51,6 +53,7 @@ enum InboxEntry {
     Spacer,
     Primary(usize),
     Action(usize),
+    KittyRow1(usize),
     BgItem {
         item_idx: usize,
         bg_idx: usize,
@@ -70,6 +73,8 @@ pub struct InboxViewState {
     pub search_cursor: usize,
     pub expanded_bg: HashSet<String>,
     pub loading: bool,
+    /// Render crisp 4x2 Kitty graphics PNG harness icons when supported by the terminal.
+    pub kitty_icons: bool,
     /// Optional fixed clock (ms since epoch) used for deterministic relative-age rendering in tests.
     pub now_ms: Option<i64>,
 }
@@ -86,6 +91,7 @@ impl Default for InboxViewState {
             search_cursor: 0,
             expanded_bg: HashSet::new(),
             loading: false,
+            kitty_icons: false,
             now_ms: None,
         }
     }
@@ -110,6 +116,30 @@ impl InboxViewState {
     pub fn set_outcomes(&mut self, outcomes: Vec<HookOutcome>) {
         self.outcomes = outcomes;
         self.clamp_selection();
+    }
+
+    /// Distinct agent identifiers present in the inbox (used to upload Kitty PNG icons).
+    pub fn active_agents(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for sp in &self.spaces {
+            for p in &sp.panes {
+                if !p.is_agent() {
+                    continue;
+                }
+                let a = p.app.trim();
+                if !a.is_empty() && seen.insert(a.to_ascii_lowercase()) {
+                    out.push(a.to_owned());
+                }
+            }
+        }
+        for o in &self.outcomes {
+            let a = o.display_app().trim();
+            if !a.is_empty() && seen.insert(a.to_ascii_lowercase()) {
+                out.push(a.to_owned());
+            }
+        }
+        out
     }
 
     fn live_conversation_sets(&self) -> (HashSet<String>, HashMap<String, String>) {
@@ -426,11 +456,16 @@ impl InboxViewState {
                         space_idx,
                         pane_idx,
                     }) => InboxAction::InspectHook {
+                        session: Some(self.spaces[space_idx].name.clone()),
                         pane_id: self.spaces[space_idx].panes[pane_idx].id.clone(),
                     },
-                    Some(&InboxItem::Outcome { outcome_idx }) => InboxAction::InspectHook {
-                        pane_id: self.outcomes[outcome_idx].pane.clone(),
-                    },
+                    Some(&InboxItem::Outcome { outcome_idx }) => {
+                        let o = &self.outcomes[outcome_idx];
+                        InboxAction::InspectHook {
+                            session: (!o.session.trim().is_empty()).then(|| o.session.clone()),
+                            pane_id: o.pane.clone(),
+                        }
+                    }
                     None => InboxAction::None,
                 }
             }
@@ -741,25 +776,33 @@ impl InboxViewState {
             });
             for (k, item) in items.iter().enumerate().take(j).skip(i) {
                 entries.push(InboxEntry::Primary(k));
-                if let InboxItem::Live {
-                    space_idx,
-                    pane_idx,
-                } = *item
-                {
-                    let sp = &self.spaces[space_idx];
-                    let p = &sp.panes[pane_idx];
-                    if pane_has_action_line(p) {
-                        entries.push(InboxEntry::Action(k));
+                match *item {
+                    InboxItem::Live {
+                        space_idx,
+                        pane_idx,
+                    } => {
+                        let sp = &self.spaces[space_idx];
+                        let p = &sp.panes[pane_idx];
+                        if pane_has_action_line(p) {
+                            entries.push(InboxEntry::Action(k));
+                        } else if self.kitty_icons {
+                            entries.push(InboxEntry::KittyRow1(k));
+                        }
+                        let key = format!("{}\0{}", sp.name, p.id);
+                        if self.expanded_bg.contains(&key) {
+                            let bg = bg_items_for_pane(p);
+                            for bi in 0..bg.len() {
+                                entries.push(InboxEntry::BgItem {
+                                    item_idx: k,
+                                    bg_idx: bi,
+                                    is_last: bi + 1 == bg.len(),
+                                });
+                            }
+                        }
                     }
-                    let key = format!("{}\0{}", sp.name, p.id);
-                    if self.expanded_bg.contains(&key) {
-                        let bg = bg_items_for_pane(p);
-                        for bi in 0..bg.len() {
-                            entries.push(InboxEntry::BgItem {
-                                item_idx: k,
-                                bg_idx: bi,
-                                is_last: bi + 1 == bg.len(),
-                            });
+                    InboxItem::Outcome { .. } => {
+                        if self.kitty_icons {
+                            entries.push(InboxEntry::KittyRow1(k));
                         }
                     }
                 }
@@ -778,29 +821,6 @@ impl InboxViewState {
             w = w.max(UnicodeWidthStr::width(o.session.trim()).min(14));
         }
         w.min(14)
-    }
-
-    fn app_col_width(&self, width: usize) -> usize {
-        let max_w = if width >= 92 {
-            24
-        } else if width >= 68 {
-            20
-        } else {
-            14
-        };
-        let mut w = "antigravity".len();
-        for sp in &self.spaces {
-            for p in &sp.panes {
-                if p.is_agent() {
-                    w = w.max(UnicodeWidthStr::width(p.app.trim()));
-                }
-            }
-        }
-        for o in &self.outcomes {
-            let app = o.display_app();
-            w = w.max(UnicodeWidthStr::width(app));
-        }
-        w.min(max_w)
     }
 
     fn render_body(&self, frame: &mut Frame, area: Rect, items: &[InboxItem]) {
@@ -839,11 +859,21 @@ impl InboxViewState {
             .iter()
             .position(|e| matches!(e, InboxEntry::Primary(i) if *i == self.selected))
             .unwrap_or(0);
-        let start = chrome::window_start(sel_entry, entries.len(), height);
+        let mut start = chrome::window_start(sel_entry, entries.len(), height);
+        if self.kitty_icons
+            && height >= 2
+            && sel_entry + 1 < entries.len()
+            && matches!(
+                entries[sel_entry + 1],
+                InboxEntry::Action(i) | InboxEntry::KittyRow1(i) if i == self.selected
+            )
+            && sel_entry + 1 >= start + height
+        {
+            start = (sel_entry + 2).saturating_sub(height);
+        }
 
         let now_ms = self.now_ms.unwrap_or_else(current_time_ms);
         let space_col_w = self.space_col_width();
-        let app_col_w = self.app_col_width(width);
 
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
         for i in 0..height {
@@ -887,8 +917,8 @@ impl InboxViewState {
                                 p,
                                 selected,
                                 expanded,
+                                self.kitty_icons,
                                 space_col_w,
-                                app_col_w,
                                 width,
                             ));
                         }
@@ -902,9 +932,9 @@ impl InboxViewState {
                                 o,
                                 is_cur,
                                 selected,
+                                self.kitty_icons,
                                 now_ms,
                                 space_col_w,
-                                app_col_w,
                                 width,
                             ));
                         }
@@ -919,7 +949,30 @@ impl InboxViewState {
                     {
                         let sp = &self.spaces[space_idx];
                         let p = &sp.panes[pane_idx];
-                        lines.push(render_live_action_row(sp, p, selected, width));
+                        lines.push(render_live_action_row(
+                            sp,
+                            p,
+                            selected,
+                            self.kitty_icons,
+                            width,
+                        ));
+                    }
+                }
+                InboxEntry::KittyRow1(item_idx) => {
+                    let selected = *item_idx == self.selected;
+                    match items[*item_idx] {
+                        InboxItem::Live {
+                            space_idx,
+                            pane_idx,
+                        } => {
+                            let sp = &self.spaces[space_idx];
+                            let p = &sp.panes[pane_idx];
+                            lines.push(render_live_kitty_row1(sp, p, selected, width));
+                        }
+                        InboxItem::Outcome { outcome_idx } => {
+                            let o = &self.outcomes[outcome_idx];
+                            lines.push(render_outcome_kitty_row1(o, selected, width));
+                        }
                     }
                 }
                 InboxEntry::BgItem {
@@ -1121,29 +1174,113 @@ fn outcome_key(outcome: &HookOutcome) -> String {
     }
 }
 
-pub fn pane_display_title(p: &Pane) -> String {
-    if !p.conversation_title.trim().is_empty() {
-        return p.conversation_title.trim().to_owned();
+fn strip_title_decorations(raw: &str) -> String {
+    let mut t = raw.trim();
+    if t.is_empty() {
+        return String::new();
     }
-    if let Some(h) = &p.hook
-        && !h.title.trim().is_empty()
+    // Strip leading spinner / status glyphs harnesses prepend to OSC titles
+    // (e.g. Claude Code's `✳ Claude Code` or Braille working spinners).
+    t = t.trim_start_matches(|c: char| {
+        matches!(
+            c,
+            '✳' | '✻' | '●' | '◐' | '✓' | '✗' | '○' | '◌' | '•' | ' ' | '\u{2800}'..='\u{28FF}'
+        )
+    });
+    for prefix in [
+        "OC | ",
+        "OC |",
+        "opencode | ",
+        "Claude Code - ",
+        "Claude Code: ",
+    ] {
+        if t.len() > prefix.len() && t[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            t = t[prefix.len()..].trim();
+        }
+    }
+    t.trim().to_owned()
+}
+
+fn is_path_or_cwd_basename(s: &str, cwd: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('/') || s.starts_with("~/") || s == "~" {
+        return true;
+    }
+    let cwd = cwd.trim().trim_end_matches('/');
+    if cwd.is_empty() {
+        return false;
+    }
+    if s.eq_ignore_ascii_case(cwd) {
+        return true;
+    }
+    let base = cwd.rsplit('/').next().unwrap_or(cwd);
+    !base.is_empty() && s.eq_ignore_ascii_case(base)
+}
+
+fn clean_pane_osc_title(raw: &str, app: &str, cmd: &str, cwd: &str) -> String {
+    let mut t = strip_title_decorations(raw);
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some(pipe) = t.rfind(" | ") {
+        let right = t[pipe + 3..].trim();
+        if is_path_or_cwd_basename(right, cwd) {
+            t = t[..pipe].trim().to_owned();
+        }
+    }
+    if t.is_empty() {
+        return String::new();
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower == app.trim().to_ascii_lowercase()
+        || lower == cmd.trim().to_ascii_lowercase()
+        || matches!(lower.as_str(), "zsh" | "bash" | "fish" | "sh" | "dash")
+        || is_path_or_cwd_basename(&t, cwd)
     {
-        return h.title.trim().to_owned();
+        return String::new();
     }
-    if !p.screen_title.trim().is_empty() {
-        return p.screen_title.trim().to_owned();
+    if lower.starts_with("spaces ")
+        || lower.starts_with("tmux-spaces ")
+        || lower.starts_with("harness ")
+    {
+        return String::new();
     }
-    if !p.title.trim().is_empty() && !p.title.eq_ignore_ascii_case(&p.app) {
-        return p.title.trim().to_owned();
+    if let Some(at) = t.find('@')
+        && at > 0
+        && !t.contains(char::is_whitespace)
+    {
+        return String::new();
     }
-    if !p.text.trim().is_empty() {
-        return p.text.trim().to_owned();
+    t
+}
+
+pub fn pane_display_title(p: &Pane) -> String {
+    let conv = strip_title_decorations(&p.conversation_title);
+    if !conv.is_empty() {
+        return conv;
     }
-    if !p.window_name.trim().is_empty() {
-        return p.window_name.trim().to_owned();
+    if let Some(h) = &p.hook {
+        let ht = strip_title_decorations(&h.title);
+        if !ht.is_empty() {
+            return ht;
+        }
+    }
+    let screen = strip_title_decorations(&p.screen_title);
+    if !screen.is_empty() {
+        return screen;
+    }
+    let title = clean_pane_osc_title(&p.title, &p.app, &p.command, &p.cwd);
+    if !title.is_empty() {
+        return title;
     }
     if !p.app.trim().is_empty() {
         return p.app.trim().to_owned();
+    }
+    if !p.window_name.trim().is_empty() {
+        return p.window_name.trim().to_owned();
     }
     chrome::shorten_path(&p.cwd)
 }
@@ -1211,13 +1348,50 @@ fn bg_items_for_pane(p: &Pane) -> Vec<&HookChild> {
     h.children.iter().chain(h.background_tasks.iter()).collect()
 }
 
+fn format_age_tail(age: &str, prefix: &str) -> String {
+    if age.is_empty() {
+        if prefix.is_empty() {
+            "     ".to_owned()
+        } else {
+            format!("{prefix}    ")
+        }
+    } else if prefix.is_empty() {
+        format!("  {age:>3}")
+    } else {
+        format!("{prefix} {age:>3}")
+    }
+}
+
+fn push_harness_icon_spans(
+    target: &mut Vec<Span<'static>>,
+    agent: &str,
+    kitty_icons: bool,
+    kitty_row: usize,
+    bg: Color,
+) {
+    if kitty_icons {
+        let icon = HarnessIconId::from_agent(agent);
+        for span in kitty_icons::placeholder_row_spans(icon, kitty_row) {
+            target.push(Span::styled(span.content, span.style.bg(bg)));
+        }
+    } else {
+        target.push(Span::styled(
+            theme::harness_icon(agent),
+            Style::default()
+                .fg(theme::harness_color(agent))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+}
+
 fn render_live_primary_row(
     sp: &Space,
     p: &Pane,
     selected: bool,
     expanded: bool,
+    kitty_icons: bool,
     space_col_w: usize,
-    app_col_w: usize,
     width: usize,
 ) -> Line<'static> {
     let bg = if selected {
@@ -1230,35 +1404,29 @@ fn render_live_primary_row(
     let title = pane_display_title(p);
     let title_bold = selected || p.status.is_attention();
 
-    let mut left: Vec<Span<'static>> = vec![
-        Span::styled("  ", Style::default().bg(bg)),
-        Span::styled(
-            p.status.icon(),
-            Style::default()
-                .fg(theme::status_color(p.status))
-                .bg(bg)
-                .add_modifier(if p.status != Status::Idle {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ),
-        Span::styled("  ", Style::default().bg(bg)),
-        Span::styled(
-            title,
-            Style::default()
-                .fg(theme::TEXT)
-                .bg(bg)
-                .add_modifier(if title_bold {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ),
-    ];
+    let mut left: Vec<Span<'static>> = Vec::with_capacity(kitty_icons::ICON_COLS + 4);
+    if kitty_icons {
+        push_harness_icon_spans(&mut left, p.app.trim(), true, 0, bg);
+        left.push(Span::styled(" ", Style::default().bg(bg)));
+    } else {
+        left.push(Span::styled("  ", Style::default().bg(bg)));
+        push_harness_icon_spans(&mut left, p.app.trim(), false, 0, bg);
+        left.push(Span::styled("  ", Style::default().bg(bg)));
+    }
+    left.push(Span::styled(
+        title,
+        Style::default()
+            .fg(theme::TEXT)
+            .bg(bg)
+            .add_modifier(if title_bold {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+    ));
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    if !has_action && width >= 76 {
+    if !has_action && !kitty_icons && width >= 76 {
         if let Some(git) = &p.git {
             let g = git_badges::git_badge_spans(git);
             if !g.is_empty() {
@@ -1309,41 +1477,23 @@ fn render_live_primary_row(
     ));
     right.push(Span::styled("  ", Style::default().bg(bg)));
 
-    let app_fg = if selected {
-        theme::TEXT
-    } else {
-        theme::SUBTEXT0
-    };
-    right.push(Span::styled(
-        chrome::pad_right(p.app.trim(), app_col_w),
-        Style::default()
-            .fg(app_fg)
-            .bg(bg)
-            .add_modifier(if selected {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-    ));
-    right.push(Span::styled("  ", Style::default().bg(bg)));
-
     let age = chrome::format_age_ms(p.age_ms);
-    let age_str = if age.is_empty() {
-        "     ".to_owned()
-    } else {
-        format!("  {age:>3}")
-    };
+    let age_str = format_age_tail(&age, "");
     right.push(Span::styled(
         age_str,
         Style::default().fg(theme::OVERLAY0).bg(bg),
     ));
 
-    // Ensure left doesn't collide
-    let _ = &mut left;
     chrome::compose_split_row(left, right, selected, theme::BASE, width)
 }
 
-fn render_live_action_row(sp: &Space, p: &Pane, selected: bool, width: usize) -> Line<'static> {
+fn render_live_action_row(
+    sp: &Space,
+    p: &Pane,
+    selected: bool,
+    kitty_icons: bool,
+    width: usize,
+) -> Line<'static> {
     let bg = if selected {
         theme::SURFACE0
     } else {
@@ -1352,10 +1502,17 @@ fn render_live_action_row(sp: &Space, p: &Pane, selected: bool, width: usize) ->
     let primary = pane_display_title(p);
     let (action_text, action_color) = pane_action_text(p, &primary);
 
-    let mut left = vec![
-        Span::styled("     ", Style::default().bg(bg)),
-        Span::styled("↳ ", Style::default().fg(theme::SURFACE1).bg(bg)),
-    ];
+    let mut left: Vec<Span<'static>> = Vec::with_capacity(kitty_icons::ICON_COLS + 4);
+    if kitty_icons {
+        push_harness_icon_spans(&mut left, p.app.trim(), true, 1, bg);
+        left.push(Span::styled(" ", Style::default().bg(bg)));
+    } else {
+        left.push(Span::styled("     ", Style::default().bg(bg)));
+    }
+    left.push(Span::styled(
+        "↳ ",
+        Style::default().fg(theme::SURFACE1).bg(bg),
+    ));
     if !action_text.is_empty() {
         left.push(Span::styled(
             action_text,
@@ -1369,12 +1526,14 @@ fn render_live_action_row(sp: &Space, p: &Pane, selected: bool, width: usize) ->
     }
 
     let mut right_groups: Vec<Vec<Span<'static>>> = Vec::new();
-    if let Some(git) = p.git.as_ref().or(sp.git.as_ref())
+    if width >= 72
+        && let Some(git) = p.git.as_ref().or(sp.git.as_ref())
         && !git.branch.is_empty()
     {
         right_groups.push(git_badges::git_badge_spans(git));
     }
-    if let Some(h) = &p.hook
+    if width >= 80
+        && let Some(h) = &p.hook
         && !h.model.trim().is_empty()
     {
         right_groups.push(vec![Span::styled(
@@ -1382,7 +1541,7 @@ fn render_live_action_row(sp: &Space, p: &Pane, selected: bool, width: usize) ->
             Style::default().fg(theme::SUBTEXT0).bg(bg),
         )]);
     }
-    if !p.cwd.trim().is_empty() && width >= 88 {
+    if !p.cwd.trim().is_empty() && width >= 96 {
         right_groups.push(vec![Span::styled(
             chrome::truncate_str(&chrome::shorten_path(&p.cwd), 24),
             Style::default().fg(theme::OVERLAY0).bg(bg),
@@ -1390,6 +1549,84 @@ fn render_live_action_row(sp: &Space, p: &Pane, selected: bool, width: usize) ->
     }
     let right = chrome::join_span_groups(right_groups, bg);
     chrome::compose_split_row(left, right, selected, theme::BASE, width)
+}
+
+fn render_live_kitty_row1(sp: &Space, p: &Pane, selected: bool, width: usize) -> Line<'static> {
+    let bg = if selected {
+        theme::SURFACE0
+    } else {
+        theme::BASE
+    };
+
+    let mut left: Vec<Span<'static>> = Vec::with_capacity(kitty_icons::ICON_COLS + 8);
+    push_harness_icon_spans(&mut left, p.app.trim(), true, 1, bg);
+    left.push(Span::styled(" ", Style::default().bg(bg)));
+
+    let mut meta_groups: Vec<Vec<Span<'static>>> = Vec::new();
+    if let Some(git) = p.git.as_ref().or(sp.git.as_ref())
+        && !git.branch.is_empty()
+    {
+        meta_groups.push(git_badges::git_badge_spans(git));
+    }
+    if let Some(h) = &p.hook
+        && !h.model.trim().is_empty()
+    {
+        meta_groups.push(vec![Span::styled(
+            chrome::truncate_str(h.model.trim(), 20),
+            Style::default().fg(theme::SUBTEXT0).bg(bg),
+        )]);
+    }
+    if !p.cwd.trim().is_empty() {
+        meta_groups.push(vec![Span::styled(
+            chrome::truncate_str(&chrome::shorten_path(&p.cwd), 32),
+            Style::default().fg(theme::OVERLAY0).bg(bg),
+        )]);
+    }
+    left.extend(chrome::join_span_groups(meta_groups, bg));
+
+    chrome::compose_split_row(left, Vec::new(), selected, theme::BASE, width)
+}
+
+fn render_outcome_kitty_row1(o: &HookOutcome, selected: bool, width: usize) -> Line<'static> {
+    let bg = if selected {
+        theme::SURFACE0
+    } else {
+        theme::BASE
+    };
+
+    let mut left: Vec<Span<'static>> = Vec::with_capacity(kitty_icons::ICON_COLS + 8);
+    push_harness_icon_spans(&mut left, o.display_app(), true, 1, bg);
+    left.push(Span::styled(" ", Style::default().bg(bg)));
+
+    let title = o.title.trim();
+    let text = o.text.trim();
+    if !title.is_empty() && !text.is_empty() && !text.eq_ignore_ascii_case(title) {
+        left.push(Span::styled(
+            "↳ ",
+            Style::default().fg(theme::SURFACE1).bg(bg),
+        ));
+        left.push(Span::styled(
+            text.to_owned(),
+            Style::default().fg(theme::SUBTEXT0).bg(bg),
+        ));
+    } else {
+        let mut meta_groups: Vec<Vec<Span<'static>>> = Vec::new();
+        if !o.model.trim().is_empty() {
+            meta_groups.push(vec![Span::styled(
+                chrome::truncate_str(o.model.trim(), 20),
+                Style::default().fg(theme::SUBTEXT0).bg(bg),
+            )]);
+        }
+        if !o.cwd.trim().is_empty() {
+            meta_groups.push(vec![Span::styled(
+                chrome::truncate_str(&chrome::shorten_path(&o.cwd), 32),
+                Style::default().fg(theme::OVERLAY0).bg(bg),
+            )]);
+        }
+        left.extend(chrome::join_span_groups(meta_groups, bg));
+    }
+
+    chrome::compose_split_row(left, Vec::new(), selected, theme::BASE, width)
 }
 
 fn render_bg_row(
@@ -1448,9 +1685,9 @@ fn render_outcome_row(
     o: &HookOutcome,
     is_current_space: bool,
     selected: bool,
+    kitty_icons: bool,
     now_ms: i64,
     space_col_w: usize,
-    app_col_w: usize,
     width: usize,
 ) -> Line<'static> {
     let bg = if selected {
@@ -1467,30 +1704,28 @@ fn render_outcome_row(
         chrome::shorten_path(&o.cwd)
     };
 
-    let left = vec![
-        Span::styled("  ", Style::default().bg(bg)),
-        Span::styled(
-            status.icon(),
-            Style::default()
-                .fg(theme::status_color(status))
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
+    let mut left: Vec<Span<'static>> = Vec::with_capacity(kitty_icons::ICON_COLS + 4);
+    if kitty_icons {
+        push_harness_icon_spans(&mut left, o.display_app(), true, 0, bg);
+        left.push(Span::styled(" ", Style::default().bg(bg)));
+    } else {
+        left.push(Span::styled("  ", Style::default().bg(bg)));
+        push_harness_icon_spans(&mut left, o.display_app(), false, 0, bg);
+        left.push(Span::styled("  ", Style::default().bg(bg)));
+    }
+    left.push(Span::styled(
+        summary,
+        Style::default().fg(theme::TEXT).bg(bg).add_modifier(
+            if selected || status.is_attention() {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            },
         ),
-        Span::styled("  ", Style::default().bg(bg)),
-        Span::styled(
-            summary,
-            Style::default().fg(theme::TEXT).bg(bg).add_modifier(
-                if selected || status.is_attention() {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                },
-            ),
-        ),
-    ];
+    ));
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    if !o.model.trim().is_empty() && width >= 88 {
+    if !kitty_icons && !o.model.trim().is_empty() && width >= 88 {
         right.push(Span::styled(
             chrome::truncate_str(o.model.trim(), 20),
             Style::default().fg(theme::SUBTEXT0).bg(bg),
@@ -1521,32 +1756,8 @@ fn render_outcome_row(
     ));
     right.push(Span::styled("  ", Style::default().bg(bg)));
 
-    let app = o.display_app();
-    let app = if app.is_empty() { "agent" } else { app };
-    let app_fg = if selected {
-        theme::TEXT
-    } else {
-        theme::SUBTEXT0
-    };
-    right.push(Span::styled(
-        chrome::pad_right(app, app_col_w),
-        Style::default()
-            .fg(app_fg)
-            .bg(bg)
-            .add_modifier(if selected {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-    ));
-    right.push(Span::styled("  ", Style::default().bg(bg)));
-
     let age = chrome::format_relative_age(o.ts_ms.0, now_ms);
-    let tail = if age.is_empty() {
-        "↺    ".to_owned()
-    } else {
-        format!("↺ {age:>3}")
-    };
+    let tail = format_age_tail(&age, "↺");
     right.push(Span::styled(
         tail,
         Style::default().fg(theme::OVERLAY0).bg(bg),
@@ -1813,6 +2024,134 @@ mod tests {
         assert!(text.contains("DONE · 1"));
         assert!(text.contains("Fix popup UI"));
         assert!(text.contains("Approve shell command"));
+        // Harness name text on the right side of list entries is replaced by its icon glyph.
+        assert!(text.contains(theme::harness_icon("claude")));
+        assert!(text.contains(theme::harness_icon("codex")));
+        assert!(text.contains(theme::harness_icon("gemini")));
+        let row_lines: Vec<&str> = text
+            .lines()
+            .take(15)
+            .filter(|l| {
+                l.contains("Fix popup UI")
+                    || l.contains("Approve shell command")
+                    || l.contains("Tests failed in rpc")
+                    || l.contains("Updated README")
+            })
+            .collect();
+        assert_eq!(row_lines.len(), 4);
+        for row in row_lines {
+            assert!(!row.contains("Claude"), "row still had harness text: {row}");
+            assert!(!row.contains("Codex"), "row still had harness text: {row}");
+            assert!(!row.contains("Gemini"), "row still had harness text: {row}");
+            assert!(
+                !row.contains('✓'),
+                "row should not repeat status tick: {row}"
+            );
+            assert!(
+                !row.contains('●'),
+                "row should not repeat status dot: {row}"
+            );
+            assert!(
+                !row.contains('◐'),
+                "row should not repeat working glyph: {row}"
+            );
+            assert!(
+                !row.contains('✗'),
+                "row should not repeat failed glyph: {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn inbox_kitty_icons_align_vertically_on_left_for_live_and_outcomes() {
+        let mut state = InboxViewState::new(vec![HookOutcome {
+            session: "docs".into(),
+            pane: "%3".into(),
+            agent: "codex".into(),
+            app: "Codex".into(),
+            outcome: "done".into(),
+            title: "Refactor auth middleware".into(),
+            text: "All tests pass".into(),
+            session_id: "sess-3".into(),
+            ts_ms: TimestampMs(1_700_000_120_000),
+            ..HookOutcome::default()
+        }]);
+        state.set_spaces(vec![Space {
+            name: "work".into(),
+            id: "$1".into(),
+            is_current: true,
+            panes: vec![
+                Pane {
+                    id: "%1".into(),
+                    numeric_id: 1,
+                    window_id: "@1".into(),
+                    app: "claude".into(),
+                    conversation_title: "Investigate state tracking".into(),
+                    status: Status::Working,
+                    text: "Running cargo test".into(),
+                    age_ms: 15_000,
+                    ..Pane::default()
+                },
+                Pane {
+                    id: "%2".into(),
+                    numeric_id: 2,
+                    window_id: "@2".into(),
+                    app: "opencode".into(),
+                    conversation_title: "Fix inbox UI".into(),
+                    status: Status::Done,
+                    age_ms: 120_000,
+                    ..Pane::default()
+                },
+            ],
+            ..Space::default()
+        }]);
+        state.kitty_icons = true;
+        state.now_ms = Some(1_700_000_180_000);
+
+        let agents = state.active_agents();
+        assert!(agents.iter().any(|a| a.eq_ignore_ascii_case("claude")));
+        assert!(agents.iter().any(|a| a.eq_ignore_ascii_case("opencode")));
+        assert!(agents.iter().any(|a| a.eq_ignore_ascii_case("codex")));
+
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| state.render(f, f.area())).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("Investigate state tracking"));
+        assert!(text.contains("Fix inbox UI"));
+        assert!(text.contains("Refactor auth middleware"));
+
+        // Verify every 4x2 Kitty icon has row 0 and row 1 placeholders at the exact same x columns.
+        let buf = term.backend().buffer();
+        let mut icon_rows: Vec<(u16, Vec<u16>)> = Vec::new();
+        for y in 0..buf.area.height {
+            let mut xs = Vec::new();
+            for x in 0..buf.area.width {
+                if buf[(x, y)].symbol().contains(kitty_icons::PLACEHOLDER_CHAR) {
+                    xs.push(x);
+                }
+            }
+            if !xs.is_empty() {
+                icon_rows.push((y, xs));
+            }
+        }
+        // 3 items × 2 rows each = 6 icon rows, each 4 cells wide at the exact same x columns.
+        assert_eq!(
+            icon_rows.len(),
+            6,
+            "expected 6 kitty icon rows: {icon_rows:?}"
+        );
+        for pair in icon_rows.as_chunks::<2>().0 {
+            assert_eq!(pair[0].0 + 1, pair[1].0, "row0 and row1 must be adjacent");
+            assert_eq!(pair[0].1.len(), kitty_icons::ICON_COLS);
+            assert_eq!(
+                pair[0].1, pair[1].1,
+                "row0 and row1 must align horizontally"
+            );
+        }
+        // All three icons should align cleanly on the left (columns 2..6, right after selection bar).
+        assert_eq!(icon_rows[0].1, vec![2, 3, 4, 5]);
+        assert_eq!(icon_rows[0].1, icon_rows[2].1);
+        assert_eq!(icon_rows[0].1, icon_rows[4].1);
     }
 
     #[test]
@@ -1828,6 +2167,7 @@ mod tests {
         assert_eq!(
             state.handle_key(key(KeyCode::Char('H'))),
             InboxAction::InspectHook {
+                session: Some("spaces".into()),
                 pane_id: "%1".into()
             }
         );
@@ -1853,5 +2193,47 @@ mod tests {
         assert_eq!(state.inbox_items().len(), 3);
 
         assert_eq!(state.handle_key(key(KeyCode::Esc)), InboxAction::Back);
+    }
+
+    #[test]
+    fn pane_display_title_strips_osc_spinner_and_status_prefixes() {
+        let p1 = Pane {
+            app: "claude-code".into(),
+            title: "✳ Claude Code".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p1), "Claude Code");
+
+        let p2 = Pane {
+            app: "claude-code".into(),
+            title: "⠋ Fix auth middleware".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p2), "Fix auth middleware");
+
+        let p3 = Pane {
+            app: "opencode".into(),
+            title: "OC | Refactor inbox UI".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p3), "Refactor inbox UI");
+
+        let p4 = Pane {
+            app: "codex".into(),
+            title: "arhammahajan".into(),
+            window_name: "zsh".into(),
+            cwd: "/home/arhammahajan".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p4), "codex");
+
+        let p5 = Pane {
+            app: "opencode".into(),
+            title: "arhammahajan@fedora:~".into(),
+            window_name: "dev".into(),
+            cwd: "/home/arhammahajan".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p5), "opencode");
     }
 }

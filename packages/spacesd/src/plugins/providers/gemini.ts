@@ -47,6 +47,7 @@ export const GEMINI_PLUGIN_SPEC: HarnessPluginSpec = {
   binary: "gemini",
   screenManifestId: "gemini",
   oscAuthority: false,
+  resumeFlag: "--resume",
   positionalResume: false,
   uniqueExplicitSessions: false,
   titlePrefixes: [],

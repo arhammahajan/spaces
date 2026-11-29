@@ -257,6 +257,46 @@ export function isShellApp(name: string): boolean {
   return n === "shell" || isShellCommand(n);
 }
 
+const RUNTIME_WRAPPER_COMMANDS = new Set([
+  "node",
+  "nodejs",
+  "bun",
+  "deno",
+  "python",
+  "python3",
+  "uv",
+  "ruby",
+  "npx",
+  "pnpm",
+  "yarn",
+  "harness",
+  "spaces",
+  "tmux-spaces",
+]);
+
+const BARE_VERSION_RE = /^\d+\.\d+(?:\.\d+)*$/;
+
+/**
+ * Reports whether `cmd` is a bare dotted version string such as Claude Code's
+ * `"2.1.76"` executable name on Linux.
+ */
+export function isBareVersionString(cmd: string): boolean {
+  return BARE_VERSION_RE.test(cmd.trim());
+}
+
+/**
+ * Reports whether `cmd` is a generic runtime wrapper (`node`, `python3`, `spaces`,
+ * `harness`, etc.) or bare version string whose real harness name should be
+ * resolved from the pane's process tree or active managed thread.
+ */
+export function isRuntimeOrVersionCommand(cmd: string): boolean {
+  const c = cmd.trim().toLowerCase();
+  if (c === "") {
+    return false;
+  }
+  return RUNTIME_WRAPPER_COMMANDS.has(c) || isBareVersionString(c);
+}
+
 export function builtinAgentDetectionSpecs(): AgentDetectionSpecInput[] {
   return [
     // Primary dedicated plugins (10)
@@ -721,6 +761,18 @@ export class DetectionRegistry {
       return false;
     }
     return spec.hookPolicy.oscAuthority();
+  }
+
+  /**
+   * Returns the canonical display app label for `name` (e.g. `"agy"` -> `"antigravity"`,
+   * `"claude-code"` -> `"claude"`), or trimmed `name` if unknown.
+   */
+  displayApp(name: string): string {
+    const spec = this.resolveRuntime(name);
+    if (spec) {
+      return spec.displayApp || spec.id;
+    }
+    return name.trim();
   }
 
   /**

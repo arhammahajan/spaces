@@ -1031,9 +1031,196 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
         size: { cols: 80, rows: 24 },
       });
       expect(spawnedParams[1]!.argv).toEqual(["sh", "-c", "echo raw"]);
+      // Detached thread without pane_id unsets inherited TMUX_PANE to avoid leaking daemon's startup pane.
+      expect(spawnedParams[0]!.unset_env).toContain("TMUX_PANE");
+      expect(spawnedParams[0]!.env.TMUX_PANE).toBeUndefined();
+      expect(spawnedParams[0]!.env.HARNESS_PROFILE).toBe("work");
+
+      // Thread with pane_id propagates TMUX_PANE to the PTY child so hooks target the right pane.
+      const paneThr = await cli.request<ThreadSpawnResult>(RPC_METHODS.THREAD_SPAWN, {
+        agent: "codex",
+        profile: "personal",
+        pane_id: "%12",
+        cwd: "/tmp",
+      });
+      expect(paneThr.error).toBeUndefined();
+      const paneSpawned = await cli.request<PtySpawnResult>(RPC_METHODS.PTY_SPAWN, {
+        thread_id: paneThr.result!.thread.id,
+        argv: ["codex"],
+        cwd: "/tmp",
+        env: {},
+        size: { cols: 100, rows: 30 },
+      });
+      expect(paneSpawned.error).toBeUndefined();
+      const paneForwarded = spawnedParams[2]!;
+      expect(paneForwarded.env.TMUX_PANE).toBe("%12");
+      expect(paneForwarded.env.HARNESS_PROFILE).toBe("personal");
+      expect(paneForwarded.unset_env ?? []).not.toContain("TMUX_PANE");
     } finally {
       cli.close();
       ptyHost.close();
+    }
+  });
+
+  test("HOOK_EMIT routes Codex app-server hooks without TMUX_PANE and projects hook state to tmux", async () => {
+    const spacesDir = mkdtempSync(path.join(os.tmpdir(), "spacesd-codex-hook-"));
+    tempDirs.push(spacesDir);
+    const setOptions: Array<{ paneId: string; option: string; value: string }> = [];
+    const unsetOptions: Array<{ paneId: string; option: string }> = [];
+
+    const mockDriver = {
+      kind: "tmux",
+      async snapshot() {
+        return {
+          sessions: [
+            {
+              id: "$0",
+              name: "dev",
+              attached: 1,
+              createdAtSec: 1_700_000_000,
+              windowCount: 1,
+              worktreePath: "",
+              worktreeName: "",
+              worktreeBase: "",
+              worktreeManaged: false,
+            },
+          ],
+          windows: [
+            {
+              sessionName: "dev",
+              id: "@1",
+              index: 0,
+              name: "codex",
+              active: true,
+              last: false,
+              zoomed: false,
+              bell: false,
+              activity: false,
+              silence: false,
+              width: 120,
+              height: 40,
+              activityAtSec: 0,
+              layout: "",
+              worktreePath: "",
+              worktreeName: "",
+              worktreeBase: "",
+              worktreeManaged: false,
+            },
+          ],
+          panes: [
+            {
+              sessionName: "dev",
+              windowId: "@1",
+              windowIndex: 0,
+              windowName: "codex",
+              paneIndex: 0,
+              id: "%7",
+              numericId: 7,
+              title: "Codex",
+              currentCommand: "spaces",
+              startCommand: "spaces",
+              currentPath: "/repo/project-a",
+              pid: 5555,
+              width: 120,
+              height: 40,
+              active: true,
+              windowActive: true,
+              inMode: false,
+              synchronized: false,
+              dead: false,
+              deadStatus: 0,
+              bell: false,
+              activity: false,
+              silence: false,
+              spacesState: "",
+              spacesApp: "codex",
+              spacesKind: "",
+              spacesMsg: "",
+              spacesTsMs: 0,
+              spacesSource: "",
+              spacesTitle: "",
+              resumeSession: "",
+              profile: "",
+              launchCommand: [],
+            },
+          ],
+          currentSession: "dev",
+          currentPaneId: "%7",
+        };
+      },
+      async setPaneOption(paneId: string, option: string, value: string) {
+        setOptions.push({ paneId, option, value });
+      },
+      async unsetPaneOption(paneId: string, option: string) {
+        unsetOptions.push({ paneId, option });
+      },
+    } as unknown as import("../drivers/types").MultiplexerDriver;
+
+    const daemon = new SpacesDaemon({
+      spacesDir,
+      driver: mockDriver,
+      now: () => 1_700_000_050_000,
+    });
+    daemons.push(daemon);
+    const endpoint = daemon.start();
+    const cli = await connectUdsClient(endpoint.socket);
+
+    try {
+      await cli.request(RPC_METHODS.AUTH, {
+        token: endpoint.token,
+        client_kind: "cli",
+        client_id: "cli-codex-hook",
+        protocol_version: PROTOCOL_VERSION,
+      });
+
+      // Emit a Codex hook with NO session and NO pane (simulating codex app-server).
+      const resp = await cli.request<{ ok: boolean; state?: string }>(RPC_METHODS.HOOK_EMIT, {
+        agent: "codex",
+        event: "UserPromptSubmit",
+        cwd: "/repo/project-a",
+        payload: {
+          session_id: "codex-sid-99",
+          cwd: "/repo/project-a",
+          prompt: "Fix state tracking",
+        },
+      });
+      expect(resp.error).toBeUndefined();
+      expect(resp.result).toEqual({ ok: true, state: "working" });
+
+      // Stored in hook_panes under (dev, "7") AND projected to tmux pane %7!
+      const rec = daemon.getStore().getHookPane("dev", "7");
+      expect(rec).not.toBeNull();
+      expect(rec!.state).toBe("working");
+      expect(rec!.session_id).toBe("codex-sid-99");
+      expect(setOptions).toEqual(
+        expect.arrayContaining([
+          { paneId: "%7", option: "@spaces_state", value: "working" },
+          { paneId: "%7", option: "@spaces_app", value: "codex" },
+          { paneId: "%7", option: "@spaces_source", value: "hook" },
+          { paneId: "%7", option: "@spaces_resume_session", value: "codex-sid-99" },
+        ]),
+      );
+
+      // Follow-up Stop with only session_id (no CWD, no pane) matches via Priority 1 hook_panes session_id!
+      const stopResp = await cli.request<{ ok: boolean; state?: string }>(RPC_METHODS.HOOK_EMIT, {
+        agent: "codex",
+        event: "Stop",
+        payload: {
+          session_id: "codex-sid-99",
+          last_assistant_message: "All fixed",
+        },
+      });
+      expect(stopResp.error).toBeUndefined();
+      expect(stopResp.result).toEqual({ ok: true, state: "done" });
+      expect(daemon.getStore().getHookPane("dev", "7")?.state).toBe("done");
+      expect(setOptions).toEqual(
+        expect.arrayContaining([{ paneId: "%7", option: "@spaces_state", value: "done" }]),
+      );
+      expect(unsetOptions).toEqual(
+        expect.arrayContaining([{ paneId: "%7", option: "@spaces_prior_outcome" }]),
+      );
+    } finally {
+      cli.close();
     }
   });
 });

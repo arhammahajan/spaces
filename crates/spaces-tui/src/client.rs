@@ -322,11 +322,17 @@ impl TuiRpcClient {
         dir: String,
         naming: WorktreeNamingInput,
     ) -> Result<WorktreeNameSuggestion> {
-        self.call(
-            rpc_methods::WORKTREE_SUGGEST_NAME,
-            WorktreeSuggestParams { dir, naming },
-        )
-        .await
+        #[derive(serde::Deserialize)]
+        struct SuggestEnvelope {
+            suggestion: WorktreeNameSuggestion,
+        }
+        let env: SuggestEnvelope = self
+            .call(
+                rpc_methods::WORKTREE_SUGGEST_NAME,
+                WorktreeSuggestParams { dir, naming },
+            )
+            .await?;
+        Ok(env.suggestion)
     }
 
     pub async fn inspect_worktree_safety(

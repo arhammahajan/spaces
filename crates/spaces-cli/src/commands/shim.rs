@@ -51,12 +51,12 @@ pub async fn run(spaces_dir_override: Option<&Path>, args: ShimArgs) -> Result<(
         (agent.clone(), Vec::new())
     };
 
-    // Prefer unified `spaces-pty` via `spaces spawn --attach` when spacesd is running.
+    // Prefer unified `spaces-pty` via `spaces spawn` when spacesd is running.
     if let Some(client) = try_connect(spaces_dir_override).await {
         return spawn::run(
             client,
             SpawnArgs {
-                agent: program,
+                agent,
                 cwd: None,
                 profile: args.profile,
                 space: None,

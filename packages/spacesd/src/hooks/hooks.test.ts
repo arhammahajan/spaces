@@ -329,6 +329,86 @@ describe("HookIngestor", () => {
 
     store.close();
   });
+
+  test("subagent events update children[] without clobbering parent and hold Stop working until finite children finish (ATT-5)", () => {
+    let clock = 2_000_000;
+    const store = new SpacesStore(":memory:", { now: () => clock });
+    const bus = new EventBus(asEventStoreAdapter(store), { bootId: "boot_sub", now: () => clock });
+    const ingestor = new HookIngestor(store, bus, { now: () => clock });
+
+    ingestor.emit({
+      agent: "claude",
+      event: "UserPromptSubmit",
+      session: "work",
+      pane: "7",
+      payload: { prompt: "Refactor module" },
+    });
+
+    clock += 1_000;
+    const subStart = ingestor.emitDetailed({
+      agent: "claude",
+      event: "SubagentStart",
+      session: "work",
+      pane: "7",
+      payload: { agent_id: "sub-1", description: "Run tests" },
+    });
+    expect(subStart.isChild).toBe(true);
+    expect(subStart.record!.state).toBe("working");
+    expect(subStart.record!.children).toHaveLength(1);
+    expect(subStart.record!.children[0]!.state).toBe("working");
+
+    // Parent Stop while finite subagent is still active -> held in working with waiting_on (no outcome yet).
+    clock += 1_000;
+    const heldStop = ingestor.emitDetailed({
+      agent: "claude",
+      event: "Stop",
+      session: "work",
+      pane: "7",
+      payload: { last_assistant_message: "Waiting on test runner" },
+    });
+    expect(heldStop.isChild).toBe(false);
+    expect(heldStop.result.state).toBe("working");
+    expect(heldStop.record!.waiting_on).toContain("waiting on");
+    expect(store.listOutcomes(clock)).toHaveLength(0);
+
+    // Subagent finishes -> parent state stays working until parent Stop arrives.
+    clock += 2_000;
+    const subStop = ingestor.emitDetailed({
+      agent: "claude",
+      event: "SubagentStop",
+      session: "work",
+      pane: "7",
+      payload: { agent_id: "sub-1", description: "Run tests" },
+    });
+    expect(subStop.isChild).toBe(true);
+    expect(subStop.record!.children[0]!.state).toBe("done");
+    expect(subStop.record!.state).toBe("working");
+
+    // Final parent Stop -> transitions to done and records a single outcome.
+    clock += 1_000;
+    const finalStop = ingestor.emitDetailed({
+      agent: "claude",
+      event: "Stop",
+      session: "work",
+      pane: "7",
+      payload: { last_assistant_message: "All green" },
+    });
+    expect(finalStop.result.state).toBe("done");
+    expect(store.listOutcomes(clock)).toHaveLength(1);
+
+    // Duplicate Stop while already done does not record a second outcome.
+    clock += 1_000;
+    ingestor.emitDetailed({
+      agent: "claude",
+      event: "Stop",
+      session: "work",
+      pane: "7",
+      payload: { last_assistant_message: "All green" },
+    });
+    expect(store.listOutcomes(clock)).toHaveLength(1);
+
+    store.close();
+  });
 });
 
 describe("computeStatusBar", () => {

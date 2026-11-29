@@ -65,6 +65,7 @@ pub enum TabsAction {
     OpenWorktrees,
     CapturePreviews(Vec<String>),
     KillOrphanPorts(Vec<OrphanPort>),
+    RefreshTelemetry,
     Back,
     Refresh,
 }
@@ -383,6 +384,7 @@ impl TabsViewState {
                 self.monitor_open = !self.monitor_open;
                 if self.monitor_open {
                     self.monitor.clamp_selection();
+                    return TabsAction::RefreshTelemetry;
                 }
                 TabsAction::None
             }

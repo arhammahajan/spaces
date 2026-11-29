@@ -78,7 +78,7 @@ export * from "./client/rpc-client";
 export * from "./plugins/types";
 export * from "./plugins/profiles";
 export * from "./plugins/registry";
-export * from "./plugins/claude";
+export * from "./plugins/providers/claude";
 export * from "./plugins/providers/index";
 export * from "./executors/claude";
 export * from "./executors/codex";
@@ -145,7 +145,7 @@ function resolveSpacesBinary(): string | null {
 if (import.meta.main) {
   const spacesDir =
     process.env.SPACES_DIR?.trim() || path.join(os.homedir(), ".spaces");
-  const daemon = new SpacesDaemon({ spacesDir });
+  const daemon = new SpacesDaemon({ spacesDir, enableDaemonWatchers: true });
   const endpoint = daemon.start();
   console.log(
     JSON.stringify({

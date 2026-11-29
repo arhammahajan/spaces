@@ -772,6 +772,7 @@ export class ConversationService {
 
   async resolveTitles(
     queries: readonly ConversationTitleQuery[],
+    opts?: { minUpdatedAtMs?: Readonly<Record<string, number>> },
   ): Promise<Record<string, string>> {
     if (!queries || queries.length === 0) {
       return {};
@@ -873,12 +874,14 @@ export class ConversationService {
       const wantCwd = (q.cwd ?? "").trim();
       if (!wantCwd) continue;
       const cleanCwd = path.resolve(wantCwd);
+      const minUpdated = opts?.minUpdatedAtMs?.[key] ?? 0;
 
       // entries is sorted newest-first; prefer non-archived, fallback to archived.
       let archivedFallback = "";
       for (const entry of entries) {
         const entryAgent = canonicalConversationAgent(entry.agent) || entry.agent;
         if (canonAgent && entryAgent !== canonAgent) continue;
+        if (minUpdated > 0 && effectiveTimeMs(entry) < minUpdated) continue;
         const entryCwd = (entry.cwd ?? "").trim();
         if (!entryCwd || path.resolve(entryCwd) !== cleanCwd) continue;
         const title = (entry.title ?? "").trim();

@@ -20,7 +20,7 @@ import {
   type SpawnedProcess,
 } from "../executors/claude";
 import { SpacesDaemon } from "../server/daemon";
-import { ClaudePlugin, encodeClaudeProjectSlug } from "./claude";
+import { ClaudePlugin, encodeClaudeProjectSlug } from "./providers/claude";
 import { HarnessPluginRegistry } from "./registry";
 
 interface MockClient {

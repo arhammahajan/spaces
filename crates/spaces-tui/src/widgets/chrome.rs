@@ -123,9 +123,20 @@ impl TextInput {
             }
             return vec![Span::styled(placeholder.to_owned(), theme::muted())];
         }
-        let mut out = vec![Span::styled(self.value.clone(), theme::text())];
-        if active {
-            out.push(Span::styled("_", theme::accent()));
+        if !active {
+            return vec![Span::styled(self.value.clone(), theme::text())];
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        let idx = self.cursor.min(chars.len());
+        let before: String = chars[..idx].iter().collect();
+        let after: String = chars[idx..].iter().collect();
+        let mut out = Vec::with_capacity(3);
+        if !before.is_empty() {
+            out.push(Span::styled(before, theme::text()));
+        }
+        out.push(Span::styled("_", theme::accent()));
+        if !after.is_empty() {
+            out.push(Span::styled(after, theme::text()));
         }
         out
     }

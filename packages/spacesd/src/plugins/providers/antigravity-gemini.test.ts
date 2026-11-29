@@ -238,6 +238,7 @@ describe("AntigravityPlugin", () => {
       BASH_ENV: path.join(spacesDir, "harness-restore-env.sh"),
       GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:4123",
       GEMINI_API_KEY: "router-secret",
+      HARNESS_PROFILE: "work",
     });
     expect(launch.unsetEnv).toEqual(
       expect.arrayContaining([
@@ -246,9 +247,10 @@ describe("AntigravityPlugin", () => {
         "GOOGLE_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_CLOUD_PROJECT",
-        "GEMINI_API_KEY",
       ]),
     );
+    expect(launch.unsetEnv).not.toContain("GEMINI_API_KEY");
+    expect(launch.unsetEnv).not.toContain("HARNESS_PROFILE");
   });
 
   test("buildInteractiveLaunch router default model, flag deduplication, access levels, and noRouter", () => {
@@ -553,6 +555,7 @@ describe("GeminiPlugin & GeminiHeadlessExecutor", () => {
       binary: "gemini",
       screenManifestId: "gemini",
       oscAuthority: false,
+      resumeFlag: "--resume",
       positionalResume: false,
       uniqueExplicitSessions: false,
       titlePrefixes: [],
@@ -591,6 +594,7 @@ describe("GeminiPlugin & GeminiHeadlessExecutor", () => {
       GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:4555",
       GEMINI_MODEL_ROUTER: "1",
       GEMINI_API_KEY: "gem-key",
+      HARNESS_PROFILE: "alt",
     });
 
     // With GEMINI_CLI_REPO dist/index.js present -> resolves `node <dist>`

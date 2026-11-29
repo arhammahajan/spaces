@@ -11,7 +11,7 @@ import {
 import * as os from "node:os";
 import * as path from "node:path";
 import { sha256Fingerprint } from "../../telemetry/helpers";
-import { ClaudePlugin, encodeClaudeProjectSlug } from "../claude";
+import { ClaudePlugin, encodeClaudeProjectSlug } from "./claude";
 import type {
   CachedFileUsage,
   ProcessInfoLite,

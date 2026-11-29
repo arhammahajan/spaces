@@ -1,6 +1,6 @@
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Args;
@@ -144,11 +144,7 @@ pub async fn run_with_client(
             if io::stdin().is_terminal() {
                 String::new()
             } else {
-                let mut buf = String::new();
-                if let Err(err) = io::stdin().read_to_string(&mut buf) {
-                    eprintln!("space-hooks: failed to read stdin: {err}");
-                }
-                buf
+                read_stdin_bounded(Duration::from_millis(500)).await
             }
         }
     };
@@ -184,10 +180,16 @@ pub async fn run_with_client(
         })
         .unwrap_or_else(|| "claude".to_owned());
 
-    let pane = args
-        .pane
-        .or_else(|| std::env::var("TMUX_PANE").ok())
-        .unwrap_or_default();
+    let from_codex_app_server =
+        args.pane.is_none() && agent.eq_ignore_ascii_case("codex") && is_codex_app_server_daemon();
+
+    let pane = if from_codex_app_server {
+        String::new()
+    } else {
+        args.pane
+            .or_else(|| std::env::var("TMUX_PANE").ok())
+            .unwrap_or_default()
+    };
 
     if let Some(obj) = payload.as_object_mut()
         && !pane.is_empty()
@@ -195,6 +197,21 @@ pub async fn run_with_client(
     {
         obj.insert("pane".to_owned(), serde_json::Value::String(pane.clone()));
     }
+
+    let payload_cwd = extract_payload_cwd(&payload);
+    let cwd = payload_cwd.or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(ToOwned::to_owned))
+    });
+    let profile = if from_codex_app_server {
+        None
+    } else {
+        std::env::var("HARNESS_PROFILE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
 
     let _: serde_json::Value = client
         .call(
@@ -204,9 +221,8 @@ pub async fn run_with_client(
                 event: Some(event),
                 session: tmux_session(&pane).await,
                 pane: if pane.is_empty() { None } else { Some(pane) },
-                cwd: std::env::current_dir()
-                    .ok()
-                    .and_then(|p| p.to_str().map(ToOwned::to_owned)),
+                profile,
+                cwd,
                 payload: Some(payload),
                 ..Default::default()
             },
@@ -214,6 +230,93 @@ pub async fn run_with_client(
         .await?;
 
     Ok(())
+}
+
+async fn read_stdin_bounded(timeout: Duration) -> String {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = io::stdin().read_to_string(&mut buf);
+        let _ = tx.send(buf);
+    });
+    tokio::time::timeout(timeout, rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+fn extract_payload_cwd(payload: &serde_json::Value) -> Option<String> {
+    for key in [
+        "cwd",
+        "working_directory",
+        "workingDirectory",
+        "workspaceRoot",
+    ] {
+        if let Some(v) = payload.get(key).and_then(|v| v.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Reports whether this hook process was spawned by Codex's shared `codex app-server`
+/// daemon, which carries no per-pane `$TMUX_PANE` or a stale one from whichever pane
+/// started the daemon first.
+#[cfg(target_os = "linux")]
+fn is_codex_app_server_daemon() -> bool {
+    use std::collections::HashSet;
+    let mut pid = std::process::id();
+    let mut seen = HashSet::new();
+    for _ in 0..16 {
+        if pid <= 1 || !seen.insert(pid) {
+            break;
+        }
+        if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            let argv: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            if argv_is_codex_app_server(&argv) {
+                return true;
+            }
+        }
+        let Some(ppid) = read_linux_ppid(pid) else {
+            break;
+        };
+        pid = ppid;
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_codex_app_server_daemon() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_ppid(pid: u32) -> Option<u32> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let idx = raw.rfind(')')?;
+    let fields: Vec<&str> = raw[idx + 1..].split_whitespace().collect();
+    fields.get(1)?.parse::<u32>().ok()
+}
+
+fn argv_is_codex_app_server(argv: &[String]) -> bool {
+    if argv.len() < 2 {
+        return false;
+    }
+    let exe = Path::new(&argv[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&argv[0])
+        .to_ascii_lowercase();
+    let is_codex = exe == "codex" || exe.starts_with("codex-");
+    is_codex && argv[1..].iter().any(|tok| tok == "app-server")
 }
 
 async fn tmux_session(pane: &str) -> Option<String> {
@@ -331,5 +434,33 @@ mod tests {
             vec![rpc_methods::HOOK_RECORD_OUTCOME, rpc_methods::HOOK_EMIT]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_codex_app_server_argv_and_extracts_payload_cwd() {
+        assert!(argv_is_codex_app_server(&[
+            "/home/user/.codex/bin/codex".to_owned(),
+            "app-server".to_owned(),
+            "--managed-daemon".to_owned(),
+        ]));
+        assert!(!argv_is_codex_app_server(&[
+            "/home/user/.local/bin/codex".to_owned(),
+            "--profile".to_owned(),
+            "default".to_owned(),
+        ]));
+        assert!(!argv_is_codex_app_server(&[
+            "claude".to_owned(),
+            "app-server".to_owned(),
+        ]));
+
+        assert_eq!(
+            extract_payload_cwd(&serde_json::json!({"cwd": "/repo/a"})),
+            Some("/repo/a".to_owned())
+        );
+        assert_eq!(
+            extract_payload_cwd(&serde_json::json!({"workspaceRoot": "/repo/b"})),
+            Some("/repo/b".to_owned())
+        );
+        assert_eq!(extract_payload_cwd(&serde_json::json!({})), None);
     }
 }

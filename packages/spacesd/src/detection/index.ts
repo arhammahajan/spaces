@@ -5,6 +5,7 @@ import { CUSTOM_TITLE_EXTRACTORS, extractGenericTitle } from "./titles";
 
 export * from "./arbitrate";
 export * from "./policies";
+export * from "./proc";
 export * from "./regex";
 export {
   codexBlockMarkerLine,

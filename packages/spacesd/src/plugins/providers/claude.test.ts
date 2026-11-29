@@ -8,14 +8,14 @@ import {
 } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { DriverPane, DriverSession, DriverSnapshot, DriverWindow } from "../drivers/types";
-import { captureSpaces } from "../resurrect/capture";
-import { resolveAgentSessions, restoreSpace } from "../resurrect/restore";
-import { SpacesStore, type ResurrectSpaceSnapshot } from "../store/db";
+import type { DriverPane, DriverSession, DriverSnapshot, DriverWindow } from "../../drivers/types";
+import { captureSpaces } from "../../resurrect/capture";
+import { resolveAgentSessions, restoreSpace } from "../../resurrect/restore";
+import { SpacesStore, type ResurrectSpaceSnapshot } from "../../store/db";
+import { loadProfileConfig, loadRouterConfig, realHomeDir } from "../profiles";
+import { HarnessPluginRegistry } from "../registry";
+import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../types";
 import { ClaudePlugin, encodeClaudeProjectSlug } from "./claude";
-import { loadProfileConfig, loadRouterConfig, realHomeDir } from "./profiles";
-import { HarnessPluginRegistry } from "./registry";
-import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "./types";
 
 const tempDirs: string[] = [];
 

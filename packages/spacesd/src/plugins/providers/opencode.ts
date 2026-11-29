@@ -540,13 +540,26 @@ export class OpenCodePlugin implements HarnessPlugin {
   storePaths(homeDir: string): string[] {
     return [
       path.join(homeDir, OPENCODE_DB_REL),
+      path.join(homeDir, "opencode", "opencode.db"),
       ...OPENCODE_JSON_SPEC.relDirs.map((rel) => path.join(homeDir, rel)),
     ];
   }
 
   listConversations(opts: ConversationListOptions): ConversationRecord[] {
-    const dbPath = path.join(opts.homeDir, OPENCODE_DB_REL);
-    const sqliteRecords = loadOpenCodeSqliteConversations(dbPath, opts);
+    const dbCandidates = [
+      path.join(opts.homeDir, OPENCODE_DB_REL),
+      path.join(opts.homeDir, "opencode", "opencode.db"),
+    ];
+    const sqliteRecords: ConversationRecord[] = [];
+    const seenSqlite = new Set<string>();
+    for (const dbPath of dbCandidates) {
+      for (const rec of loadOpenCodeSqliteConversations(dbPath, opts)) {
+        if (!seenSqlite.has(rec.id)) {
+          seenSqlite.add(rec.id);
+          sqliteRecords.push(rec);
+        }
+      }
+    }
     const jsonRecords = listJsonStoreConversations(OPENCODE_JSON_SPEC, opts);
 
     if (sqliteRecords.length === 0) return jsonRecords;

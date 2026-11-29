@@ -26,6 +26,12 @@ const MAX_SESSION = 200;
 const MAX_CWD = 1000;
 
 const AGENT_ALIASES: Record<string, string> = {
+  "claude-code": "claude",
+  "openai-codex": "codex",
+  "gemini-cli": "gemini",
+  oc: "opencode",
+  "kilo-code": "kilo",
+  "muse-cli": "muse",
   agy: "antigravity",
   dsh: "deepseek",
   "kimi-code": "kimi",
@@ -34,6 +40,12 @@ const AGENT_ALIASES: Record<string, string> = {
 
 const APP_NAMES: Record<string, string> = {
   claude: "claude-code",
+  "claude-code": "claude-code",
+  "openai-codex": "codex",
+  "gemini-cli": "gemini",
+  oc: "opencode",
+  "kilo-code": "kilo",
+  "muse-cli": "muse",
   "kimi-cli": "kimi",
   dsh: "deepseek",
   "dsh-tui": "deepseek",
@@ -187,6 +199,7 @@ export interface NormalizedHookEvent {
   cwd: string | null;
   tool: HookTool | null;
   usage: HookUsage | null;
+  child: HookChild | null;
 }
 
 function isRecord(val: unknown): val is Record<string, unknown> {
@@ -866,6 +879,18 @@ export function normalizeHookEvent(
         }
       : null;
 
+  const sessionId = extractSessionId(payloadObj);
+  const finalText = oneLine(text, MAX_TEXT, false);
+  const child = extractChildInfo(
+    canonAgent,
+    payloadObj,
+    canonEvent,
+    state,
+    normToolName,
+    finalText,
+    sessionId,
+  );
+
   return {
     agent: canonAgent,
     app,
@@ -874,17 +899,168 @@ export function normalizeHookEvent(
     rawEvent: oneLine(rawEvent, MAX_MODEL, false),
     state,
     kind,
-    text: oneLine(text, MAX_TEXT, false),
+    text: finalText,
     title,
     prompt: fieldStr(prompt, MAX_FIELD, false),
     reply: fieldStr(reply, MAX_FIELD, true),
     model,
     profile,
-    sessionId: extractSessionId(payloadObj),
+    sessionId,
     cwd,
     tool,
     usage,
+    child,
   };
+}
+
+const MAX_CHILDREN = 32;
+
+function extractChildInfo(
+  agent: string,
+  payload: Record<string, unknown>,
+  event: string,
+  state: string,
+  tool: string,
+  text: string,
+  sessionId: string | null,
+): HookChild | null {
+  const isSubConv = Boolean(
+    firstStr(payload, "parent_session_id", "parentSessionId", "parentID", "parent_id"),
+  );
+  let agentId = firstStr(payload, "agent_id", "agentId", "subagent_id", "subagentId", "parent_agent_id", "parentAgentId");
+  const agentType = firstStr(
+    payload,
+    "agentName",
+    "agent_name",
+    "agent_type",
+    "agentType",
+    "subagent_type",
+    "subagentType",
+  );
+  if (agent === "codex") {
+    agentId = firstStr(payload, "agent_id", "agentId");
+    if (!agentId) {
+      return null;
+    }
+  }
+  if (!isSubConv && event !== "subagent_start" && event !== "subagent_stop" && !agentId && !agentType) {
+    return null;
+  }
+
+  const childId = isSubConv
+    ? sessionId || agentId || agentType || "child"
+    : agentId || agentType || sessionId || "child";
+
+  let childState = "working";
+  let outcome = "";
+  if (event === "subagent_stop" || event === "stop" || event === "session_end") {
+    childState = state === "failed" ? "failed" : "done";
+    outcome = childState;
+  } else if (event === "stop_failure" || state === "failed") {
+    childState = "failed";
+    outcome = "failed";
+  } else if (state === "blocked") {
+    childState = "blocked";
+  }
+
+  const label = oneLine(
+    firstStr(payload, "description", "title", "prompt") || text || tool || agentType || "subagent",
+    MAX_TEXT,
+    false,
+  );
+
+  return {
+    id: truncateRunes(childId, MAX_SESSION),
+    type: truncateRunes(agentType || "subagent", MAX_MODEL),
+    kind: "subagent",
+    category: "finite",
+    state: childState,
+    outcome,
+    text: label,
+    command: "",
+    schedule: "",
+    since_ms: 0,
+    ts_ms: 0,
+    ended_ms: 0,
+  };
+}
+
+function mergeChildEntry(
+  existing: readonly HookChild[],
+  incoming: HookChild,
+  tsMs: TimestampMs,
+): HookChild[] {
+  const out = existing.map((c) => ({ ...c }));
+  const isFinished = !ACTIVE_BG_STATES.has(incoming.state.trim().toLowerCase());
+  const idx = out.findIndex((c) => c.id === incoming.id);
+  if (idx >= 0) {
+    const prev = out[idx]!;
+    out[idx] = {
+      ...prev,
+      type: incoming.type || prev.type,
+      kind: incoming.kind || prev.kind || "subagent",
+      category: incoming.category || prev.category || "finite",
+      state: incoming.state,
+      outcome: incoming.outcome || prev.outcome,
+      text: incoming.text || prev.text,
+      since_ms: prev.since_ms > 0 ? prev.since_ms : tsMs,
+      ts_ms: tsMs,
+      ended_ms: isFinished ? (prev.ended_ms > 0 ? prev.ended_ms : tsMs) : 0,
+    };
+  } else {
+    out.push({
+      ...incoming,
+      since_ms: tsMs,
+      ts_ms: tsMs,
+      ended_ms: isFinished ? tsMs : 0,
+    });
+  }
+  if (out.length > MAX_CHILDREN) {
+    return out.slice(out.length - MAX_CHILDREN);
+  }
+  return out;
+}
+
+function collectActiveFinite(
+  children: readonly HookChild[],
+  backgroundTasks: readonly HookChild[],
+): HookChild[] {
+  const active: HookChild[] = [];
+  const seen = new Set<string>();
+  const add = (item: HookChild, defaultCat: string): void => {
+    const id = item.id.trim();
+    if (id && seen.has(id)) {
+      return;
+    }
+    if (id) {
+      seen.add(id);
+    }
+    if (!ACTIVE_BG_STATES.has(item.state.trim().toLowerCase())) {
+      return;
+    }
+    const cat = (item.category || defaultCat).trim().toLowerCase();
+    if (cat === "finite") {
+      active.push(item);
+    }
+  };
+  for (const ch of children) {
+    add(ch, "finite");
+  }
+  for (const bg of backgroundTasks) {
+    add(bg, "finite");
+  }
+  return active;
+}
+
+function formatWaitingText(active: readonly HookChild[]): string {
+  if (active.length === 0) {
+    return "";
+  }
+  if (active.length === 1) {
+    const label = active[0]!.text || active[0]!.type || "subagent";
+    return oneLine(`waiting on ${label}`, MAX_TEXT, false);
+  }
+  return `waiting on ${active.length} background tasks`;
 }
 
 // ---------------------------------------------------------------------------
@@ -894,6 +1070,12 @@ export function normalizeHookEvent(
 export interface HookIngestorOptions {
   now?: () => TimestampMs;
   env?: Record<string, string | undefined>;
+}
+
+export interface HookEmitDetailedResult {
+  result: HookEmitResult;
+  record: HookPaneRecord | null;
+  isChild: boolean;
 }
 
 function normalizePaneKey(pane?: string, paneRef?: string): string {
@@ -1043,6 +1225,15 @@ export class HookIngestor {
    * `failed`), and publishes `hook_pane_updated` (and `outcome_recorded`) on `EventBus`.
    */
   emit(params: HookEmitParams): HookEmitResult {
+    return this.emitDetailed(params).result;
+  }
+
+  /**
+   * Same as `emit`, returning the persisted `HookPaneRecord` and whether the
+   * event targeted a child subagent so `SpacesDaemon` can project parent pane
+   * state onto tmux options.
+   */
+  emitDetailed(params: HookEmitParams): HookEmitDetailedResult {
     const tsMs = params.ts_ms ?? this.now();
     const normalized = normalizeHookEvent(
       params.agent,
@@ -1051,23 +1242,105 @@ export class HookIngestor {
       this.env ?? {},
     );
     if (!normalized) {
-      return { ok: false };
+      return { result: { ok: false }, record: null, isChild: false };
     }
 
     const session = (params.session ?? "").trim();
     const pane = normalizePaneKey(params.pane, params.pane_ref);
     if (!session || !pane) {
       return {
-        ok: true,
-        state: normalized.state,
-        ...(normalized.kind ? { kind: normalized.kind } : {}),
+        result: {
+          ok: true,
+          state: normalized.state,
+          ...(normalized.kind ? { kind: normalized.kind } : {}),
+        },
+        record: null,
+        isChild: Boolean(normalized.child),
       };
     }
 
     const existing = this.store.getHookPane(session, pane);
+    const ev = normalized.event;
+
+    // Subagent / child event: update `children[]` without clobbering parent pane state.
+    if (normalized.child) {
+      const nextChildren = mergeChildEntry(existing?.children ?? [], normalized.child, tsMs);
+      const nextBg = existing?.background_tasks ?? [];
+      const activeFinite = collectActiveFinite(nextChildren, nextBg);
+      const prevWaiting = existing?.waiting_on ?? null;
+      let nextWaiting = prevWaiting;
+      let nextText = existing?.text ?? normalized.text;
+      if (prevWaiting) {
+        if (activeFinite.length > 0) {
+          const w = formatWaitingText(activeFinite);
+          if (nextText === prevWaiting) {
+            nextText = w;
+          }
+          nextWaiting = w;
+        } else {
+          nextWaiting = null;
+        }
+      }
+
+      const parentState = existing?.state || "working";
+      const input: HookPaneInput = {
+        session,
+        pane,
+        agent: existing?.agent || normalized.agent,
+        app: existing?.app || normalized.app,
+        source: existing?.source || normalized.source,
+        state: parentState,
+        kind: existing?.kind ?? null,
+        event: existing?.event || ev,
+        ts_ms: tsMs,
+        state_since_ms: existing?.state_since_ms || tsMs,
+        turn_started_ms: existing?.turn_started_ms || tsMs,
+        text: nextText,
+        title: existing?.title || normalized.title || "",
+        prompt: existing?.prompt ?? null,
+        tool: existing?.tool ?? null,
+        reply: existing?.reply ?? null,
+        model: existing?.model ?? normalized.model,
+        profile: existing?.profile ?? ((params.profile ?? "").trim() || normalized.profile || null),
+        session_id: existing?.session_id ?? null,
+        cwd: existing?.cwd ?? ((params.cwd ?? "").trim() || normalized.cwd || null),
+        usage: existing?.usage ?? null,
+        children: nextChildren,
+        background_tasks: nextBg,
+        waiting_on: nextWaiting,
+        last_event: {
+          event: ev,
+          agent: normalized.agent,
+          ts_ms: tsMs,
+        },
+      };
+
+      const saved = this.store.upsertHookPane(input);
+      this.eventBus.publish({
+        payload: {
+          type: "hook_pane_updated",
+          session: saved.session,
+          pane: saved.pane,
+          agent: saved.agent,
+          state: saved.state,
+          ...(saved.kind ? { kind: saved.kind } : {}),
+        },
+        tsMs,
+      });
+      return {
+        result: {
+          ok: true,
+          state: saved.state,
+          ...(saved.kind ? { kind: saved.kind } : {}),
+        },
+        record: saved,
+        isChild: true,
+      };
+    }
+
     let state = normalized.state;
     let kind = normalized.kind;
-    const ev = normalized.event;
+    let text = normalized.text;
 
     // Auth-block stickiness: survives ordinary events until a fresh turn or session boundary.
     if (
@@ -1084,18 +1357,6 @@ export class HookIngestor {
       kind = null;
     }
 
-    const stateSinceMs =
-      existing && existing.state === state && ev !== "session_start"
-        ? existing.state_since_ms
-        : tsMs;
-
-    const turnStartedMs =
-      ev === "prompt" ||
-      ev === "session_start" ||
-      (ev === "pre_invocation" && existing?.state !== "working")
-        ? tsMs
-        : (existing?.turn_started_ms ?? 0);
-
     const incomingSessionId = (params.session_id ?? "").trim() || normalized.sessionId;
     const isSessionReset =
       ev === "session_start" &&
@@ -1109,16 +1370,56 @@ export class HookIngestor {
       ev === "session_end" ||
       (ev === "pre_invocation" && existing?.state !== "working");
 
+    const nextChildren =
+      ev === "session_start" || ev === "session_end" ? [] : (existing?.children ?? []);
+    const nextBg =
+      ev === "session_start" || ev === "session_end" ? [] : (existing?.background_tasks ?? []);
+
+    // ATT-5: Hold working state on Stop/idle notification if finite subagents/tasks are still active.
+    let waitingOn: string | null =
+      ev === "session_start" || ev === "session_end" || clearReply
+        ? null
+        : (existing?.waiting_on ?? null);
+    if ((ev === "stop" && state !== "failed") || (ev === "notification" && state === "done")) {
+      if (!(existing?.kind === "auth" && state === "blocked")) {
+        const activeFinite = collectActiveFinite(nextChildren, nextBg);
+        if (activeFinite.length > 0) {
+          state = "working";
+          kind = null;
+          waitingOn = formatWaitingText(activeFinite);
+          text = waitingOn;
+        } else {
+          waitingOn = null;
+        }
+      }
+    } else if (state !== "working") {
+      waitingOn = null;
+    }
+
+    const stateSinceMs =
+      existing && existing.state === state && ev !== "session_start"
+        ? existing.state_since_ms
+        : tsMs;
+
+    const turnStartedMs =
+      ev === "prompt" ||
+      ev === "session_start" ||
+      (ev === "pre_invocation" && existing?.state !== "working")
+        ? tsMs
+        : (existing?.turn_started_ms ?? 0);
+
+    const prompt = normalized.prompt ?? (isSessionReset ? null : (existing?.prompt ?? null));
+    const promptTitle = prompt ? oneLine(prompt, MAX_TEXT, false) : "";
     const title =
       (params.title ?? "").trim() ||
       normalized.title ||
-      (isSessionReset ? "" : (existing?.title ?? ""));
+      (isSessionReset ? "" : (existing?.title ?? "")) ||
+      promptTitle;
     const profile =
       (params.profile ?? "").trim() || normalized.profile || existing?.profile || null;
     const sessionId = incomingSessionId || existing?.session_id || null;
     const cwd = (params.cwd ?? "").trim() || normalized.cwd || existing?.cwd || null;
     const model = normalized.model || existing?.model || null;
-    const prompt = normalized.prompt ?? (isSessionReset ? null : (existing?.prompt ?? null));
     const reply = normalized.reply ?? (clearReply ? null : (existing?.reply ?? null));
     const tool = normalized.tool ?? existing?.tool ?? null;
     const usage = isSessionReset
@@ -1137,7 +1438,7 @@ export class HookIngestor {
       ts_ms: tsMs,
       state_since_ms: stateSinceMs,
       turn_started_ms: turnStartedMs,
-      text: normalized.text,
+      text,
       title,
       prompt,
       tool,
@@ -1147,14 +1448,9 @@ export class HookIngestor {
       session_id: sessionId,
       cwd,
       usage,
-      children:
-        ev === "session_start" || ev === "session_end" ? [] : (existing?.children ?? []),
-      background_tasks:
-        ev === "session_start" || ev === "session_end" ? [] : (existing?.background_tasks ?? []),
-      waiting_on:
-        ev === "session_start" || ev === "session_end" || clearReply
-          ? null
-          : (existing?.waiting_on ?? null),
+      children: nextChildren,
+      background_tasks: nextBg,
+      waiting_on: waitingOn,
       last_event: {
         event: ev,
         agent: normalized.agent,
@@ -1162,23 +1458,27 @@ export class HookIngestor {
       },
     };
 
+    const previousState = existing?.state ?? "";
     const saved = this.store.upsertHookPane(input);
 
-    if (saved.state === "done" || saved.state === "failed") {
-      const outcomeRes = this.store.recordOutcome({
-        session: saved.session,
-        pane: saved.pane,
-        agent: saved.agent,
-        app: saved.app,
-        profile: saved.profile ?? "",
-        outcome: saved.state,
-        text: saved.text,
-        title: saved.title,
-        model: saved.model ?? "",
-        session_id: saved.session_id ?? "",
-        cwd: saved.cwd ?? "",
-        ts_ms: tsMs,
-      });
+    if ((saved.state === "done" || saved.state === "failed") && previousState !== saved.state) {
+      const outcomeRes = this.store.recordOutcome(
+        {
+          session: saved.session,
+          pane: saved.pane,
+          agent: saved.agent,
+          app: saved.app,
+          profile: saved.profile ?? "",
+          outcome: saved.state,
+          text: saved.text,
+          title: saved.title || (saved.prompt ? oneLine(saved.prompt, MAX_TEXT, false) : ""),
+          model: saved.model ?? "",
+          session_id: saved.session_id ?? "",
+          cwd: saved.cwd ?? "",
+          ts_ms: tsMs,
+        },
+        tsMs,
+      );
       if (outcomeRes.recorded && outcomeRes.entry) {
         this.eventBus.publish({
           payload: {
@@ -1203,9 +1503,13 @@ export class HookIngestor {
     });
 
     return {
-      ok: true,
-      state: saved.state,
-      ...(saved.kind ? { kind: saved.kind } : {}),
+      result: {
+        ok: true,
+        state: saved.state,
+        ...(saved.kind ? { kind: saved.kind } : {}),
+      },
+      record: saved,
+      isChild: false,
     };
   }
 
@@ -1225,6 +1529,23 @@ export class HookIngestor {
    * on `EventBus` when recorded.
    */
   recordOutcome(params: HookRecordOutcomeParams): RecordOutcomeResult {
+    const normOutcome = (params.outcome ?? "").trim().toLowerCase();
+    const normText = (params.text ?? "").trim().toLowerCase();
+    const hasAttribution =
+      Boolean((params.session_id ?? "").trim()) || Boolean((params.title ?? "").trim());
+    // Ignore trivial exit-0 "finished" outcomes emitted by shell precmd hooks
+    // when the user manually closes an idle interactive agent session.
+    if (
+      (normOutcome === "done" ||
+        normOutcome === "complete" ||
+        normOutcome === "completed" ||
+        normOutcome === "success") &&
+      normText === "finished" &&
+      !hasAttribution
+    ) {
+      return { recorded: false, notify: false, entry: null };
+    }
+
     const tsMs = params.ts_ms ?? this.now();
     const res = this.store.recordOutcome({
       session: params.session,

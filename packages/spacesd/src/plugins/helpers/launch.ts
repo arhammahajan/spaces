@@ -89,6 +89,10 @@ export function buildStandardInteractiveLaunch(
 
   const env: Record<string, string> = {};
   const unsetEnv: string[] = ["HARNESS_AGENT", "HARNESS_PROFILE"];
+  const explicitProfile = (req.profile ?? "").trim();
+  if (explicitProfile && explicitProfile !== "default") {
+    env.HARNESS_PROFILE = explicitProfile;
+  }
 
   let shadowHome: string | undefined;
   const effectiveHome = effectiveProfileHomePath(spec.id, profile, baseHome, reqEnv);
@@ -106,7 +110,17 @@ export function buildStandardInteractiveLaunch(
 
   const routerEnabled = req.noRouter === true ? false : (profile ? profile.router : true);
   if (routerEnabled) {
-    const router = loadRouterConfig({ env: reqEnv });
+    const explicitHome = req.homeDir ?? pluginDefaults?.homeDir;
+    const routerEnvInput =
+      explicitHome && !req.env?.HOME ? { ...reqEnv, HOME: baseHome } : reqEnv;
+    const xdgConfigHome =
+      explicitHome && !req.env?.XDG_CONFIG_HOME
+        ? path.join(baseHome, ".config")
+        : undefined;
+    const router = loadRouterConfig({
+      env: routerEnvInput,
+      xdgConfigHome,
+    });
     if (cfg.routerEnv) {
       Object.assign(env, cfg.routerEnv(router, baseHome, reqEnv));
     }
@@ -136,13 +150,16 @@ export function buildStandardInteractiveLaunch(
   }
 
   if (profile?.env) {
-    Object.assign(env, profile.env);
+    for (const [k, v] of Object.entries(profile.env)) {
+      if (k === "HOME") continue;
+      env[k] = v;
+    }
   }
 
   const out: InteractiveLaunchSpec = {
     argv,
     env,
-    unsetEnv: Array.from(new Set(unsetEnv)),
+    unsetEnv: Array.from(new Set(unsetEnv)).filter((k) => !Object.hasOwn(env, k)),
     cwd: req.cwd,
     ...(shadowHome ? { shadowHome } : {}),
   };

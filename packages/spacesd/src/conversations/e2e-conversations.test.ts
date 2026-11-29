@@ -13,7 +13,7 @@ import {
   type RpcResponse,
 } from "@spaces/types";
 import type { MultiplexerDriver } from "../drivers/types";
-import { encodeClaudeProjectSlug } from "../plugins/claude";
+import { encodeClaudeProjectSlug } from "../plugins/providers/claude";
 import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import { SpacesDaemon } from "../server/daemon";
 import { SpacesStore } from "../store/db";

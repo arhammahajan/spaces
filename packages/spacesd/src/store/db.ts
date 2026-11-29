@@ -1972,11 +1972,12 @@ export class SpacesStore {
           continue;
         }
         if (
-          rec.session === session &&
-          (!pane || rec.pane === pane) &&
-          (tsMs <= 0 || rec.ts_ms === tsMs)
+          (rec.session === session && (!pane || rec.pane === pane)) ||
+          (!pane && rec.session_id !== "" && rec.session_id === session)
         ) {
-          deleteIds.push(row.id);
+          if (tsMs <= 0 || rec.ts_ms === tsMs) {
+            deleteIds.push(row.id);
+          }
         }
       }
 

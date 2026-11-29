@@ -799,6 +799,10 @@ export class AntigravityPlugin implements HarnessPlugin {
 
     const env: Record<string, string> = {};
     const unsetEnv: string[] = ["HARNESS_AGENT", "HARNESS_PROFILE"];
+    const explicitProfile = (req.profile ?? "").trim();
+    if (explicitProfile && explicitProfile !== "default") {
+      env.HARNESS_PROFILE = explicitProfile;
+    }
 
     if (shadowHome) {
       const geminiDir = path.join(shadowHome, ".gemini");
@@ -872,7 +876,7 @@ export class AntigravityPlugin implements HarnessPlugin {
     return {
       argv,
       env,
-      unsetEnv: Array.from(new Set(unsetEnv)),
+      unsetEnv: Array.from(new Set(unsetEnv)).filter((k) => !Object.hasOwn(env, k)),
       cwd: req.cwd,
       ...(shadowHome ? { shadowHome } : {}),
     };

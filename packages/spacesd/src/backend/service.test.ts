@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TmuxDriver, type TmuxRunResult, type TmuxRunner } from "../drivers/tmux";
+import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import { SpacesStore } from "../store/db";
-import { BackendService } from "./service";
+import { BackendService, type ActivePaneThread } from "./service";
 
 class RecordingTmuxRunner implements TmuxRunner {
   readonly calls: string[][] = [];
@@ -308,5 +309,469 @@ describe("BackendService", () => {
     expect(harnesses[1]!.profiles).toEqual([
       { name: "work", display_name: "Work Claude", source: "store", agent: "claude" },
     ]);
+  });
+
+  test("loadSpaces ignores stale hooks on returned-to-shell zsh panes and clears stale @spaces_* options", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "spacesd-detect-shell-"));
+    tempDirs.push(dir);
+    const us = "\x1f";
+    const paneLine = [
+      "spaces", "@1", "0", "zsh", "%1", "user@host:~/repo", "zsh", "/repo", "600812",
+      "1", "1", "0", "0", "0", "0",
+      "done", "opencode", "", "turn complete", "1700000000000",
+      "0", "", "", "hook", "", "120", "40", "0", "0", "zsh", "0", "",
+    ].join(us);
+
+    const runner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") {
+        return { stdout: `$0${us}spaces${us}1${us}1700000000${us}1${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "list-windows") {
+        return { stdout: `spaces${us}@1${us}0${us}zsh${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "list-panes") {
+        return { stdout: `${paneLine}\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "display-message") {
+        return { stdout: `spaces${us}%1\n`, stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    store.upsertHookPane({
+      session: "spaces",
+      pane: "1",
+      agent: "opencode",
+      app: "opencode",
+      source: "hook",
+      state: "done",
+      kind: null,
+      event: "stop",
+      ts_ms: 1_700_000_001_000,
+      state_since_ms: 1_700_000_001_000,
+      turn_started_ms: 1_700_000_000_000,
+      text: "turn complete",
+      title: "",
+      prompt: null,
+      tool: null,
+      reply: null,
+      model: null,
+      profile: null,
+      session_id: null,
+      cwd: "/repo",
+      usage: null,
+      children: [],
+      background_tasks: [],
+      waiting_on: null,
+      last_event: null,
+    });
+
+    const service = new BackendService(driver, store, {
+      spacesDir: dir,
+      now: () => 1_700_000_002_000,
+      procIsLive: () => true,
+      detectDescendantAgent: () => "",
+      detectDescendantProfile: () => "",
+      inspectPaneProcess: () => ({ foregroundCmd: "", childProcessCount: 0 }),
+    });
+
+    const spaces = await service.loadSpaces();
+    expect(spaces).toHaveLength(1);
+    const pane = spaces[0]!.panes[0]!;
+    expect(pane.app).toBe("shell");
+    expect(pane.returned_to_shell).toBe(true);
+    expect(pane.status).toBe("idle");
+    expect(pane.hook).toBeNull();
+    // Stale @spaces_* options were unset on the returned-to-shell pane.
+    expect(
+      runner.calls.some(
+        (c) =>
+          c[0] === "set-option" &&
+          c.includes("-p") &&
+          c.includes("-u") &&
+          c.includes("@spaces_app"),
+      ),
+    ).toBe(true);
+  });
+
+  test("loadSpaces resolves live /proc descendant agents, managed spaces-pty threads, and screen readings", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "spacesd-detect-live-"));
+    tempDirs.push(dir);
+    const us = "\x1f";
+    // Pane %1: versioned Claude binary "2.1.76" with stale @spaces_app="codex"
+    const pane1 = [
+      "work", "@1", "0", "claude", "%1", "Claude", "2.1.76", "/repo", "1001",
+      "1", "1", "0", "0", "0", "0",
+      "working", "codex", "", "old codex", "1700000000000",
+      "0", "", "", "hook", "", "120", "40", "0", "0", "zsh", "0", "",
+    ].join(us);
+    // Pane %2: managed `spaces spawn codex --profile personal` running `spaces` client
+    const pane2 = [
+      "work", "@2", "1", "personal", "%2", "Codex", "spaces", "/repo", "2002",
+      "0", "0", "0", "0", "0", "0",
+      "", "", "", "", "0",
+      "0", "", "", "", "", "120", "40", "0", "0", "spaces", "0", "",
+    ].join(us);
+
+    let captureViewport = "⠋ Working on refactor\n───── esc to cancel\n";
+    let nowMs = 1_700_000_005_000;
+
+    const runner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") {
+        return { stdout: `$0${us}work${us}1${us}1700000000${us}2${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "list-windows") {
+        return {
+          stdout: [
+            `work${us}@1${us}0${us}claude${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0`,
+            `work${us}@2${us}1${us}personal${us}0${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0`,
+          ].join("\n") + "\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "list-panes") {
+        return { stdout: `${pane1}\n${pane2}\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "display-message") {
+        return { stdout: `work${us}%1\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "capture-pane") {
+        return { stdout: captureViewport, stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    const activeThread: ActivePaneThread = {
+      threadId: "thr_codex_1",
+      agent: "codex",
+      profile: "personal",
+      title: "Fix detection",
+      ptyId: "pty_codex_1",
+      ptyPid: 9001,
+      attached: true,
+    };
+
+    const service = new BackendService(driver, store, {
+      spacesDir: dir,
+      now: () => nowMs,
+      screenCaptureIntervalMs: 0,
+      procIsLive: () => true,
+      detectDescendantAgent: (pid) => (pid === 1001 ? "claude" : ""),
+      detectDescendantProfile: (pid) => (pid === 1001 ? "work-claude" : ""),
+      inspectPaneProcess: (pid) =>
+        pid === 1001
+          ? { foregroundCmd: "2.1.76 --resume sess1", childProcessCount: 2 }
+          : { foregroundCmd: "spaces spawn codex --profile personal", childProcessCount: 1 },
+      resolveActivePaneThread: (paneId) => (paneId === "%2" ? activeThread : null),
+    });
+
+    const first = await service.loadSpaces();
+    const p1 = first[0]!.panes.find((p) => p.id === "%1")!;
+    const p2 = first[0]!.panes.find((p) => p.id === "%2")!;
+
+    // %1 resolved to claude via /proc despite stale @spaces_app="codex"
+    expect(p1.app).toBe("claude");
+    expect(p1.profile).toBe("work-claude");
+    expect(p1.foreground_cmd).toBe("2.1.76 --resume sess1");
+    expect(p1.child_process_count).toBe(2);
+
+    // %2 resolved to codex + profile via active managed thread
+    expect(p2.app).toBe("codex");
+    expect(p2.profile).toBe("personal");
+    expect(p2.conversation_title).toBe("Fix detection");
+    expect(p2.returned_to_shell).toBe(false);
+    expect(p2.has_spaces_meta).toBe(true);
+    // Screen engine captured %2 viewport and saw working state
+    expect(runner.calls.some((c) => c[0] === "capture-pane" && c.includes("%2"))).toBe(true);
+
+    // Verify screen detection runs for %1 (claude) as well:
+    expect(runner.calls.some((c) => c[0] === "capture-pane" && c.includes("%1"))).toBe(true);
+
+    // Antigravity screen working -> idle synthesizes done, syncs to tmux, and records outcome.
+    const agyPane = [
+      "work", "@3", "2", "agy", "%3", "Antigravity", "agy", "/repo", "3003",
+      "0", "0", "0", "0", "0", "0",
+      "", "", "", "", "0",
+      "0", "", "", "", "", "120", "40", "0", "0", "agy", "0", "",
+    ].join(us);
+    let agyViewport = "⠋ Thinking through patch\n───── esc to cancel\n";
+    let agyNow = 1_700_000_010_000;
+    const agyRunner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") {
+        return { stdout: `$0${us}work${us}1${us}1700000000${us}1${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "list-windows") {
+        return { stdout: `work${us}@3${us}2${us}agy${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "list-panes") {
+        return { stdout: `${agyPane}\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "display-message") {
+        return { stdout: `work${us}%3\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "capture-pane") {
+        return { stdout: agyViewport, stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+    const agyStore = new SpacesStore(":memory:");
+    const agyService = new BackendService(new TmuxDriver({ runner: agyRunner, env: {} }), agyStore, {
+      spacesDir: dir,
+      now: () => agyNow,
+      screenCaptureIntervalMs: 0,
+      procIsLive: () => false,
+      detectDescendantAgent: () => "",
+      detectDescendantProfile: () => "",
+      inspectPaneProcess: () => ({ foregroundCmd: "", childProcessCount: 0 }),
+    });
+
+    const agyWorking = await agyService.loadSpaces();
+    expect(agyWorking[0]!.panes[0]!.app).toBe("antigravity");
+    expect(agyWorking[0]!.panes[0]!.status).toBe("working");
+    expect(
+      agyRunner.calls.some(
+        (c) => c[0] === "set-option" && c.includes("@spaces_state") && c.includes("working"),
+      ),
+    ).toBe(true);
+
+    agyNow += 3_000;
+    agyViewport = "> \n? for shortcuts\n";
+    const agyDone = await agyService.loadSpaces();
+    expect(agyDone[0]!.panes[0]!.status).toBe("done");
+    expect(
+      agyRunner.calls.some(
+        (c) => c[0] === "set-option" && c.includes("@spaces_state") && c.includes("done"),
+      ),
+    ).toBe(true);
+    const outcomes = agyStore.listOutcomes(agyNow);
+    expect(outcomes.some((o) => o.pane === "3" && o.agent === "antigravity" && o.outcome === "done")).toBe(true);
+  });
+
+  test("loadHarnesses discovers installed runtime plugins in-process when harnesses.json is missing or stale", () => {
+    const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-harness-discover-"));
+    tempDirs.push(fakeHome);
+    const spacesDir = path.join(fakeHome, ".spaces");
+    const harnessDir = path.join(fakeHome, ".harness");
+    mkdirSync(spacesDir, { recursive: true });
+    mkdirSync(harnessDir, { recursive: true });
+
+    const runner = new RecordingTmuxRunner();
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    const plugins = createDefaultPluginRegistry({ homeDir: fakeHome, spacesDir });
+
+    const service = new BackendService(driver, store, {
+      spacesDir,
+      homeDir: fakeHome,
+      plugins,
+      resolveBinary: (bin) =>
+        bin === "claude" || bin === "cursor-agent" ? `/usr/local/bin/${bin}` : null,
+    });
+
+    // No harnesses.json at all -> discovers claude & cursor-agent in-process.
+    const discovered = service.loadHarnesses();
+    expect(discovered.map((h) => h.name)).toEqual(["claude", "cursor-agent"]);
+    expect(discovered[0]!.binary_state).toBe("ok");
+
+    // Stale ~/.harness/harnesses.json missing cursor-agent -> supplements cursor-agent.
+    writeFileSync(
+      path.join(harnessDir, "harnesses.json"),
+      JSON.stringify({
+        version: 1,
+        agents: [
+          { name: "claude", binary: "claude", binaryState: "ok", note: "Claude Code", profiles: [] },
+        ],
+      }),
+    );
+    const merged = service.loadHarnesses();
+    expect(merged.map((h) => h.name)).toEqual(["claude", "cursor-agent"]);
+    expect(merged[0]!.description).toBe("Claude Code");
+  });
+
+  test("loadSpaces populates conversation_title from session store and enrichOutcomes updates outcome titles", async () => {
+    const us = "\x1f";
+    const paneRow = [
+      "dev", "@1", "0", "claude", "%1", "user@host", "claude", "/tmp/repo", "4242",
+      "1", "1", "0", "0", "0", "0",
+      "working", "claude", "", "", "1700000090000",
+      "0", "sess-abc", "", "hook", "preliminary prompt", "120", "40", "0", "0", "claude", "0", "",
+    ].join(us);
+    const runner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") {
+        return {
+          stdout: `$1${us}dev${us}1${us}1700000000${us}1${us}${us}${us}${us}0\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "list-windows") {
+        return {
+          stdout: `dev${us}@1${us}0${us}claude${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "list-panes") {
+        return { stdout: `${paneRow}\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "display-message") {
+        return { stdout: `dev${us}%1\n`, stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    let resolveCalls = 0;
+    const service = new BackendService(driver, store, {
+      enableScreenDetection: false,
+      procIsLive: () => true,
+      detectDescendantAgent: () => "",
+      detectDescendantProfile: () => "",
+      inspectPaneProcess: () => ({ foregroundCmd: "claude", childProcessCount: 0 }),
+      resolveTitles: async (queries) => {
+        resolveCalls += 1;
+        const out: Record<string, string> = {};
+        for (const q of queries) {
+          if (q.session_id === "sess-abc") {
+            out[q.key] = "Real conversation title from store";
+          }
+        }
+        return out;
+      },
+      now: () => 1_700_000_100_000,
+    });
+
+    const spaces = await service.loadSpaces();
+    expect(spaces[0]!.panes[0]!.conversation_title).toBe("Real conversation title from store");
+    expect(resolveCalls).toBe(1);
+
+    // Second call within 15s cache window should reuse cached title.
+    const spaces2 = await service.loadSpaces();
+    expect(spaces2[0]!.panes[0]!.conversation_title).toBe("Real conversation title from store");
+    expect(resolveCalls).toBe(1);
+
+    const enriched = await service.enrichOutcomes([
+      {
+        session: "dev",
+        pane: "1",
+        agent: "claude",
+        app: "claude",
+        profile: "",
+        outcome: "done",
+        text: "finished",
+        title: "",
+        model: "",
+        session_id: "sess-abc",
+        cwd: "/tmp/repo",
+        ts_ms: 1_700_000_100_000,
+      },
+    ]);
+    expect(enriched[0]!.title).toBe("Real conversation title from store");
+  });
+
+  test("brand-new idle Codex pane does not inherit old chat title from CWD, and prompt title is replaced by generated store title", async () => {
+    const us = "\x1f";
+    const idleCodexRow = [
+      "0", "@1", "0", "codex", "%0", "arhammahajan", "codex", "/home/arhammahajan", "5151",
+      "1", "1", "0", "0", "0", "0",
+      "idle", "codex", "", "", "1700000100000",
+      "0", "", "", "osc7501", "", "120", "40", "0", "0", "codex", "0", "",
+    ].join(us);
+    const runner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") {
+        return {
+          stdout: `$0${us}0${us}1${us}1700000000${us}1${us}${us}${us}${us}0\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "list-windows") {
+        return {
+          stdout: `0${us}@1${us}0${us}codex${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "list-panes") {
+        return { stdout: `${idleCodexRow}\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "display-message") {
+        return { stdout: `0${us}%0\n`, stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    let generatedTitle = "";
+    let resolveCalls = 0;
+    const service = new BackendService(driver, store, {
+      enableScreenDetection: false,
+      procIsLive: () => true,
+      detectDescendantAgent: () => "",
+      detectDescendantProfile: () => "",
+      inspectPaneProcess: () => ({ foregroundCmd: "codex", childProcessCount: 0 }),
+      resolveTitles: async (queries) => {
+        resolveCalls += 1;
+        const out: Record<string, string> = {};
+        for (const q of queries) {
+          if (q.session_id === "codex-new-sid" && generatedTitle) {
+            out[q.key] = generatedTitle;
+          } else if (!q.session_id) {
+            out[q.key] = "Old unrelated chat from yesterday";
+          }
+        }
+        return out;
+      },
+      now: () => 1_700_000_100_000,
+    });
+
+    // 1. Freshly launched idle Codex pane with no session_id must NOT pick up old CWD chat.
+    const s1 = await service.loadSpaces();
+    expect(s1[0]!.panes[0]!.status).toBe("idle");
+    expect(s1[0]!.panes[0]!.conversation_title).toBe("");
+    expect(resolveCalls).toBe(0);
+
+    // 2. User sends a prompt -> prompt becomes preliminary title before generated title exists.
+    store.upsertHookPane({
+      session: "0",
+      pane: "0",
+      agent: "codex",
+      app: "codex",
+      source: "hook",
+      state: "working",
+      kind: null,
+      event: "prompt",
+      ts_ms: 1_700_000_101_000,
+      state_since_ms: 1_700_000_101_000,
+      turn_started_ms: 1_700_000_101_000,
+      text: "working",
+      title: "",
+      prompt: "Fix the inbox title fallback logic",
+      tool: null,
+      reply: null,
+      model: null,
+      profile: null,
+      session_id: "codex-new-sid",
+      cwd: "/home/arhammahajan",
+      usage: null,
+      children: [],
+      background_tasks: [],
+      waiting_on: null,
+      last_event: null,
+    });
+    const s2 = await service.loadSpaces();
+    expect(s2[0]!.panes[0]!.conversation_title).toBe("Fix the inbox title fallback logic");
+
+    // 3. Generated title arrives in session store -> supersedes the prompt fallback.
+    generatedTitle = "Inbox title fallback fix";
+    const s3 = await service.loadSpaces();
+    expect(s3[0]!.panes[0]!.conversation_title).toBe("Inbox title fallback fix");
   });
 });

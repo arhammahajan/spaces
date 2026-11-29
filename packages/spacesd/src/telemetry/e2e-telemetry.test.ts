@@ -12,7 +12,7 @@ import {
   type RpcResponse,
 } from "@spaces/types";
 import type { DriverSnapshot, MultiplexerDriver } from "../drivers/types";
-import { ClaudePlugin, encodeClaudeProjectSlug } from "../plugins/claude";
+import { ClaudePlugin, encodeClaudeProjectSlug } from "../plugins/providers/claude";
 import { MusePlugin } from "../plugins/providers/muse";
 import { HarnessPluginRegistry } from "../plugins/registry";
 import { SpacesDaemon } from "../server/daemon";

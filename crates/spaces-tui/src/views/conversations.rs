@@ -506,7 +506,7 @@ impl ConversationsViewState {
         !self.search_query.trim().is_empty() || self.agent_filter.is_some() || self.workspace_only
     }
 
-    fn trigger_search_if_needed(&mut self) -> ConversationsAction {
+    pub fn trigger_search_if_needed(&mut self) -> ConversationsAction {
         let (inline_agent, tokens) = parse_query(&self.search_query);
         if tokens.is_empty() || self.scope == SearchScope::Titles {
             self.search_hits.clear();

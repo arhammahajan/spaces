@@ -329,16 +329,16 @@ export class UsageCollector {
           return;
         }
 
+        const bucket = nonCacheRecordsByProvider.get(job.providerId) ?? [];
         if (scanned.length > 0) {
           const normalized = scanned.map((rec) => ({
             ...rec,
             provider: rec.provider.trim() || job.providerId,
             ...(!rec.profile && job.profile ? { profile: job.profile } : {}),
           }));
-          const bucket = nonCacheRecordsByProvider.get(job.providerId) ?? [];
           bucket.push(...normalized);
-          nonCacheRecordsByProvider.set(job.providerId, bucket);
         }
+        nonCacheRecordsByProvider.set(job.providerId, bucket);
       } catch {
         // Isolate per-plugin scan failures so other providers still report.
       }

@@ -983,8 +983,6 @@ describe("agentBinaryName, agentResumeArgs, resolveAgentSessions & buildPaneComm
       "--profile",
       "saucerf166",
       "--",
-      "profile",
-      "saucerf166",
       "--conversation",
       "agy-1",
     ]);

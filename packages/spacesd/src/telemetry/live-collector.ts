@@ -16,7 +16,7 @@ import type {
   TokenUsage,
   UsageLimitWindow,
 } from "@spaces/types";
-import { normalizeCommand } from "../detection/policies";
+import { isShellApp, normalizeCommand } from "../detection/policies";
 import { realHomeDir } from "../plugins/profiles";
 import type { HarnessPluginRegistry } from "../plugins/registry";
 import type {
@@ -51,6 +51,7 @@ export interface LiveTelemetryCollectorOptions {
   nowFn?: () => number;
   slowPollInterval?: number;
   killFn?: (pid: number, signal: NodeJS.Signals) => void;
+  resolvePanePid?: (paneId: string) => number | null;
 }
 
 export interface CollectTelemetryOptions {
@@ -300,7 +301,16 @@ function findAgentInDescendants(
 }
 
 function isAgentPane(pane: Pane, registry: HarnessPluginRegistry): boolean {
-  if (pane.app.trim() || pane.resume_session.trim()) {
+  if (pane.is_dead && pane.status !== "failed") {
+    return false;
+  }
+  const app = pane.app.trim();
+  if (app && !isShellApp(app) && app.toLowerCase() !== "terminal") {
+    if (pane.has_spaces_meta || registry.get(app)) {
+      return true;
+    }
+  }
+  if (pane.resume_session.trim()) {
     return true;
   }
   if (pane.hook && (pane.hook.agent.trim() || pane.hook.app.trim())) {
@@ -492,6 +502,7 @@ export class LiveTelemetryCollector {
   private readonly nowFn: () => number;
   private readonly slowPollInterval: number;
   private readonly killFn?: (pid: number, signal: NodeJS.Signals) => void;
+  private readonly resolvePanePid?: (paneId: string) => number | null;
 
   private tickCount: number;
   private cachedPortsByPid = new Map<number, number[]>();
@@ -512,6 +523,7 @@ export class LiveTelemetryCollector {
       opts.slowPollInterval ?? DEFAULT_SLOW_POLL_INTERVAL,
     );
     this.killFn = opts.killFn;
+    this.resolvePanePid = opts.resolvePanePid;
     // Run a slow tick on the very first collect() call.
     this.tickCount = this.slowPollInterval;
   }
@@ -565,13 +577,15 @@ export class LiveTelemetryCollector {
           continue;
         }
 
-        const desc = descendantTree(procSnap, pane.pid);
+        const managedPid = this.resolvePanePid?.(pane.id) ?? null;
+        const rootPid = managedPid && managedPid > 0 ? managedPid : pane.pid;
+        const desc = descendantTree(procSnap, rootPid);
         for (const pid of desc.pids) {
           liveChildPids.add(pid);
         }
 
         const detected = findAgentInDescendants(
-          pane.pid,
+          rootPid,
           desc.pids,
           procSnap,
           this.registry,
@@ -585,7 +599,7 @@ export class LiveTelemetryCollector {
           pane.hook?.session_id,
           pane.resume_session,
         );
-        const agentPid = detected.agentPid > 0 ? detected.agentPid : pane.pid;
+        const agentPid = detected.agentPid > 0 ? detected.agentPid : rootPid;
 
         let metrics: SessionMetrics | null = null;
         if (plugin?.readSessionTelemetry) {
@@ -842,11 +856,13 @@ export class LiveTelemetryCollector {
     const seen = new Set<number>();
     for (const space of spaces) {
       for (const pane of space.panes) {
-        if (pane.pid <= 0) continue;
-        seen.add(pane.pid);
-        const desc = descendantTree(snap, pane.pid);
+        const managedPid = this.resolvePanePid?.(pane.id) ?? null;
+        const rootPid = managedPid && managedPid > 0 ? managedPid : pane.pid;
+        if (rootPid <= 0) continue;
+        seen.add(rootPid);
+        const desc = descendantTree(snap, rootPid);
         const detected = findAgentInDescendants(
-          pane.pid,
+          rootPid,
           desc.pids,
           snap,
           this.registry,

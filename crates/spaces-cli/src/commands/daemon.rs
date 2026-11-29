@@ -51,9 +51,9 @@ pub async fn run(spaces_dir_override: Option<&Path>, args: DaemonArgs, json: boo
             start_daemon(&spaces_dir, foreground, false, json).await
         }
         DaemonCommand::Ensure => start_daemon(&spaces_dir, false, true, json).await,
-        DaemonCommand::Stop => stop_daemon(&spaces_dir, json).await,
+        DaemonCommand::Stop => stop_daemon(&spaces_dir, json, false).await,
         DaemonCommand::Restart => {
-            stop_daemon(&spaces_dir, false).await?;
+            stop_daemon(&spaces_dir, false, json).await?;
             start_daemon(&spaces_dir, false, false, json).await
         }
         DaemonCommand::Status => status_daemon(&spaces_dir, json).await,
@@ -196,6 +196,11 @@ async fn start_daemon(
     if let Some(ref exe) = self_bin {
         cmd.env("SPACES_BIN", exe);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().context("failed to spawn spacesd")?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -255,10 +260,15 @@ fn print_not_running(json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn stop_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
+async fn stop_daemon(spaces_dir: &Path, json: bool, quiet: bool) -> Result<()> {
     let ep = match load_endpoint(spaces_dir) {
         Ok(ep) => ep,
-        Err(_) => return print_not_running(json),
+        Err(_) => {
+            if !quiet {
+                print_not_running(json)?;
+            }
+            return Ok(());
+        }
     };
 
     let pid = validate_pid(ep.pid)?;
@@ -267,7 +277,12 @@ async fn stop_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
     // so a stale endpoint file cannot SIGTERM an unrelated process after PID reuse.
     match is_daemon_healthy(spaces_dir).await {
         Some(ping) if ping.boot_id == ep.boot_id => {}
-        _ => return print_not_running(json),
+        _ => {
+            if !quiet {
+                print_not_running(json)?;
+            }
+            return Ok(());
+        }
     }
 
     let _ = kill(pid, Signal::SIGTERM);
@@ -286,16 +301,18 @@ async fn stop_daemon(spaces_dir: &Path, json: bool) -> Result<()> {
         bail!("spacesd (pid={}) did not stop within 3s", ep.pid);
     }
 
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": "stopped",
-                "pid": ep.pid,
-            }))?
-        );
-    } else {
-        println!("stopped spacesd (pid={})", ep.pid);
+    if !quiet {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "stopped",
+                    "pid": ep.pid,
+                }))?
+            );
+        } else {
+            println!("stopped spacesd (pid={})", ep.pid);
+        }
     }
     Ok(())
 }
@@ -400,7 +417,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("spaces-daemon-empty-{uniq}"));
         fs::create_dir_all(&dir).unwrap();
         status_daemon(&dir, false).await.expect("status");
-        stop_daemon(&dir, true).await.expect("stop");
+        stop_daemon(&dir, true, false).await.expect("stop");
         let _ = fs::remove_dir_all(&dir);
     }
 }

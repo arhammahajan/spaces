@@ -15,6 +15,8 @@ use crate::widgets::{chrome, git_badges};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreesAction {
     None,
+    FocusWindow { session: String, window_id: String },
+    OpenSpace { name: String },
     OpenOrCreateSpace { path: String, name: String },
     CreateWorktree { dir: Option<String> },
     ConfirmRemove(WorktreeEntry),
@@ -322,6 +324,27 @@ impl WorktreesViewState {
         let Some(wt) = self.selected_worktree() else {
             return WorktreesAction::None;
         };
+        if let Some(session) = wt
+            .open_spaces
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(window_id) = wt
+                .open_window_ids
+                .first()
+                .map(|w| w.trim())
+                .filter(|w| !w.is_empty())
+            {
+                return WorktreesAction::FocusWindow {
+                    session: session.to_owned(),
+                    window_id: window_id.to_owned(),
+                };
+            }
+            return WorktreesAction::OpenSpace {
+                name: session.to_owned(),
+            };
+        }
         let name = if !wt.name.trim().is_empty() {
             wt.name.trim().to_owned()
         } else if !wt.branch.trim().is_empty() {
@@ -909,9 +932,8 @@ mod tests {
 
         assert_eq!(
             state.handle_key(key(KeyCode::Enter)),
-            WorktreesAction::OpenOrCreateSpace {
-                path: "/home/dev/spaces-wt-feat".into(),
-                name: "feat-tui".into(),
+            WorktreesAction::OpenSpace {
+                name: "tui-1".into(),
             }
         );
 

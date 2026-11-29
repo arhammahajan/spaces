@@ -161,7 +161,10 @@ fn space_cwd(space: &Space) -> &str {
 
 fn resolve_cwd(cwd: Option<PathBuf>) -> Result<PathBuf> {
     let path = match cwd {
-        Some(p) => p,
+        Some(p) if p.is_absolute() => p,
+        Some(p) => std::env::current_dir()
+            .context("failed to determine current directory")?
+            .join(p),
         None => match std::env::var("PWD") {
             Ok(pwd) if !pwd.trim().is_empty() => PathBuf::from(pwd),
             _ => std::env::current_dir().context("failed to determine current directory")?,

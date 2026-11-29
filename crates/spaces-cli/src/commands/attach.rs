@@ -172,16 +172,18 @@ async fn attach_with_io<W: AsyncWrite + Unpin>(
         None
     };
 
-    let initial_size = query_terminal_size(stdin_fd);
-    let _ = client
-        .notify(
-            rpc_methods::PTY_RESIZE,
-            PtyResizeParams {
-                pty_id: pty_id.clone(),
-                size: initial_size,
-            },
-        )
-        .await;
+    if is_tty && !opts.read_only {
+        let initial_size = query_terminal_size(stdin_fd);
+        let _ = client
+            .notify(
+                rpc_methods::PTY_RESIZE,
+                PtyResizeParams {
+                    pty_id: pty_id.clone(),
+                    size: initial_size,
+                },
+            )
+            .await;
+    }
 
     let mut sigwinch =
         signal(SignalKind::window_change()).context("failed to listen for SIGWINCH")?;
@@ -254,7 +256,7 @@ async fn attach_with_io<W: AsyncWrite + Unpin>(
                     }
                 }
             }
-            Some(()) = sigwinch.recv() => {
+            Some(()) = sigwinch.recv(), if is_tty && !opts.read_only => {
                 let size = query_terminal_size(stdin_fd);
                 let _ = client
                     .notify(
@@ -317,6 +319,24 @@ async fn attach_with_io<W: AsyncWrite + Unpin>(
                 client.call::<_, Value>(rpc_methods::PTY_DETACH, PtyDetachParams { pty_id }),
             )
             .await;
+
+            if let (Some(tid), Some(epoch), Some(owner)) =
+                (thread_id, lease_epoch, acquired_lease_owner)
+            {
+                let _ = tokio::time::timeout(
+                    CLEANUP_TIMEOUT,
+                    client.call::<_, LeaseResult>(
+                        rpc_methods::LEASE_YIELD,
+                        LeaseYieldParams {
+                            thread_id: tid,
+                            epoch,
+                            owner,
+                            reason: Some(HandoffReason::UserYield),
+                        },
+                    ),
+                )
+                .await;
+            }
             Ok(())
         }
         ExitReason::Disconnected => {
@@ -367,7 +387,8 @@ async fn acquire_attach_lease(
             | LeaseState::Cancelling
             | LeaseState::StoppingAndFlushing => {
                 if opts.takeover {
-                    let force = matches!(status.lease.state, LeaseState::Draining);
+                    let force =
+                        matches!(status.lease.state, LeaseState::Owned | LeaseState::Draining);
                     client
                         .call::<_, LeaseResult>(
                             rpc_methods::LEASE_HANDOFF,

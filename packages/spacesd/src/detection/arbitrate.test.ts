@@ -1335,6 +1335,30 @@ describe("detection/arbitrate", () => {
         expect(done.length === 1).toBe(tc.want === "done");
       });
     }
+
+    test("explicit OSC 7501 idle after brief startup working stays idle instead of synthesizing done", () => {
+      const arb = new Arbitrator();
+      // Tick 1: Codex emits brief startup working via OSC 7501 + spinner title.
+      const sp1 = arbSpace("work", "codex", "working", false);
+      sp1.panes[0].source = "osc7501";
+      sp1.panes[0].base_age_ms = 500;
+      const got1 = applyOne(
+        arb,
+        sp1,
+        null,
+        { "%1": { app: "codex", state: "working", visible_working: true, osc_authority: true } },
+        now,
+      );
+      expect(got1.panes[0].status).toBe("working");
+
+      // Tick 2: Startup finishes and Codex emits explicit OSC 7501 state=idle.
+      const sp2 = arbSpace("work", "codex", "idle", false);
+      sp2.panes[0].source = "osc7501";
+      sp2.panes[0].base_age_ms = 50;
+      const got2 = applyOne(arb, sp2, null, reading, now + 1_500);
+      expect(got2.panes[0].status).toBe("idle");
+      expect(arb.takeNewlyDone()).toEqual([]);
+    });
   });
 
   test("prunes vanished pane IDs from done and prev memory", () => {

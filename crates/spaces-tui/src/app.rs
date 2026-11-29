@@ -129,7 +129,10 @@ pub enum AppMessage {
         indexed_messages: u32,
         pending_sources: u32,
     },
-    ConversationSearchLoaded(Vec<ConversationSearchHit>),
+    ConversationSearchLoaded {
+        seq: u64,
+        hits: Vec<ConversationSearchHit>,
+    },
     ReindexFinished(BackendConversationsReindexResult),
     WorktreesLoaded(Vec<WorktreeEntry>),
     WorktreeContextLoaded(WorktreeContext),
@@ -166,6 +169,7 @@ pub struct App {
     pub cwd: String,
     pub shared_dir: Option<String>,
     selected_space_name: Option<String>,
+    conversation_search_seq: u64,
 }
 
 impl App {
@@ -274,6 +278,7 @@ impl App {
             cwd,
             shared_dir: opts.shared_dir.clone(),
             selected_space_name,
+            conversation_search_seq: 0,
         }
     }
 
@@ -365,8 +370,10 @@ impl App {
                 self.conversations
                     .set_index_stats(indexed_messages, pending_sources);
             }
-            AppMessage::ConversationSearchLoaded(hits) => {
-                self.conversations.set_search_hits(hits);
+            AppMessage::ConversationSearchLoaded { seq, hits } => {
+                if seq == self.conversation_search_seq {
+                    self.conversations.set_search_hits(hits);
+                }
             }
             AppMessage::ReindexFinished(res) => {
                 self.conversations
@@ -418,6 +425,9 @@ impl App {
                 }
             }
             AppMessage::Error(err) => {
+                self.spaces.loading = false;
+                self.inbox.loading = false;
+                self.tabs.monitor.loading = false;
                 self.conversations.loading = false;
                 self.conversations.searching = false;
                 self.conversations.reindexing = false;
@@ -426,6 +436,9 @@ impl App {
                 self.agents.loading = false;
                 self.usage.loading_usage = false;
                 self.usage.loading_limits = false;
+                if let Some(ModalState::HookDetail { loading, .. }) = &mut self.modal {
+                    *loading = false;
+                }
                 self.toast = Some(format!("error: {err}"));
             }
         }
@@ -773,7 +786,7 @@ impl App {
             SpacesAction::OpenInbox => self.switch_view(InitialView::Inbox, client, tx),
             SpacesAction::OpenWorktrees => self.switch_view(InitialView::Worktrees, client, tx),
             SpacesAction::InspectHook { pane_id } => {
-                self.open_hook_detail_modal(pane_id, client, tx);
+                self.open_hook_detail_modal(None, pane_id, client, tx);
             }
             SpacesAction::OpenNewSpaceModal => {
                 let (_, cwd) = self.current_session_and_cwd();
@@ -913,7 +926,7 @@ impl App {
                 self.switch_view(InitialView::Agents, client, tx);
             }
             TabsAction::InspectHook { pane_id } => {
-                self.open_hook_detail_modal(pane_id, client, tx);
+                self.open_hook_detail_modal(None, pane_id, client, tx);
             }
             TabsAction::OpenWorktrees => self.switch_view(InitialView::Worktrees, client, tx),
             TabsAction::CapturePreviews(pane_ids) => {
@@ -946,6 +959,10 @@ impl App {
                     Some("Cleaned up orphan ports".to_owned()),
                 );
                 spawn_load_telemetry(client, tx, true);
+            }
+            TabsAction::RefreshTelemetry => {
+                self.tabs.monitor.loading = true;
+                spawn_load_telemetry(client, tx, false);
             }
             TabsAction::Back => self.go_back(client, tx),
             TabsAction::Refresh => {
@@ -983,23 +1000,11 @@ impl App {
                 );
             }
             InboxAction::OpenOutcome(o) => {
-                if !o.session_id.trim().is_empty() && !o.app.trim().is_empty() {
-                    let conv = ConversationEntry {
-                        id: o.session_id.clone(),
-                        agent: o.app.clone(),
-                        profile: o.profile.clone(),
-                        title: o.title.clone(),
-                        cwd: o.cwd.clone(),
-                        space: o.session.clone(),
-                        ..Default::default()
-                    };
+                if !o.session_id.trim().is_empty() || !o.display_app().trim().is_empty() {
                     spawn_exec_verb(
                         client,
                         tx,
-                        BackendVerb::OpenConversation {
-                            conversation: conv,
-                            force_new_tab: false,
-                        },
+                        BackendVerb::OpenOutcome { outcome: o },
                         true,
                         None,
                     );
@@ -1022,8 +1027,18 @@ impl App {
                     .inbox
                     .outcomes
                     .iter()
-                    .find(|o| format!("{}:{}", o.session, o.pane) == id)
-                    .map(|o| (o.session.clone(), o.pane.clone()))
+                    .find(|o| {
+                        (!o.session_id.trim().is_empty() && o.session_id.trim() == id)
+                            || format!("{}:{}", o.session, o.pane) == id
+                            || o.session == id
+                    })
+                    .map(|o| {
+                        if !o.session.trim().is_empty() {
+                            (o.session.clone(), o.pane.clone())
+                        } else {
+                            (o.session_id.clone(), String::new())
+                        }
+                    })
                     .unwrap_or_else(|| match id.split_once(':') {
                         Some((s, p)) => (s.to_owned(), p.to_owned()),
                         None => (id.clone(), String::new()),
@@ -1049,8 +1064,8 @@ impl App {
                     }
                 });
             }
-            InboxAction::InspectHook { pane_id } => {
-                self.open_hook_detail_modal(pane_id, client, tx);
+            InboxAction::InspectHook { session, pane_id } => {
+                self.open_hook_detail_modal(session, pane_id, client, tx);
             }
             InboxAction::Back => self.go_back(client, tx),
             InboxAction::Refresh => {
@@ -1106,6 +1121,8 @@ impl App {
                 scope,
                 include_archived,
             } => {
+                self.conversation_search_seq = self.conversation_search_seq.wrapping_add(1);
+                let seq = self.conversation_search_seq;
                 self.conversations.searching = true;
                 let c = Arc::clone(client);
                 let tx = tx.clone();
@@ -1120,7 +1137,10 @@ impl App {
                     };
                     match c.search_conversations(req).await {
                         Ok(res) => {
-                            let _ = tx.send(AppMessage::ConversationSearchLoaded(res.hits));
+                            let _ = tx.send(AppMessage::ConversationSearchLoaded {
+                                seq,
+                                hits: res.hits,
+                            });
                         }
                         Err(e) => {
                             let _ = tx.send(AppMessage::Error(e.to_string()));
@@ -1154,6 +1174,10 @@ impl App {
             ConversationsAction::Refresh { include_archived } => {
                 self.conversations.loading = true;
                 spawn_load_conversations(client, tx, true, include_archived);
+                let search_action = self.conversations.trigger_search_if_needed();
+                if !matches!(search_action, ConversationsAction::None) {
+                    self.dispatch_conversations_action(search_action, client, tx);
+                }
             }
             ConversationsAction::Back => self.go_back(client, tx),
         }
@@ -1186,6 +1210,22 @@ impl App {
     ) {
         match action {
             WorktreesAction::None => {}
+            WorktreesAction::FocusWindow { session, window_id } => {
+                spawn_exec_verb(
+                    client,
+                    tx,
+                    BackendVerb::FocusPane {
+                        session,
+                        window_id,
+                        pane_id: String::new(),
+                    },
+                    true,
+                    None,
+                );
+            }
+            WorktreesAction::OpenSpace { name } => {
+                spawn_exec_verb(client, tx, BackendVerb::OpenSpace { name }, true, None);
+            }
             WorktreesAction::OpenOrCreateSpace { path, name } => {
                 let existing = self.spaces.spaces.iter().find(|s| s.name == name);
                 let verb = if existing.is_some() {
@@ -1375,6 +1415,7 @@ impl App {
                 let verb = if use_worktree {
                     BackendVerb::CreateTab {
                         request: WorktreeCreateRequest {
+                            session: session.clone(),
                             space_name: session,
                             tab_name: name,
                             folder: cwd,
@@ -1509,11 +1550,15 @@ impl App {
 
     fn open_hook_detail_modal(
         &mut self,
+        explicit_session: Option<String>,
         pane_id: String,
         client: &Arc<TuiRpcClient>,
         tx: &mpsc::UnboundedSender<AppMessage>,
     ) {
-        let (session, pane_num) = self.find_pane_session_and_num(&pane_id);
+        let (found_session, pane_num) = self.find_pane_session_and_num(&pane_id);
+        let session = explicit_session
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(found_session);
         self.modal = Some(ModalState::HookDetail {
             pane_id: pane_id.clone(),
             detail: None,
@@ -1906,6 +1951,7 @@ pub async fn run(opts: LaunchOptions) -> Result<()> {
     let mut app = App::new(&opts);
     let mut kitty_icons = KittyIconSession::detect();
     app.conversations.kitty_icons = kitty_icons.is_enabled();
+    app.inbox.kitty_icons = kitty_icons.is_enabled();
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<AppMessage>();
 
     // Kick off initial data fetches for the requested view.
@@ -1933,9 +1979,20 @@ pub async fn run(opts: LaunchOptions) -> Result<()> {
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !app.should_quit {
-        if app.active_view == InitialView::Conversations && kitty_icons.is_enabled() {
-            let agents = app.conversations.active_agents();
-            let _ = kitty_icons.sync_agents(&mut io::stdout(), agents.iter().map(String::as_str));
+        if kitty_icons.is_enabled() {
+            match app.active_view {
+                InitialView::Conversations => {
+                    let agents = app.conversations.active_agents();
+                    let _ = kitty_icons
+                        .sync_agents(&mut io::stdout(), agents.iter().map(String::as_str));
+                }
+                InitialView::Inbox => {
+                    let agents = app.inbox.active_agents();
+                    let _ = kitty_icons
+                        .sync_agents(&mut io::stdout(), agents.iter().map(String::as_str));
+                }
+                _ => {}
+            }
         }
         terminal.draw(|frame| app.render(frame))?;
 

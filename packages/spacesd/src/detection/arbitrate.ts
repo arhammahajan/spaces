@@ -607,6 +607,15 @@ export class Arbitrator {
   }
 
   /**
+   * Clears remembered screen-transition (`done` / `prev`) state for a pane
+   * when an agent exits, returns to shell, or a fresh agent starts in the pane.
+   */
+  clearPane(paneId: string): void {
+    this.done.delete(paneId);
+    this.prev.delete(paneId);
+  }
+
+  /**
    * Recomputes pane and space state idempotently from `base_status` / `base_text` /
    * `base_age_ms` / `base_conv_title`, hooks, and screen readings, then updates
    * `counts` / `status`, sorts panes and spaces, and prunes vanished pane IDs.
@@ -631,6 +640,11 @@ export class Arbitrator {
         pane.conversation_title = pane.base_conv_title;
         pane.screen_title = "";
         pane.hook = null;
+
+        if (pane.returned_to_shell) {
+          this.done.delete(pane.id);
+          this.prev.delete(pane.id);
+        }
 
         // Attach hook summary unless the pane returned to a shell or belongs
         // to a different live agent.
@@ -735,9 +749,20 @@ export class Arbitrator {
         }
 
         // 3. Done-memory pass (screen-synthesized working->idle, 10m TTL).
-        // Stays done even when `pane.is_active === true`; clears only on `clearDone || expired`.
+        // Stays done even when `pane.is_active === true`; clears only on `clearDone || expired`,
+        // or when a fresh session_start / session_end hook supersedes the remembered completion.
         const doneAt = this.done.get(pane.id);
-        if (doneAt !== undefined) {
+        if (
+          hook !== null &&
+          (hook.event === "session_start" || hook.event === "session_end") &&
+          (doneAt === undefined || hook.ts_ms >= doneAt)
+        ) {
+          this.done.delete(pane.id);
+          this.prev.delete(pane.id);
+          if (status === "done" && base === "idle") {
+            status = "idle";
+          }
+        } else if (doneAt !== undefined) {
           const expired = nowMs >= doneAt && nowMs - doneAt > DONE_TTL_MS;
           if (clearDone || expired) {
             this.done.delete(pane.id);
@@ -863,14 +888,25 @@ export class Arbitrator {
         return { status: base, clearDone: false };
       case "idle":
       case "unknown": {
-        const persistedScreenWorking =
-          base === "working" && (pane.source ?? "").trim().toLowerCase() === "screen";
+        const srcLower = (pane.source ?? "").trim().toLowerCase();
+        const persistedScreenWorking = base === "working" && srcLower === "screen";
         if (reading.state === "unknown") {
           if (!persistedScreenWorking) {
             return { status: base, clearDone: false };
           }
         } else if (!reading.visible_idle && !persistedScreenWorking) {
           return { status: base, clearDone: false };
+        }
+        // When an OSC/hook-authority app explicitly reports `idle` (e.g. Codex
+        // finishing startup init via OSC 7501 `state=idle` or `SessionStart`),
+        // respect `idle` instead of synthesizing a fake `done` from a brief
+        // working reading.
+        if (
+          (Boolean(reading.osc_authority) || this.registry.isOscAuthority(pane.app)) &&
+          base === "idle" &&
+          (srcLower === "osc7501" || srcLower === "hook")
+        ) {
+          return { status: "idle", clearDone: true };
         }
         const wasWorking =
           base === "working" ||

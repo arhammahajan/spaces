@@ -330,9 +330,17 @@ export function buildPaneCommand(
     if (launch.ok) {
       const cmdWithResume = appendResumeArgs(fullCmd, agent, sid, skipResume, opts.resumePolicy);
       const parsed = harnessLaunchArgs(cmdWithResume);
+      let args = stripLeadingAgentBinary(agent, parsed.args);
+      let effectiveProfile = profile;
+      if (args.length >= 2 && args[0] === "profile") {
+        if (!effectiveProfile) {
+          effectiveProfile = args[1]!;
+        }
+        args = args.slice(2);
+      }
       return buildSpawnAttachCommand(self, agent, {
-        profile,
-        args: stripLeadingAgentBinary(agent, parsed.args),
+        profile: effectiveProfile,
+        args,
       });
     }
 

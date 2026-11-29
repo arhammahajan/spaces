@@ -138,7 +138,7 @@ export function defaultSharedDir(
   const effectiveHome = resolveEffectiveHome(homeDir, env);
   let raw = (explicit ?? "").trim();
   if (!raw) {
-    raw = (env.TMUX_SPACES_SHARED_DIR ?? "").trim();
+    raw = (env.SPACES_SHARED_DIR ?? env.TMUX_SPACES_SHARED_DIR ?? "").trim();
   }
   if (raw) {
     return path.normalize(expandHomePath(raw, effectiveHome));
