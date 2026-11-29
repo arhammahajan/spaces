@@ -154,7 +154,7 @@ Providers that support programmatic headless execution colocate their `executor.
 - **Codex (`providers/codex/`).** `CodexHeadlessExecutor` runs `codex exec --json` and `codex exec resume <id> --json`.
 - **Gemini (`providers/gemini/`).** `GeminiHeadlessExecutor` runs `gemini -p --output-format stream-json`.
 
-Profile configs resolve from `~/.spaces/profiles/<agent>/<name>/profile.json` with read-only fallback to `~/.harness/profiles/`.
+Profile configs resolve from `~/.spaces/profiles/<agent>/<name>/profile.json`.
 
 When a thread hands off between an interactive human pane and a headless agent executor, `SpacesDaemon` coordinates the lease FSM, active runner teardown, and incremental transcript flushing inside the thread's serial actor:
 
@@ -207,7 +207,7 @@ sequenceDiagram
 
 - **Process and live telemetry.** `proc.ts` runs single-pass Linux `/proc` tree, RSS, and TCP listening port scans, and guards `killOrphanPorts` by re-verifying PID liveness, port ownership, and exact `cmdline` before sending `SIGTERM`. `live-collector.ts` separates fast process ticks from slow port, quota, and MCP ticks, computes rolling 60-second `tokens_per_min`, tracks 200-sample rate history, raises context-fill warnings at 75% and 90%, and promotes panes to `rate_limited` when quota reaches 90%.
 - **Historical usage and pricing.** `pricing.ts` fetches LiteLLM pricing JSON with a 24-hour atomic `0600` cache and zero static USD rate table, handling speed tiers and cache savings with graceful unpriced fallback. `usage-collector.ts` and `aggregator.ts` run 6-worker incremental JSONL scanning with FNV-1a guard hashes, store 92 days of records in SQLite `v3`, and compute daily, hourly, and 5-hour buckets plus 30-day plan burndown projections.
-- **Per-profile quota limits.** `limits-collector.ts` probes profiles across `~/.spaces/profiles` and `~/.harness/profiles` with 8-worker singleflight coalescing, strict shadow-profile credential isolation, SHA-256 token fingerprint deduplication (never storing raw tokens), no-redirect 2 MiB capped HTTP fetches, stale-fallback bars on transient errors, and an atomic `0600` cache at `~/.spaces/usage-limits-cache.json`.
+- **Per-profile quota limits.** `limits-collector.ts` probes profiles under `~/.spaces/profiles` with 8-worker singleflight coalescing, strict shadow-profile credential isolation, SHA-256 token fingerprint deduplication (never storing raw tokens), no-redirect 2 MiB capped HTTP fetches, stale-fallback bars on transient errors, and an atomic `0600` cache at `~/.spaces/usage-limits-cache.json`.
 
 ## Shared Rust Ratatui TUI
 

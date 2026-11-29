@@ -1325,7 +1325,7 @@ Persist normalized operational events in a dedicated SQLite WAL database (`logs.
 Mirror the modular plugin/adapter architecture so adding or updating an agent stays isolated to one adapter file:
 
 - **Adapter interface.** Define `Agent() string`, `Discover(ctx, env) ([]DiscoveredSource, error)`, and `ParseEvents(ctx, src, prev) (*EventsResult, error)` returning normalized events plus the updated `ByteOffset` and `PrefixHash`.
-- **Shared profile discovery.** Reuse profile discovery helpers so every adapter finds default homes, `profiles.json` shadow homes, and on-disk profile directories under `~/.harness/profiles/<agent>/*/home` without double-counting symlinked paths.
+- **Shared profile discovery.** Reuse profile discovery helpers so every adapter finds default homes, `profiles.json` shadow homes, and on-disk profile directories under `~/.spaces/profiles/<agent>/*/home` without double-counting symlinked paths.
 - **Transcript vs. runtime logs.** Some signals, such as token usage, tool call failures, and compactions, live inside the same transcript files `agent.LogParser` already scans, while others, such as CLI debug logs, MCP stderr logs, and OAuth refresh failures, live in separate log files. Validate with the first three adapters (`claude`, `codex`, and `antigravity`) whether transcript-embedded events should share a scan pass with `agent.LogParser` or remain decoupled inside `logstore`.
 
 ### 11.3 Rollups, diagnostics, and stall signals (LOG-3)
@@ -1443,7 +1443,7 @@ spaces sandbox image build [--tag harness-sandbox:base]
 ```
 
 `spaces sandbox run` creates a container, attaches the terminal to the agent, and
-removes both the container and `$HOME/.harness/sandboxes/<id>/` when the agent
+removes both the container and `$HOME/.spaces/sandboxes/<id>/` when the agent
 exits. Passing `--keep` retains the container for later inspection or reuse.
 
 `spaces sandbox create` starts a long-lived container running `sleep infinity` so
@@ -1462,7 +1462,7 @@ delivery strategies per agent:
 - **Host binary.** Applies to standalone static and portable ELF CLIs: `claude`, `codex`,
   `antigravity`, `opencode`, `copilot`, `kimi`, `grok`, `kilo`, and `fx`. Resolve the
   configured host binary with `filepath.EvalSymlinks`, copy it into
-  `$HOME/.harness/sandbox-cache/bins/` keyed by path, size, and mtime, and mount the
+  `$HOME/.spaces/sandbox-cache/bins/` keyed by path, size, and mtime, and mount the
   cached file read-only at `/opt/harness/bin/<agent>`. Set `DISABLE_AUTOUPDATER=1` where
   supported so the agent does not try to update a read-only binary.
 - **Host directory.** Applies to relocatable shell and Node packages: `pi`, `mcode`,
@@ -1483,7 +1483,7 @@ Resolve profiles through `profiles.Resolve` and handle credentials in two paths 
   the host. Because `model-router` binds to `127.0.0.1:4000` and host firewalls such as
   Fedora `firewalld` block container traffic to `docker0`, `spaces` avoids exposing the
   router over TCP. Instead, `spaces` runs a host-side Unix socket forwarder at
-  `$HOME/.harness/sandboxes/<id>/router.sock` that connects to the host router
+  `$HOME/.spaces/sandboxes/<id>/router.sock` that connects to the host router
   address and mounts it at `/run/harness/router.sock`. A mounted shim subcommand,
   `spaces __sandbox-exec`, starts a local listener on container `127.0.0.1:4000` that
   forwards to `/run/harness/router.sock`, then executes the agent. This works with any
@@ -1491,7 +1491,7 @@ Resolve profiles through `profiles.Resolve` and handle credentials in two paths 
 - **Direct and OAuth profiles.** When `Profile.Router` is false, `spaces` reads
   `AuthFiles`, `ShadowSubdir`, and `AuthFileOnly` from `profiles.OverlayLayout` and
   copies only real auth files from the host profile's `ShadowHome` into
-  `$HOME/.harness/sandboxes/<id>/profile/` with mode `0700`. `spaces` skips host
+  `$HOME/.spaces/sandboxes/<id>/profile/` with mode `0700`. `spaces` skips host
   symlinks in `ShadowHome` because their host targets do not exist inside the container.
   Mounting the staged directory rather than individual files lets OAuth token refreshes
   call `rename` without failing with `EBUSY`. Refreshed tokens stay inside the sandbox
@@ -1558,7 +1558,7 @@ Keep the sandbox subsystem in the root module with no new `go.mod` dependencies.
 ```text
 internal/harness/sandbox/
   docker.go      DockerRunner interface and exec implementation
-  store.go       Staged state under $HOME/.harness/sandboxes/<name>/
+  store.go       Staged state under $HOME/.spaces/sandboxes/<name>/
   binary.go      Host binary, host directory, and image delivery strategies
   credproj.go    One-way profile auth copy from OverlayLayout and ShadowEnvMap
   resolve.go     Container-scoped translation over agents.Resolve
