@@ -17,6 +17,7 @@ flowchart LR
     CLI["spaces-cli\nCLI commands, __pty-host,\n__shim, __space-hooks"]
     TUI["spaces-tui (Ratatui)\n8 views, 7 modals,\n7-panel monitor, charts"]
     PTY["spaces-pty\nopenpty, 1 MiB replay ring,\nOSC 7501 & 7577 scanner"]
+    RPC_CRATE["spaces-rpc\nDaemonEndpoint, NDJSON framing,\nauthenticated RpcClient"]
     TYPES["spaces-types\n237 structs/enums\nserde + ts-rs"]
   end
 
@@ -31,8 +32,8 @@ flowchart LR
   TMUX & FUTURE --> CLI
   CLI --> TUI
   CLI --> PTY
-  CLI & TUI & PTY --> TYPES
-  CLI & TUI & PTY <-->|"NDJSON-RPC 2.0"| RPC
+  CLI & TUI & PTY --> RPC_CRATE --> TYPES
+  RPC_CRATE <-->|"NDJSON-RPC 2.0"| RPC
   RPC --> CORE --> DB
   RPC --> SUB --> DB
   SUB --> PLUG
@@ -58,7 +59,7 @@ Key protocol constants live in [`crates/spaces-types/src/lib.rs`](../crates/spac
 | `PTY_REPLAY_RING_BYTES` | `1048576` (1 MiB) | Per-PTY output buffer replayed on attach |
 | `SPACES_CONFIG_DIR_NAME` | `.spaces` | Default runtime root under `$HOME` |
 
-Clients connect to `~/.spaces/daemon.sock` (mode `0600`) and send newline-delimited JSON-RPC 2.0 frames capped at 1 MiB. Every connection authenticates first with `rpc.auth` using the bearer token from `~/.spaces/daemon.endpoint.json` (mode `0600`) and identifies its `RpcClientKind` (`cli`, `tui`, `pty_host`, `hook_client`, or `mcp`).
+Clients connect to `~/.spaces/daemon.sock` (mode `0600`) and send newline-delimited JSON-RPC 2.0 frames capped at 1 MiB. Every Rust consumer (`spaces-cli`, `spaces-pty`, and `spaces-tui`) shares endpoint resolution, protocol validation (`ndjson-rpc/uds`), NDJSON framing, and `rpc.auth` handshakes through [`crates/spaces-rpc`](../crates/spaces-rpc/src/lib.rs). Every connection authenticates first with `rpc.auth` using the bearer token from `~/.spaces/daemon.endpoint.json` (mode `0600`) and identifies its `RpcClientKind` (`cli`, `tui`, `pty_host`, `hook_client`, or `mcp`).
 
 The daemon exposes 61 RPC methods grouped by domain:
 

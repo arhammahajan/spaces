@@ -48,6 +48,7 @@ run-shell /path/to/spaces/tmux-spaces.tmux
 The workspace splits responsibilities across two layers:
 
 - `crates/spaces-types` defines domain models, IDs, OSC payloads, and RPC schemas, and exports 237 TypeScript bindings into `packages/types/src/generated/`.
+- `crates/spaces-rpc` shares `DaemonEndpoint` discovery and validation, UDS NDJSON-RPC 2.0 framing, and the authenticated async `RpcClient` across all Rust binaries and crates.
 - `crates/spaces-pty` runs the supervised `__pty-host` process with session/PGID isolation, a 1 MiB output replay ring, and OSC 7501 and OSC 7577 scanning.
 - `crates/spaces-tui` implements the eight Ratatui views (`spaces`, `tabs`, `inbox`, `conversations`, `shared`, `worktrees`, `agents`, `usage`) and the embedded 7-panel monitor.
 - `crates/spaces-cli` compiles the `spaces` binary.
