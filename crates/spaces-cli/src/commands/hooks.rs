@@ -139,7 +139,9 @@ pub async fn run_with_client(
                 String::new()
             } else {
                 let mut buf = String::new();
-                let _ = io::stdin().read_to_string(&mut buf);
+                if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                    eprintln!("space-hooks: failed to read stdin: {err}");
+                }
                 buf
             }
         }
@@ -148,7 +150,10 @@ pub async fn run_with_client(
     let mut payload: serde_json::Value = if raw_stdin.trim().is_empty() {
         serde_json::json!({})
     } else {
-        serde_json::from_str(&raw_stdin).unwrap_or_else(|_| serde_json::json!({}))
+        serde_json::from_str(&raw_stdin).unwrap_or_else(|err| {
+            eprintln!("space-hooks: ignoring malformed hook payload: {err}");
+            serde_json::json!({})
+        })
     };
 
     let event = args
