@@ -36,7 +36,7 @@ const DEFAULT_MAX_WORKERS = 8;
 const MAX_CONV_TITLE_RUNES = 120;
 const MAX_CONV_PREVIEW_RUNES = 200;
 const MAX_CONV_SNIPPET_RUNES = 140;
-const CURRENT_CONV_CACHE_VERSION = 3;
+const CURRENT_CONV_CACHE_VERSION = 4;
 const TITLE_LIVE_REFRESH_INTERVAL_MS = 1000;
 
 export interface ConversationServiceOptions {
@@ -248,7 +248,7 @@ function mergeConversationEntries(
     loser = a;
   }
   if (!winner.profile) winner.profile = loser.profile;
-  if (!winner.title) winner.title = loser.title;
+  if (!winner.title && !isBoilerplateOverlayTitle(loser.title)) winner.title = loser.title;
   if (!winner.preview) winner.preview = loser.preview;
   if (!winner.cwd) winner.cwd = loser.cwd;
   if (!winner.branch) winner.branch = loser.branch;
@@ -1053,7 +1053,9 @@ export class ConversationService {
       const entry = cloneEntry(rawFresh);
       const prev = byKey.get(k);
       if (prev) {
-        if (!entry.title.trim()) entry.title = prev.title;
+        if (!entry.title.trim() && !isBoilerplateOverlayTitle(prev.title)) {
+          entry.title = prev.title;
+        }
         if (!entry.space.trim()) entry.space = prev.space;
         if (prev.last_opened_ms > entry.last_opened_ms) {
           entry.last_opened_ms = prev.last_opened_ms;
@@ -1312,6 +1314,11 @@ export class ConversationService {
       if (!Array.isArray(parsed.conversations)) return null;
       const syncedMs = typeof parsed.synced_ms === "number" ? parsed.synced_ms : 0;
       if (parsed.conversations.length === 0 && syncedMs <= 0) return null;
+      const sanitized = parsed.conversations.map((entry) =>
+        isBoilerplateOverlayTitle(entry.title ?? "")
+          ? { ...entry, title: "" }
+          : entry,
+      );
       return {
         version: CURRENT_CONV_CACHE_VERSION,
         synced_ms: syncedMs,
@@ -1319,7 +1326,7 @@ export class ConversationService {
           typeof parsed.indexed_messages === "number"
             ? parsed.indexed_messages
             : 0,
-        conversations: parsed.conversations,
+        conversations: sanitized,
       };
     } catch {
       return null;

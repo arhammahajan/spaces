@@ -480,4 +480,109 @@ describe("ConversationService", () => {
       "café quantum",
     );
   });
+
+  test("invalidates stale v3 disk cache with boilerplate titles and ignores boilerplate cached/overlay titles", async () => {
+    const homeDir = makeTempDir("conv-boilerplate-home-");
+    const spacesDir = path.join(homeDir, ".spaces");
+    mkdirSync(spacesDir, { recursive: true });
+
+    seedOpenCodeDb(homeDir, [
+      {
+        id: "oc-clean",
+        directory: "/work/repo",
+        title: "Real conversation title",
+        createdMs: 1700000100000,
+        updatedMs: 1700000100000,
+        messages: [{ role: "user", text: "Real conversation title" }],
+      },
+    ]);
+
+    // Write a stale v3 disk cache containing pre-filter `<local-command-caveat>` entries.
+    const cachePath = path.join(spacesDir, "conversations-cache.json");
+    writeFileSync(
+      cachePath,
+      JSON.stringify({
+        version: 3,
+        synced_ms: 1700000050000,
+        indexed_messages: 9,
+        conversations: [
+          {
+            agent: "claude",
+            id: "stale-caveat-1",
+            app: "claude-code",
+            profile: "",
+            title:
+              "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request…</local-command-caveat>",
+            preview: "",
+            cwd: "/work/repo",
+            branch: "",
+            model: "",
+            created_at_ms: 1700000000000,
+            updated_at_ms: 1700000050000,
+            message_count: 9,
+            archived: false,
+            source_path: "/tmp/stale.jsonl",
+            resume_target: "stale-caveat-1",
+            space: "0",
+            last_outcome: "",
+            last_opened_ms: 0,
+            launch_cmd: [],
+          },
+        ],
+      }),
+    );
+
+    const store = new SpacesStore(":memory:");
+    store.upsertConversationOverlay({
+      agent: "opencode",
+      session_id: "oc-clean",
+      space: "0",
+      title:
+        "<local-command-caveat>The command below was run directly in Claude Code</local-command-caveat>",
+      updated_at_ms: 1700000200000,
+    });
+
+    const registry = new HarnessPluginRegistry();
+    registry.register(new OpenCodePlugin({ homeDir, spacesDir }));
+    const service = new ConversationService({
+      registry,
+      store,
+      homeDir,
+      spacesDir,
+      now: () => 1700000300000,
+    });
+
+    // Stale v3 cache is rejected -> triggers clean live scan and rewrites v4 cache.
+    const snap = await service.list({ refresh: false });
+    expect(snap.synced_ms).toBe(1700000300000);
+    expect(snap.conversations.map((c) => c.id)).toEqual(["oc-clean"]);
+    expect(snap.conversations[0]!.title).toBe("Real conversation title");
+
+    // Even if a v4 cache somehow carried a boilerplate title, loadDiskCache strips it.
+    writeFileSync(
+      cachePath,
+      JSON.stringify({
+        version: 4,
+        synced_ms: 1700000400000,
+        indexed_messages: 1,
+        conversations: [
+          {
+            ...snap.conversations[0]!,
+            title: "<local-command-caveat>The command below was run directly in Claude Code",
+          },
+        ],
+      }),
+    );
+    const service2 = new ConversationService({
+      registry,
+      store,
+      homeDir,
+      spacesDir,
+      now: () => 1700000500000,
+    });
+    const fromV4 = await service2.list({ refresh: false });
+    expect(fromV4.conversations[0]!.title).toBe("");
+
+    store.close();
+  });
 });
