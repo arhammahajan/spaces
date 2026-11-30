@@ -53,11 +53,9 @@ const AGENT_CONFIG_LINKS: Record<string, readonly SharedConfigLink[]> = {
       dotfilesRel: SHARED_SKILLS_DOTFILES_REL,
       dirOnly: true,
     },
-    {
-      shadowRel: path.join(".gemini", "antigravity-cli", "settings.json"),
-      homeRel: path.join(".gemini", "antigravity-cli", "settings.json"),
-      dotfilesRel: path.join("antigravity", ".gemini", "antigravity-cli", "settings.json"),
-    },
+    // Note: `.gemini/antigravity-cli/settings.json` is intentionally NOT linked
+    // into dotfiles because `agy` mutates it at runtime (model selection and
+    // trustedWorkspaces) and router vs Google-auth profiles require distinct settings.
   ],
   claude: [
     {
@@ -142,6 +140,13 @@ const AGENT_CONFIG_LINKS: Record<string, readonly SharedConfigLink[]> = {
       shadowRel: path.join("settings", "cline_mcp_settings.json"),
       homeRel: path.join(".cline", "data", "settings", "cline_mcp_settings.json"),
       dotfilesRel: path.join("cline", ".cline", "data", "settings", "cline_mcp_settings.json"),
+    },
+  ],
+  deepseek: [
+    {
+      shadowRel: "cordis.patch.yml",
+      homeRel: path.join(".dsh", "cordis.patch.yml"),
+      dotfilesRel: path.join("deepseek", ".dsh", "cordis.patch.yml"),
     },
   ],
   fx: [

@@ -52,9 +52,9 @@ describe("materializeShadowConfigOverlay", () => {
     mkdirSync(path.join(realHome, ".gemini", "config"), { recursive: true });
     symlinkSync(dotsHooks, path.join(realHome, ".gemini", "config", "hooks.json"));
 
-    // Simulate an existing non-empty per-profile settings.json that must be preserved
-    const profileSettings = path.join(shadowHome, ".gemini", "antigravity-cli", "settings.json");
-    writeFile(profileSettings, '{"model":"custom-profile-model"}');
+    // Simulate an existing non-empty per-profile mcp_config.json that must be preserved
+    const profileMcp = path.join(shadowHome, ".gemini", "config", "mcp_config.json");
+    writeFile(profileMcp, '{"mcpServers":{"local":{}}}');
 
     const linked = materializeShadowConfigOverlay({
       agent: "antigravity",
@@ -63,15 +63,12 @@ describe("materializeShadowConfigOverlay", () => {
       env: {},
     });
 
-    // hooks.json, mcp_config.json, config/skills, and skills linked to canonical ~/dev/dots targets
+    // hooks.json, config/skills, and skills linked to canonical ~/dev/dots targets
     expect(lstatSync(path.join(shadowHome, ".gemini", "config", "hooks.json")).isSymbolicLink()).toBe(
       true,
     );
     expect(readlinkSync(path.join(shadowHome, ".gemini", "config", "hooks.json"))).toBe(
       realpathSync(dotsHooks),
-    );
-    expect(readlinkSync(path.join(shadowHome, ".gemini", "config", "mcp_config.json"))).toBe(
-      realpathSync(dotsMcp),
     );
     expect(readlinkSync(path.join(shadowHome, ".gemini", "config", "skills"))).toBe(
       realpathSync(dotsSkills),
@@ -80,9 +77,14 @@ describe("materializeShadowConfigOverlay", () => {
       realpathSync(dotsSkills),
     );
 
-    // Non-empty per-profile settings.json stays a regular file with its custom contents
-    expect(lstatSync(profileSettings).isSymbolicLink()).toBe(false);
-    expect(readFileSync(profileSettings, "utf8")).toBe('{"model":"custom-profile-model"}');
+    // Non-empty per-profile mcp_config.json stays a regular file with its custom contents
+    expect(lstatSync(profileMcp).isSymbolicLink()).toBe(false);
+    expect(readFileSync(profileMcp, "utf8")).toBe('{"mcpServers":{"local":{}}}');
+    expect(linked).not.toContain(profileMcp);
+
+    // Runtime-mutated antigravity-cli/settings.json is never symlinked into dotfiles
+    const profileSettings = path.join(shadowHome, ".gemini", "antigravity-cli", "settings.json");
+    expect(() => lstatSync(profileSettings)).toThrow();
     expect(linked).not.toContain(profileSettings);
   });
 
