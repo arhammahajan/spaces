@@ -241,7 +241,7 @@ describe("BackendService", () => {
     expect(harnesses.map((h) => h.name)).toEqual(["claude", "codex"]);
   });
 
-  test("LoadHarnesses reads <spacesDir>/harnesses.json, normalizes camelCase, and merges disk profiles", () => {
+  test("LoadHarnesses reads <spacesDir>/harnesses.json and merges disk profiles", () => {
     const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-harness-home-"));
     tempDirs.push(fakeHome);
     const spacesDir = path.join(fakeHome, ".spaces");
@@ -252,29 +252,30 @@ describe("BackendService", () => {
       path.join(spacesDir, "harnesses.json"),
       JSON.stringify({
         version: 1,
-        generatedAt: 1795182582,
+        schema_version: 2,
+        generated_at_ms: 1795182582000,
         agents: [
           {
             name: "antigravity",
             binary: "/opt/bin/agy",
-            binaryState: "ok",
-            note: "Antigravity CLI",
+            binary_state: "ok",
+            description: "Antigravity CLI",
             profiles: [
-              { name: "saucerf166", displayName: "Saucer", source: "store", agent: "antigravity" },
+              { name: "saucerf166", display_name: "Saucer", source: "store", agent: "antigravity" },
             ],
           },
           {
             name: "antigravity-acp",
             binary: "",
-            binaryState: "missing",
-            note: "Unavailable",
+            binary_state: "missing",
+            description: "Unavailable",
             profiles: [],
           },
           {
             name: "claude",
             binary: "claude",
-            binaryState: "ok",
-            note: "Claude Code",
+            binary_state: "ok",
+            description: "Claude Code",
             profiles: [],
           },
         ],
@@ -284,7 +285,7 @@ describe("BackendService", () => {
       path.join(profileDir, "profile.json"),
       JSON.stringify({
         agent: "claude",
-        displayName: "Work Claude",
+        display_name: "Work Claude",
         enabled: true,
         router: false,
       }),
@@ -579,7 +580,13 @@ describe("BackendService", () => {
       JSON.stringify({
         version: 1,
         agents: [
-          { name: "claude", binary: "claude", binaryState: "ok", note: "Claude Code", profiles: [] },
+          {
+            name: "claude",
+            binary: "claude",
+            binary_state: "ok",
+            description: "Claude Code",
+            profiles: [],
+          },
         ],
       }),
     );

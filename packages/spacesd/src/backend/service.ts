@@ -1221,10 +1221,9 @@ export class BackendService {
 
   /**
    * Loads launchable harnesses from `$SPACES_HARNESSES_PATH`, `$TMUX_SPACES_HARNESSES_FILE`,
-   * or `<spacesDir>/harnesses.json`, normalizing both `snake_case` and legacy `camelCase`
-   * fields, merging any enabled profile directories found under `<spacesDir>/profiles/`, and
-   * (when no explicit override file is configured and `plugins` is wired) supplementing
-   * live-detected binaries in-process.
+   * or `<spacesDir>/harnesses.json` (canonical `snake_case` schema), merging any enabled
+   * profile directories found under `<spacesDir>/profiles/`, and (when no explicit override
+   * file is configured and `plugins` is wired) supplementing live-detected binaries in-process.
    */
   loadHarnesses(): HarnessEntry[] {
     const explicitCandidates = [
@@ -1987,7 +1986,7 @@ function normalizeHarnessProfile(raw: unknown, fallbackAgent: string): HarnessPr
   if (!name) {
     return null;
   }
-  const displayName = asNonEmptyString(obj.display_name) || asNonEmptyString(obj.displayName);
+  const displayName = asNonEmptyString(obj.display_name);
   const source = asNonEmptyString(obj.source);
   const agent = asNonEmptyString(obj.agent) || fallbackAgent;
   return {
@@ -2008,8 +2007,8 @@ function normalizeHarnessEntry(raw: unknown): HarnessEntry | null {
     return null;
   }
   const binary = asNonEmptyString(obj.binary);
-  const binaryState = asNonEmptyString(obj.binary_state) || asNonEmptyString(obj.binaryState);
-  const description = asNonEmptyString(obj.description) || asNonEmptyString(obj.note);
+  const binaryState = asNonEmptyString(obj.binary_state);
+  const description = asNonEmptyString(obj.description);
   const profiles: HarnessProfile[] = Array.isArray(obj.profiles)
     ? obj.profiles
         .map((p) => normalizeHarnessProfile(p, name))
@@ -2072,10 +2071,7 @@ function discoverDiskProfiles(spacesDir: string): Map<string, HarnessProfile[]> 
         if (!list.some((existing) => existing.name.toLowerCase() === profName.toLowerCase())) {
           list.push({
             name: profName,
-            display_name:
-              asNonEmptyString(parsed.display_name) ||
-              asNonEmptyString(parsed.displayName) ||
-              profName,
+            display_name: asNonEmptyString(parsed.display_name) || profName,
             source: "store",
             agent,
           });

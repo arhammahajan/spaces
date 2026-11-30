@@ -104,9 +104,9 @@ describe("CodexPlugin buildInteractiveLaunch", () => {
       path.join(spacesDir, "profiles", "codex", "work", "profile.json"),
       JSON.stringify({
         agent: "codex",
-        displayName: "Work Codex",
-        binaryPath: "/opt/bin/codex-work",
-        prependArgs: ["--profile-arg"],
+        display_name: "Work Codex",
+        binary_path: "/opt/bin/codex-work",
+        prepend_args: ["--profile-arg"],
         env: { EXTRA_CODEX: "1", HOME: "/should-be-ignored" },
         router: true,
       }),
@@ -116,7 +116,7 @@ describe("CodexPlugin buildInteractiveLaunch", () => {
       path.join(spacesDir, "profiles", "codex", "direct", "profile.json"),
       JSON.stringify({
         agent: "codex",
-        displayName: "Direct",
+        display_name: "Direct",
         router: false,
       }),
     );
@@ -513,7 +513,7 @@ describe("CodexPlugin rollout JSONL store (listConversations, resolveVendorSessi
     // Profiled isolated store
     writeFile(
       path.join(spacesDir, "profiles", "codex", "work", "profile.json"),
-      JSON.stringify({ agent: "codex", displayName: "Work" }),
+      JSON.stringify({ agent: "codex", display_name: "Work" }),
     );
     const profRollout = path.join(
       spacesDir,

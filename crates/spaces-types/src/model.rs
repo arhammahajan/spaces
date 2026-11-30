@@ -476,7 +476,7 @@ pub struct HookDetailSnapshot {
 #[ts(export)]
 pub struct HarnessProfile {
     pub name: String,
-    #[serde(default, alias = "displayName")]
+    #[serde(default)]
     pub display_name: String,
     #[serde(default)]
     pub source: String,
@@ -491,9 +491,9 @@ pub struct HarnessEntry {
     pub name: String,
     #[serde(default)]
     pub binary: String,
-    #[serde(default, alias = "binaryState")]
+    #[serde(default)]
     pub binary_state: String,
-    #[serde(default, alias = "note")]
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub profiles: Vec<HarnessProfile>,

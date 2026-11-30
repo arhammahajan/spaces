@@ -573,7 +573,7 @@ describe("LimitsCollector", () => {
     });
     writeFileSync(
       path.join(spacesDir, "profiles", "prov-a", "work", "profile.json"),
-      JSON.stringify({ displayName: "Work A", enabled: true }),
+      JSON.stringify({ display_name: "Work A", enabled: true }),
     );
     // 2. spacesDir profile "api-only" for prov-a (enabled, returns unsupported)
     mkdirSync(path.join(spacesDir, "profiles", "prov-a", "api-only", "home"), {

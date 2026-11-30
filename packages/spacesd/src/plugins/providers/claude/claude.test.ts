@@ -121,39 +121,39 @@ describe("profiles & router config helpers", () => {
       path.join(home, ".harness", "profiles", "claude", "legacy-dir", "profile.json"),
       JSON.stringify({
         agent: "claude",
-        displayName: "Legacy Dir Profile",
+        display_name: "Legacy Dir Profile",
       }),
     );
 
     expect(loadProfileConfig("claude", "legacy", { homeDir: home, spacesDir })).toBeNull();
     expect(loadProfileConfig("claude", "legacy-dir", { homeDir: home, spacesDir })).toBeNull();
 
-    // camelCase profile under ~/.spaces/profiles/<agent>/<name>/profile.json
+    // snake_case profile with tilde expansion under ~/.spaces/profiles/<agent>/<name>/profile.json
     writeFile(
-      path.join(spacesDir, "profiles", "claude", "camel", "profile.json"),
+      path.join(spacesDir, "profiles", "claude", "tilde", "profile.json"),
       JSON.stringify({
         agent: "claude",
-        displayName: "Camel Work",
-        binaryPath: "~/bin/claude-camel",
-        prependArgs: ["--model", "sonnet"],
+        display_name: "Tilde Work",
+        binary_path: "~/bin/claude-tilde",
+        prepend_args: ["--model", "sonnet"],
         router: false,
-        env: { FROM_CAMEL: "1" },
+        env: { FROM_TILDE: "1" },
       }),
     );
 
-    expect(loadProfileConfig("claude", "camel", { homeDir: home, spacesDir })).toEqual({
+    expect(loadProfileConfig("claude", "tilde", { homeDir: home, spacesDir })).toEqual({
       agent: "claude",
-      name: "camel",
-      displayName: "Camel Work",
+      name: "tilde",
+      displayName: "Tilde Work",
       enabled: true,
-      binaryPath: path.join(home, "bin", "claude-camel"),
-      shadowHomePath: path.join(spacesDir, "profiles", "claude", "camel", "home"),
-      env: { FROM_CAMEL: "1" },
+      binaryPath: path.join(home, "bin", "claude-tilde"),
+      shadowHomePath: path.join(spacesDir, "profiles", "claude", "tilde", "home"),
+      env: { FROM_TILDE: "1" },
       prependArgs: ["--model", "sonnet"],
       router: false,
     });
 
-    // snake_case profile under ~/.spaces/profiles/<agent>/<name>/profile.json
+    // snake_case profile with $HOME expansion under ~/.spaces/profiles/<agent>/<name>/profile.json
     writeFile(
       path.join(spacesDir, "profiles", "claude", "work", "profile.json"),
       JSON.stringify({
@@ -184,13 +184,13 @@ describe("profiles & router config helpers", () => {
       router: true,
     });
 
-    // Profiles pointing homePath or shadowHomePath into ~/dev/dots never leak runtime data into dots.
+    // Profiles pointing home_path or shadow_home_path into ~/dev/dots never leak runtime data into dots.
     writeFile(
       path.join(spacesDir, "profiles", "kimi", "default", "profile.json"),
       JSON.stringify({
         agent: "kimi",
-        homePath: path.join(home, "dev", "dots", "kimi-code"),
-        shadowHomePath: path.join(home, "dev", "dots", "kimi-code", "shadow"),
+        home_path: path.join(home, "dev", "dots", "kimi-code"),
+        shadow_home_path: path.join(home, "dev", "dots", "kimi-code", "shadow"),
       }),
     );
     const kimiDefault = loadProfileConfig("kimi", "default", { homeDir: home, spacesDir });
@@ -201,8 +201,8 @@ describe("profiles & router config helpers", () => {
       path.join(spacesDir, "profiles", "codex", "isolated", "profile.json"),
       JSON.stringify({
         agent: "codex",
-        homePath: path.join(home, "dev", "dots", "codex"),
-        shadowHomePath: path.join(home, "dev", "dots", "codex", "home"),
+        home_path: path.join(home, "dev", "dots", "codex"),
+        shadow_home_path: path.join(home, "dev", "dots", "codex", "home"),
       }),
     );
     const codexIsolated = loadProfileConfig("codex", "isolated", { homeDir: home, spacesDir });
@@ -229,9 +229,9 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
       path.join(spacesDir, "profiles", "claude", "work", "profile.json"),
       JSON.stringify({
         agent: "claude",
-        displayName: "Work",
-        binaryPath: "/opt/bin/claude-work",
-        prependArgs: ["--verbose"],
+        display_name: "Work",
+        binary_path: "/opt/bin/claude-work",
+        prepend_args: ["--verbose"],
         env: { EXTRA_VAR: "abc" },
         router: true,
       }),
@@ -241,7 +241,7 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
       path.join(spacesDir, "profiles", "claude", "direct", "profile.json"),
       JSON.stringify({
         agent: "claude",
-        displayName: "Direct Auth",
+        display_name: "Direct Auth",
         router: false,
       }),
     );
@@ -826,7 +826,7 @@ describe("ClaudePlugin resolveVendorSession & HarnessPluginRegistry integration"
     // Profile "work" isolated store
     writeFile(
       path.join(spacesDir, "profiles", "claude", "work", "profile.json"),
-      JSON.stringify({ agent: "claude", displayName: "Work" }),
+      JSON.stringify({ agent: "claude", display_name: "Work" }),
     );
     const profSession = path.join(
       spacesDir,

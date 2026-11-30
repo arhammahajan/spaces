@@ -276,19 +276,19 @@ function normalizeProfileObject(
 ): HarnessProfileConfig {
   const resolvedAgent = nonEmptyString(raw.agent)?.toLowerCase() ?? agent;
   const resolvedName = nonEmptyString(raw.name) ?? name;
-  const displayName = nonEmptyString(raw.displayName) ?? nonEmptyString(raw.display_name);
+  const displayName = nonEmptyString(raw.display_name);
   const enabled = typeof raw.enabled === "boolean" ? raw.enabled : true;
 
-  const rawBinary = nonEmptyString(raw.binaryPath) ?? nonEmptyString(raw.binary_path);
+  const rawBinary = nonEmptyString(raw.binary_path);
   const binaryPath = rawBinary ? expandHomePath(rawBinary, realHome) : undefined;
 
-  const rawHome = nonEmptyString(raw.homePath) ?? nonEmptyString(raw.home_path);
+  const rawHome = nonEmptyString(raw.home_path);
   let homePath = rawHome ? expandHomePath(rawHome, realHome) : undefined;
   if (homePath && isDotfilesPath(homePath, realHome)) {
     homePath = undefined;
   }
 
-  const rawShadow = nonEmptyString(raw.shadowHomePath) ?? nonEmptyString(raw.shadow_home_path);
+  const rawShadow = nonEmptyString(raw.shadow_home_path);
   let shadowHomePath = rawShadow ? expandHomePath(rawShadow, realHome) : undefined;
   if (shadowHomePath && isDotfilesPath(shadowHomePath, realHome)) {
     shadowHomePath = undefined;
@@ -304,7 +304,7 @@ function normalizeProfileObject(
   }
 
   const env = normalizeStringMap(raw.env);
-  const prependArgs = normalizeStringArray(raw.prependArgs ?? raw.prepend_args);
+  const prependArgs = normalizeStringArray(raw.prepend_args);
   const router = typeof raw.router === "boolean" ? raw.router : true;
   const overlay = typeof raw.overlay === "boolean" ? raw.overlay : undefined;
 
@@ -363,10 +363,8 @@ function parseQualifiedProfileRef(
 
 /**
  * Loads a profile configuration for `(agent, profileName)` from
- * `<spacesDir>/profiles/<agent>/<profileName>/profile.json`.
- *
- * Normalizes both `snake_case` and legacy `camelCase` fields and resolves the
- * default `shadowHomePath` under `<spacesDir>`.
+ * `<spacesDir>/profiles/<agent>/<profileName>/profile.json` using canonical
+ * `snake_case` fields, and resolves the default `shadowHomePath` under `<spacesDir>`.
  */
 export function loadProfileConfig(
   agent: string,
