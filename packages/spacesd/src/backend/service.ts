@@ -411,6 +411,21 @@ export class BackendService {
   }
 
   /**
+   * Invalidates cached session-store conversation titles so the next `loadSpaces()`
+   * immediately picks up harness-generated titles (e.g. after a turn finishes).
+   */
+  invalidateTitleCache(paneId?: string): void {
+    if (paneId) {
+      this.cachedTitles.delete(paneId);
+      this.cachedTitleQueries.delete(paneId);
+    } else {
+      this.cachedTitles.clear();
+      this.cachedTitleQueries.clear();
+    }
+    this.lastTitlesAtMs = 0;
+  }
+
+  /**
    * Lists persisted space snapshots whose sessions are not currently running.
    */
   async loadExited(): Promise<ExitedSpace[]> {
@@ -926,6 +941,7 @@ export class BackendService {
           : null;
 
     this.arbitrator.apply(spaces, hookSnap, effectiveReadings, nowMs);
+    this.stripPluginAliasTitles(spaces);
 
     if (this.gitCollector) {
       this.gitCollector.attachCached(spaces);
@@ -943,6 +959,31 @@ export class BackendService {
     }
 
     return spaces;
+  }
+
+  private stripPluginAliasTitles(spaces: Space[]): void {
+    if (!this.plugins) {
+      return;
+    }
+    for (const sp of spaces) {
+      for (const pane of sp.panes) {
+        const rawTitle = pane.title.trim();
+        if (!rawTitle || !pane.app.trim()) {
+          continue;
+        }
+        const plugin = this.plugins.get(pane.app);
+        if (!plugin) {
+          continue;
+        }
+        const lowerTitle = rawTitle.toLowerCase();
+        if (
+          plugin.spec.aliases.some((alias) => alias.trim().toLowerCase() === lowerTitle) ||
+          plugin.spec.binary.trim().toLowerCase() === lowerTitle
+        ) {
+          pane.title = "";
+        }
+      }
+    }
   }
 
   private scheduleGitRefresh(spaces: readonly Space[]): void {
@@ -1058,16 +1099,29 @@ export class BackendService {
         }
         const canonAgent = this.registry.canonicalOrNormalized(pane.app);
         const plugin = canonAgent ? this.plugins?.get(canonAgent) : undefined;
+        const activeThread = this.resolveActivePaneThread?.(pane.id) ?? null;
         let sid = pane.resume_session.trim();
         const hookSid = (pane.hook?.session_id ?? "").trim();
         if (hookSid) {
           sid = hookSid;
-        } else if (pane.pid > 0 && this.resumePolicy?.discoverLiveSessionId) {
+        } else if (this.resumePolicy?.discoverLiveSessionId) {
           // Prefer the live open conversation FD over @spaces_resume_session.
-          const liveSid = this.resumePolicy.discoverLiveSessionId(pane.app, pane.pid).trim();
-          if (liveSid) {
-            sid = liveSid;
-            pane.resume_session = liveSid;
+          // Managed PTY panes run the agent under `activeThread.ptyPid` inside the PTY host,
+          // whereas unmanaged panes run it directly under `pane.pid`.
+          const candidatePids: number[] = [];
+          if (activeThread && activeThread.ptyPid > 0) {
+            candidatePids.push(activeThread.ptyPid);
+          }
+          if (pane.pid > 0 && !candidatePids.includes(pane.pid)) {
+            candidatePids.push(pane.pid);
+          }
+          for (const candidatePid of candidatePids) {
+            const liveSid = this.resumePolicy.discoverLiveSessionId(pane.app, candidatePid).trim();
+            if (liveSid) {
+              sid = liveSid;
+              pane.resume_session = liveSid;
+              break;
+            }
           }
         }
 
@@ -1129,7 +1183,6 @@ export class BackendService {
         } else {
           // For CWD-only fallback, ignore conversations older than when this
           // pane's agent session started (5s grace for clock/write skew).
-          const activeThread = this.resolveActivePaneThread?.(pane.id) ?? null;
           let startedAtMs = activeThread?.createdAtMs ?? 0;
           if (startedAtMs <= 0 && pane.hook?.turn_started_ms && pane.hook.turn_started_ms > 0) {
             startedAtMs = pane.hook.turn_started_ms;
@@ -1428,12 +1481,24 @@ export class BackendService {
               const pane = targets[idx]!;
               try {
                 const viewport = await this.driver.capturePane(pane.id, DEFAULT_CAPTURE_LINES);
+                const plugin = this.plugins?.get(pane.app) ?? null;
+                const pluginHooks = plugin
+                  ? {
+                      ...(plugin.extractViewportTitle
+                        ? { extractViewportTitle: (v: string) => plugin.extractViewportTitle!(v) }
+                        : {}),
+                      ...(plugin.isFreshIdleViewport
+                        ? { isFreshIdleViewport: (v: string) => plugin.isFreshIdleViewport!(v) }
+                        : {}),
+                    }
+                  : undefined;
                 const reading = detectScreenReading(
                   pane.app,
                   viewport,
                   pane.title,
                   this.registry,
                   this.screenEngine,
+                  pluginHooks,
                 );
                 readings.set(pane.id, reading);
               } catch {
@@ -1503,6 +1568,13 @@ export class BackendService {
             pane.base_age_ms >= SCREEN_WORKING_HEARTBEAT_MS)
         ) {
           await writeScreenState(pane.id, "working");
+        } else if (
+          pane.status === "idle" &&
+          reading.fresh_idle &&
+          pane.base_status !== "idle" &&
+          pane.source.trim().toLowerCase() === "screen"
+        ) {
+          await writeScreenState(pane.id, "idle");
         }
       }
     }

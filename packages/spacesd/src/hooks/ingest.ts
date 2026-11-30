@@ -191,6 +191,7 @@ export interface NormalizedHookEvent {
   kind: string | null;
   text: string;
   title: string | null;
+  titleIsPromptFallback?: boolean;
   prompt: string | null;
   reply: string | null;
   model: string | null;
@@ -852,8 +853,10 @@ export function normalizeHookEvent(
   }
 
   let title = conversationTitle(payloadObj);
+  let titleIsPromptFallback = false;
   if (!title && (canonEvent === "prompt" || canonEvent === "pre_invocation") && prompt) {
     title = fieldStr(prompt, MAX_TEXT, false);
+    titleIsPromptFallback = Boolean(title);
   }
 
   const model = fieldStr(firstStr(payloadObj, "model", "model_name", "modelName"), MAX_MODEL, false);
@@ -901,6 +904,7 @@ export function normalizeHookEvent(
     kind,
     text: finalText,
     title,
+    ...(titleIsPromptFallback ? { titleIsPromptFallback: true } : {}),
     prompt: fieldStr(prompt, MAX_FIELD, false),
     reply: fieldStr(reply, MAX_FIELD, true),
     model,
@@ -1359,7 +1363,7 @@ export class HookIngestor {
 
     const incomingSessionId = (params.session_id ?? "").trim() || normalized.sessionId;
     const isSessionReset =
-      ev === "session_start" &&
+      (ev === "session_start" || ev === "pre_invocation" || ev === "prompt") &&
       Boolean(existing?.session_id) &&
       Boolean(incomingSessionId) &&
       existing!.session_id !== incomingSessionId;
@@ -1410,10 +1414,13 @@ export class HookIngestor {
 
     const prompt = normalized.prompt ?? (isSessionReset ? null : (existing?.prompt ?? null));
     const promptTitle = prompt ? oneLine(prompt, MAX_TEXT, false) : "";
+    const existingTitle = isSessionReset ? "" : (existing?.title ?? "");
+    const explicitIncomingTitle = normalized.titleIsPromptFallback ? "" : (normalized.title ?? "");
     const title =
       (params.title ?? "").trim() ||
-      normalized.title ||
-      (isSessionReset ? "" : (existing?.title ?? "")) ||
+      explicitIncomingTitle ||
+      existingTitle ||
+      (normalized.title ?? "") ||
       promptTitle;
     const profile =
       (params.profile ?? "").trim() || normalized.profile || existing?.profile || null;

@@ -1124,6 +1124,25 @@ describe("detection/arbitrate", () => {
       t0 + HOOK_WORKING_STALE_MS + 60_000,
     );
     expect(got4.panes[0].status).toBe("working");
+
+    // Case 5: Brand-new Antigravity session landing on fresh_idle welcome screen after
+    // a transient startup spinner stays idle instead of synthesizing a bogus "done".
+    const arb5 = new Arbitrator();
+    const startupWorking: Record<string, ScreenReading> = {
+      "%1": { app: "antigravity", state: "working", visible_working: true },
+    };
+    const sp5a = arbSpace("dots", "antigravity", "idle", false);
+    const got5a = applyOne(arb5, sp5a, null, startupWorking, t0);
+    expect(got5a.panes[0].status).toBe("working");
+
+    const freshWelcomeIdle: Record<string, ScreenReading> = {
+      "%1": { app: "antigravity", state: "idle", visible_idle: true, fresh_idle: true },
+    };
+    const sp5b = arbSpace("dots", "antigravity", "working", false);
+    sp5b.panes[0].source = "screen";
+    const got5b = applyOne(arb5, sp5b, null, freshWelcomeIdle, t0 + 1_500);
+    expect(got5b.panes[0].status).toBe("idle");
+    expect(arb5.takeNewlyDone()).toEqual([]);
   });
 
   test("22. TestHookUsageHelpers", () => {

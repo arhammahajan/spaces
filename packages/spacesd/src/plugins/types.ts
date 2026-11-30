@@ -356,6 +356,15 @@ export interface HarnessPlugin {
   /** Live MCP server/thread discovery from the shared OS process snapshot. */
   collectLiveMcp?(snapshot: ProcessSnapshotLike): LiveMCPServer[];
 
+  /** Optional provider-specific viewport title extractor (overrides generic prompt extraction). */
+  extractViewportTitle?(viewport: string): string;
+  /**
+   * Optional predicate reporting whether a visibly-idle viewport represents a
+   * brand-new or cleared welcome screen with no submitted prompt yet, preventing
+   * startup spinners from synthesizing a false `done` transition.
+   */
+  isFreshIdleViewport?(viewport: string): boolean;
+
   buildInteractiveLaunch(req: InteractiveLaunchRequest): InteractiveLaunchSpec;
   startHeadless(req: HeadlessStartRequest): HeadlessSession;
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null>;

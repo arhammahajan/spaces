@@ -439,10 +439,7 @@ export function extractTitle(app: string, viewport: string): string {
   const extractor =
     CUSTOM_TITLE_EXTRACTORS[canonical] ?? CUSTOM_TITLE_EXTRACTORS[normalizeApp(app)];
   if (extractor) {
-    const t = extractor(viewport);
-    if (t !== "") {
-      return t;
-    }
+    return extractor(viewport);
   }
   return extractGenericTitle(viewport);
 }

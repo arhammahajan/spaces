@@ -5,6 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { VendorSessionLookup } from "../../resurrect/capture";
+import { isHorizontalRule } from "../../detection/regions";
+import {
+  bottomNonEmptyLines,
+  cleanViewportTitle,
+  splitLines,
+} from "../../detection/titles";
 import {
   isSafeRegularFile,
   resolveProfileHome,
@@ -496,6 +502,142 @@ function parseAntigravityLogLine(line: string): ParsedLogMessage | null {
   };
 }
 
+const ANTIGRAVITY_NON_PROMPT_SCREEN_MARKERS = [
+  "choose your color scheme:",
+  "terms of service & data use",
+  "do you trust the contents of this project?",
+  "welcome to the antigravity cli.",
+] as const;
+
+const ANTIGRAVITY_MENU_FOOTER_MARKERS = [
+  "↑/↓ navigate",
+  "↑↓ navigate",
+  "tab amend",
+  "esc skip",
+] as const;
+
+function isInsideAntigravityComposerBox(lines: readonly string[], idx: number): boolean {
+  if (idx <= 0 || !isHorizontalRule(lines[idx - 1]!)) {
+    return false;
+  }
+  for (let j = idx + 1; j < lines.length && j <= idx + 6; j += 1) {
+    const trimmed = lines[j]!.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.includes("esc to cancel") && trimmed.startsWith("─")) {
+      return true;
+    }
+    if (isHorizontalRule(lines[j]!)) {
+      if (j === idx + 1) {
+        return true;
+      }
+      for (let k = j + 1; k < lines.length && k <= j + 2; k += 1) {
+        const nextTrim = lines[k]!.trim();
+        if (nextTrim === "") {
+          continue;
+        }
+        const nextLower = nextTrim.toLowerCase();
+        return nextLower.includes("? for shortcuts") || nextLower.includes("esc to cancel");
+      }
+      return false;
+    }
+    if (
+      trimmed === "" ||
+      trimmed.startsWith("●") ||
+      trimmed.startsWith("▸") ||
+      trimmed.startsWith("◆") ||
+      trimmed.startsWith("•") ||
+      trimmed.startsWith("⎿") ||
+      trimmed.startsWith(">") ||
+      /^[\u2801-\u28FF]/.test(trimmed)
+    ) {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Parses Antigravity CLI viewports (`> <prompt>` with up to 3 indented
+ * continuation lines), ignoring onboarding/trust/selection menus and composer drafts.
+ */
+export function extractAntigravityViewportTitle(viewport: string): string {
+  const lowerViewport = viewport.toLowerCase();
+  for (const marker of ANTIGRAVITY_NON_PROMPT_SCREEN_MARKERS) {
+    if (lowerViewport.includes(marker)) {
+      return "";
+    }
+  }
+
+  const lines = splitLines(viewport);
+  const bottomLower = bottomNonEmptyLines(viewport, 3).toLowerCase();
+  const hasMenuFooter = ANTIGRAVITY_MENU_FOOTER_MARKERS.some((m) =>
+    bottomLower.includes(m),
+  );
+
+  let found = "";
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith(">")) {
+      continue;
+    }
+    if (isInsideAntigravityComposerBox(lines, i)) {
+      continue;
+    }
+    const rest = line.slice(1).trim();
+    if (
+      rest === "" ||
+      rest.startsWith("Auto mode:") ||
+      rest.includes(" Default ") ||
+      rest.startsWith("[x]") ||
+      rest.startsWith("[ ]") ||
+      rest.startsWith("[✓]")
+    ) {
+      continue;
+    }
+    if (hasMenuFooter && i >= Math.max(0, lines.length - 12)) {
+      continue;
+    }
+    const parts = [rest];
+    for (let j = i + 1; j < lines.length && j <= i + 3; j += 1) {
+      const nextRaw = lines[j]!;
+      const nextTrim = nextRaw.trim();
+      if (
+        nextTrim === "" ||
+        isHorizontalRule(nextTrim) ||
+        nextTrim.startsWith("●") ||
+        nextTrim.startsWith("▸") ||
+        nextTrim.startsWith("◆") ||
+        nextTrim.startsWith("•") ||
+        nextTrim.startsWith("⎿") ||
+        nextTrim.startsWith(">")
+      ) {
+        break;
+      }
+      if (nextRaw.startsWith("  ")) {
+        parts.push(nextTrim);
+      } else {
+        break;
+      }
+    }
+    const cleaned = cleanViewportTitle(parts.join(" "));
+    if (cleaned !== "") {
+      found = cleaned;
+    }
+  }
+  return found;
+}
+
+/**
+ * Reports whether `viewport` is a fresh/cleared Antigravity CLI welcome screen
+ * with no submitted user prompt yet.
+ */
+export function isAntigravityFreshIdleViewport(viewport: string): boolean {
+  return (
+    viewport.toLowerCase().includes("antigravity cli") &&
+    extractAntigravityViewportTitle(viewport) === ""
+  );
+}
+
 /**
  * Unified `HarnessPlugin` implementation for Google Antigravity CLI (`antigravity` / `agy`).
  */
@@ -514,6 +656,14 @@ export class AntigravityPlugin implements HarnessPlugin {
 
   resumeArgs(sessionId: string): string[] {
     return buildStandardResumeArgs(this.spec, sessionId);
+  }
+
+  extractViewportTitle(viewport: string): string {
+    return extractAntigravityViewportTitle(viewport);
+  }
+
+  isFreshIdleViewport(viewport: string): boolean {
+    return isAntigravityFreshIdleViewport(viewport);
   }
 
   /**
@@ -602,6 +752,7 @@ export class AntigravityPlugin implements HarnessPlugin {
         nonEmptyString(row.title) ||
         nonEmptyString(row.summary) ||
         undefined;
+      const preview = nonEmptyString(row.preview) || undefined;
       const cwd =
         parseWorkspaceUrisCwd(row.workspace_uris) ||
         nonEmptyString(row.cwd) ||
@@ -629,6 +780,7 @@ export class AntigravityPlugin implements HarnessPlugin {
         ...(opts.profile ? { profile: opts.profile } : {}),
         ...(cwd ? { cwd } : {}),
         ...(title ? { title } : {}),
+        ...(preview ? { firstMessage: preview } : {}),
         ...(model ? { model } : {}),
         sourcePath: dbPath,
         resumeTarget: id,

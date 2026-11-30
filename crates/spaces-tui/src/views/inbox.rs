@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1228,7 +1229,44 @@ fn is_path_or_cwd_basename(s: &str, cwd: &str) -> bool {
     !base.is_empty() && s.eq_ignore_ascii_case(base)
 }
 
-fn clean_pane_osc_title(raw: &str, app: &str, cmd: &str, cwd: &str) -> String {
+fn local_hostnames() -> &'static [String] {
+    static HOSTNAMES: OnceLock<Vec<String>> = OnceLock::new();
+    HOSTNAMES.get_or_init(|| {
+        let mut names = Vec::new();
+        let mut push = |raw: &str| {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !names.contains(&trimmed) {
+                names.push(trimmed.clone());
+            }
+            if let Some((short, _)) = trimmed.split_once('.')
+                && !short.is_empty()
+                && !names.iter().any(|existing| existing == short)
+            {
+                names.push(short.to_owned());
+            }
+        };
+        if let Ok(env_host) = std::env::var("HOSTNAME") {
+            push(&env_host);
+        }
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                push(&contents);
+            }
+        }
+        names
+    })
+}
+
+fn clean_pane_osc_title_with_hostnames(
+    raw: &str,
+    app: &str,
+    cmd: &str,
+    cwd: &str,
+    hostnames: &[String],
+) -> String {
     let mut t = strip_title_decorations(raw);
     if t.is_empty() {
         return String::new();
@@ -1250,7 +1288,11 @@ fn clean_pane_osc_title(raw: &str, app: &str, cmd: &str, cwd: &str) -> String {
             && (lower == format!("{app_lower} cli")
                 || lower == format!("{app_lower} code")
                 || lower == format!("{app_lower} agent")))
-        || matches!(lower.as_str(), "zsh" | "bash" | "fish" | "sh" | "dash")
+        || matches!(
+            lower.as_str(),
+            "zsh" | "bash" | "fish" | "sh" | "dash" | "spaces" | "tmux-spaces" | "harness"
+        )
+        || hostnames.iter().any(|h| h == &lower)
         || is_path_or_cwd_basename(&t, cwd)
     {
         return String::new();
@@ -1268,6 +1310,10 @@ fn clean_pane_osc_title(raw: &str, app: &str, cmd: &str, cwd: &str) -> String {
         return String::new();
     }
     t
+}
+
+fn clean_pane_osc_title(raw: &str, app: &str, cmd: &str, cwd: &str) -> String {
+    clean_pane_osc_title_with_hostnames(raw, app, cmd, cwd, local_hostnames())
 }
 
 pub fn pane_display_title(p: &Pane) -> String {
@@ -2258,5 +2304,50 @@ mod tests {
             ..Pane::default()
         };
         assert_eq!(pane_display_title(&p6), "kilo");
+
+        // Bare local hostname (tmux's default pane_title when a harness doesn't emit OSC titles)
+        // and wrapper names must be ignored so title falls back to harness name.
+        assert_eq!(
+            clean_pane_osc_title_with_hostnames(
+                "fedora",
+                "antigravity",
+                "spaces",
+                "/home/arhammahajan/dev/spaces",
+                &["fedora".to_owned()],
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_pane_osc_title_with_hostnames(
+                "spaces",
+                "antigravity",
+                "zsh",
+                "/home/arhammahajan/dev/spaces",
+                &["fedora".to_owned()],
+            ),
+            ""
+        );
+
+        // Title progression: harness name -> entered prompt -> assigned title.
+        let p_fresh = Pane {
+            app: "antigravity".into(),
+            title: "".into(),
+            window_name: "antigravity".into(),
+            cwd: "/home/arhammahajan/dev/spaces".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p_fresh), "antigravity");
+
+        let p_prompt = Pane {
+            screen_title: "fix inbox antigravity bugs".into(),
+            ..p_fresh.clone()
+        };
+        assert_eq!(pane_display_title(&p_prompt), "fix inbox antigravity bugs");
+
+        let p_assigned = Pane {
+            conversation_title: "Inbox Antigravity Fixes".into(),
+            ..p_prompt
+        };
+        assert_eq!(pane_display_title(&p_assigned), "Inbox Antigravity Fixes");
     }
 }

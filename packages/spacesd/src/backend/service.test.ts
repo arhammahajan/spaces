@@ -776,4 +776,147 @@ describe("BackendService", () => {
     const s3 = await service.loadSpaces();
     expect(s3[0]!.panes[0]!.conversation_title).toBe("Inbox title fallback fix");
   });
+
+  test("brand-new Antigravity session stays idle after startup spinner and progresses harness -> prompt -> assigned title via activeThread.ptyPid", async () => {
+    const us = "\x1f";
+    let paneState = "";
+    let paneSource = "";
+    let paneTs = "0";
+    let viewport = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " ⣻  Signing in...",
+    ].join("\n");
+    let nowMs = 1_700_000_200_000;
+
+    const makePaneRow = () =>
+      [
+        "0", "@2", "1", "antigravity", "%4", "fedora", "spaces", "/home/arhammahajan/dev/spaces", "9001",
+        "1", "1", "0", "0", "0", "0",
+        paneState, "antigravity", "", "", paneTs,
+        "0", "", "saucerf166", paneSource, "", "120", "40", "0", "0", "spaces", "0", "",
+      ].join(us);
+
+    const runner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") {
+        return {
+          stdout: `$0${us}0${us}1${us}1700000000${us}1${us}${us}${us}${us}0\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "list-windows") {
+        return {
+          stdout: `0${us}@2${us}1${us}antigravity${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "list-panes") {
+        return { stdout: `${makePaneRow()}\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "display-message") {
+        return { stdout: `0${us}%4\n`, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "capture-pane") {
+        return { stdout: viewport, stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "set-option") {
+        const optIdx = args.indexOf("@spaces_state");
+        if (optIdx >= 0) paneState = args[optIdx + 1] ?? "";
+        const srcIdx = args.indexOf("@spaces_source");
+        if (srcIdx >= 0) paneSource = args[srcIdx + 1] ?? "";
+        const tsIdx = args.indexOf("@spaces_ts");
+        if (tsIdx >= 0) paneTs = args[tsIdx + 1] ?? "0";
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    let discoveredSid = "";
+    const discoveredPids: number[] = [];
+    let storeTitle = "";
+
+    const service = new BackendService(driver, store, {
+      plugins: createDefaultPluginRegistry(),
+      screenCaptureIntervalMs: 0,
+      procIsLive: () => true,
+      detectDescendantAgent: () => "",
+      detectDescendantProfile: () => "",
+      inspectPaneProcess: () => ({ foregroundCmd: "spaces", childProcessCount: 0 }),
+      resolveActivePaneThread: (paneId) =>
+        paneId === "%4"
+          ? {
+              threadId: "thr-agy-1",
+              agent: "antigravity",
+              profile: "saucerf166",
+              ptyId: "pty-agy-1",
+              ptyPid: 42424,
+              attached: true,
+              createdAtMs: nowMs - 1_000,
+            }
+          : null,
+      resumePolicy: {
+        discoverLiveSessionId: (_agent, pid) => {
+          discoveredPids.push(pid);
+          return pid === 42424 ? discoveredSid : "";
+        },
+      },
+      resolveTitles: async (queries) => {
+        const out: Record<string, string> = {};
+        for (const q of queries) {
+          if (q.session_id === "agy-conv-1" && storeTitle) {
+            out[q.key] = storeTitle;
+          }
+        }
+        return out;
+      },
+      now: () => nowMs,
+    });
+
+    // 1. Startup sign-in spinner must NOT enter working or synthesize done.
+    const sStartup = await service.loadSpaces();
+    expect(sStartup[0]!.panes[0]!.status).toBe("idle");
+
+    // 2. Idle welcome screen stays idle with empty conversation_title & screen_title.
+    nowMs += 1_500;
+    viewport = [
+      "      ▄▀▀▄        Antigravity CLI 1.5.20",
+      "     ▀▀▀▀▀▀       Gemini 4 Neon (Medium)",
+      "────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────",
+      "? for shortcuts                                    auto · Gemini 4 Neon · medium",
+    ].join("\n");
+    const sIdle = await service.loadSpaces();
+    expect(sIdle[0]!.panes[0]!.status).toBe("idle");
+    expect(sIdle[0]!.panes[0]!.conversation_title).toBe("");
+    expect(sIdle[0]!.panes[0]!.screen_title).toBe("");
+    expect(store.listOutcomes(nowMs)).toHaveLength(0);
+
+    // 3. Turn starts with user prompt -> working, prompt becomes title, ptyPid discovers live session_id.
+    nowMs += 2_000;
+    discoveredSid = "agy-conv-1";
+    viewport = [
+      "────────────────────────────────────────",
+      "> fix the inbox antigravity title",
+      "",
+      "⠋ Thinking...",
+      "────────────────────────────────────────",
+      ">",
+      "──────────────── esc to cancel ────────────────",
+    ].join("\n");
+    const sWorking = await service.loadSpaces();
+    expect(sWorking[0]!.panes[0]!.status).toBe("working");
+    expect(sWorking[0]!.panes[0]!.screen_title).toBe("fix the inbox antigravity title");
+    expect(sWorking[0]!.panes[0]!.resume_session).toBe("agy-conv-1");
+    expect(discoveredPids).toContain(42424);
+
+    // 4. Harness assigns a conversation title -> supersedes prompt fallback.
+    nowMs += 2_000;
+    storeTitle = "Inbox Antigravity Title Fix";
+    service.invalidateTitleCache("%4");
+    const sAssigned = await service.loadSpaces();
+    expect(sAssigned[0]!.panes[0]!.conversation_title).toBe("Inbox Antigravity Title Fix");
+  });
 });

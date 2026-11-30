@@ -2495,6 +2495,9 @@ export class SpacesDaemon {
       this.backend.resetPaneState(paneRef);
     } else {
       this.backend.invalidateScreenCache(paneRef);
+      if (record.event === "stop" || record.event === "response") {
+        this.backend.invalidateTitleCache(paneRef);
+      }
     }
 
     await this.enqueuePaneOptionUpdate(paneRef, async () => {

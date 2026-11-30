@@ -37,6 +37,8 @@ export interface ScreenReading {
   visible_working?: boolean;
   skip_state_update?: boolean;
   osc_authority?: boolean;
+  /** True when the viewport is a freshly launched empty welcome screen with no submitted prompt. */
+  fresh_idle?: boolean;
   title?: string;
 }
 
@@ -755,11 +757,14 @@ export class Arbitrator {
         if (
           hook !== null &&
           (hook.event === "session_start" || hook.event === "session_end") &&
-          (doneAt === undefined || hook.ts_ms >= doneAt)
+          (doneAt === undefined || hook.ts_ms >= doneAt || this.newlyDone.length > prevNewlyDoneLen)
         ) {
           this.done.delete(pane.id);
           this.prev.delete(pane.id);
-          if (status === "done" && base === "idle") {
+          if (this.newlyDone.length > prevNewlyDoneLen) {
+            this.newlyDone.length = prevNewlyDoneLen;
+          }
+          if (status === "done" && (base === "idle" || (pane.source ?? "").trim().toLowerCase() === "screen")) {
             status = "idle";
           }
         } else if (doneAt !== undefined) {
@@ -897,14 +902,23 @@ export class Arbitrator {
         } else if (!reading.visible_idle && !persistedScreenWorking) {
           return { status: base, clearDone: false };
         }
-        // When an OSC/hook-authority app explicitly reports `idle` (e.g. Codex
-        // finishing startup init via OSC 7501 `state=idle` or `SessionStart`),
-        // respect `idle` instead of synthesizing a fake `done` from a brief
-        // working reading.
+        // When an app explicitly reports `idle` via OSC 7501 or a hook (e.g.
+        // Codex/Antigravity finishing startup init), respect `idle` instead of
+        // synthesizing a fake `done` from a brief startup working reading.
+        if (base === "idle" && (srcLower === "osc7501" || srcLower === "hook")) {
+          return { status: "idle", clearDone: true };
+        }
+        // When a freshly launched session lands on an empty welcome screen with
+        // no user prompt, no turn hook, and no conversation title yet, treat any
+        // prior startup spinner as init rather than a completed turn.
         if (
-          (Boolean(reading.osc_authority) || this.registry.isOscAuthority(pane.app)) &&
-          base === "idle" &&
-          (srcLower === "osc7501" || srcLower === "hook")
+          reading.fresh_idle &&
+          pane.conversation_title.trim() === "" &&
+          pane.resume_session.trim() === "" &&
+          (!pane.hook ||
+            pane.hook.event === "session_start" ||
+            pane.hook.event === "session_end" ||
+            pane.hook.state === "idle")
         ) {
           return { status: "idle", clearDone: true };
         }

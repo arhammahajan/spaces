@@ -662,6 +662,28 @@ describe("Rule evaluation & detection behavior", () => {
     const dw = detect("antigravity", workingViewport, "");
     expect(dw.state).toBe("working");
     expect(dw.visibleWorking).toBe(true);
+
+    // Startup sign-in / loading spinners and idle prompt with a background spinner
+    // must NOT report working (otherwise startup -> welcome synthesizes a false "done").
+    const signingInViewport = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " ⣻  Signing in...",
+    ].join("\n");
+    const ds = detect("antigravity", signingInViewport, "");
+    expect(ds.state).not.toBe("working");
+    expect(ds.visibleWorking).toBe(false);
+
+    const idleWithBgSpinner = [
+      "      ▄▀▀▄        Antigravity CLI 1.5.20",
+      " ⠋ Connecting to MCP server...",
+      "────────────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts                                    auto · Gemini 4 Neon · medium",
+    ].join("\n");
+    const di = detect("antigravity", idleWithBgSpinner, "");
+    expect(di.state).toBe("idle");
+    expect(di.visibleIdle).toBe(true);
   });
 
   test("nine provider manifests blocked, working, and idle matrix", () => {

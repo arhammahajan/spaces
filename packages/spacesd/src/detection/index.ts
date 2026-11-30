@@ -23,6 +23,11 @@ export {
 export * from "./screen";
 export * from "./titles";
 
+export interface ScreenDetectionPluginHooks {
+  extractViewportTitle?: (viewport: string) => string;
+  isFreshIdleViewport?: (viewport: string) => boolean;
+}
+
 /**
  * Evaluates a pane's viewport + OSC title against the bundled Herdr manifest
  * engine and registered title extractors, producing a `ScreenReading` ready
@@ -34,6 +39,7 @@ export function detectScreenReading(
   oscTitle = "",
   registry: DetectionRegistry = defaultDetectionRegistry(),
   engine: ScreenEngine = loadBundledScreenEngine(),
+  pluginHooks?: ScreenDetectionPluginHooks | null,
 ): ScreenReading {
   const spec = registry.resolveRuntime(app);
   const manifestId = spec?.screenManifestId ?? "";
@@ -46,9 +52,17 @@ export function detectScreenReading(
   const title =
     viewport.trim() === ""
       ? ""
-      : customExtractor
-        ? customExtractor(viewport)
-        : extractGenericTitle(viewport);
+      : pluginHooks?.extractViewportTitle
+        ? pluginHooks.extractViewportTitle(viewport)
+        : customExtractor
+          ? customExtractor(viewport)
+          : extractGenericTitle(viewport);
+
+  const freshIdle =
+    detected.state === "idle" &&
+    detected.visibleIdle &&
+    title === "" &&
+    Boolean(pluginHooks?.isFreshIdleViewport?.(viewport));
 
   return {
     app,
@@ -58,6 +72,7 @@ export function detectScreenReading(
     visible_working: detected.visibleWorking,
     skip_state_update: detected.skipStateUpdate,
     osc_authority: spec ? spec.hookPolicy.oscAuthority() : registry.isOscAuthority(app),
+    ...(freshIdle ? { fresh_idle: true } : {}),
     title,
   };
 }

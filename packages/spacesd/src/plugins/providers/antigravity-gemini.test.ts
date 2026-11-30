@@ -113,6 +113,63 @@ describe("AntigravityPlugin", () => {
     ).toThrow(HeadlessUnsupportedError);
   });
 
+  test("extractViewportTitle and isFreshIdleViewport handle welcome, onboarding, composer drafts, and submitted prompts", () => {
+    const plugin = new AntigravityPlugin({ homeDir, spacesDir });
+
+    const welcome = [
+      "      ▄▀▀▄        Antigravity CLI 1.5.20",
+      "     ▀▀▀▀▀▀       Gemini API key",
+      "────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────",
+      "? for shortcuts                     Gemini 4 Neon · medium",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(welcome)).toBe("");
+    expect(plugin.isFreshIdleViewport(welcome)).toBe(true);
+
+    const colorScheme = [
+      "Welcome to Antigravity CLI!",
+      "Choose your color scheme:",
+      "  > terminal",
+      "    dark",
+      "  ↑/↓ Navigate · enter Confirm",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(colorScheme)).toBe("");
+
+    const tos = [
+      "Terms of Service & Data Use",
+      "  > [x] Yes, I agree to help improve Antigravity CLI",
+      "  ↑/↓ Navigate · enter Toggle",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(tos)).toBe("");
+
+    const multilineDraftInComposer = [
+      "      ▄▀▀▄        Antigravity CLI 1.5.20",
+      "────────────────────────────────────────",
+      "> draft line one",
+      "  draft line two",
+      "────────────────────────────────────────",
+      "? for shortcuts                     Gemini 4 Neon · medium",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(multilineDraftInComposer)).toBe("");
+    expect(plugin.isFreshIdleViewport(multilineDraftInComposer)).toBe(true);
+
+    const submitted = [
+      "────────────────────────────────────────",
+      "> fix the inbox antigravity title",
+      "  with clean plugin boundaries",
+      "",
+      "⠋ Thinking...",
+      "────────────────────────────────────────",
+      ">",
+      "──────────────── esc to cancel ────────────────",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(submitted)).toBe(
+      "fix the inbox antigravity title with clean plugin boundaries",
+    );
+    expect(plugin.isFreshIdleViewport(submitted)).toBe(false);
+  });
+
   test("discoverLiveSessionId BFS prefers .db{,-wal,-shm} over .lock up to depth 6", () => {
     const tree: Record<number, { children: number[]; fds: string[] }> = {
       100: {

@@ -409,6 +409,70 @@ describe("HookIngestor", () => {
 
     store.close();
   });
+
+  test("preserves first prompt title across follow-up turns in same session and resets on new session_id", () => {
+    let clock = 3_000_000;
+    const store = new SpacesStore(":memory:", { now: () => clock });
+    const bus = new EventBus(asEventStoreAdapter(store), { bootId: "boot_title", now: () => clock });
+    const ingestor = new HookIngestor(store, bus, { now: () => clock });
+
+    // Turn 1: prompt sets initial title
+    ingestor.emit({
+      agent: "antigravity",
+      event: "PreInvocation",
+      session: "0",
+      pane: "22",
+      payload: {
+        prompt: "Fix inbox antigravity bugs",
+        session_id: "conv-1",
+      },
+    });
+    expect(ingestor.getDetail("0", 22)!.title).toBe("Fix inbox antigravity bugs");
+
+    // Turn 2 in same conversation: short follow-up prompt must NOT overwrite initial title
+    clock += 5_000;
+    ingestor.emit({
+      agent: "antigravity",
+      event: "PreInvocation",
+      session: "0",
+      pane: "22",
+      payload: {
+        prompt: "yes",
+        session_id: "conv-1",
+      },
+    });
+    expect(ingestor.getDetail("0", 22)!.title).toBe("Fix inbox antigravity bugs");
+
+    // Explicit harness-assigned title supersedes prompt fallback
+    clock += 5_000;
+    ingestor.emit({
+      agent: "antigravity",
+      event: "Stop",
+      session: "0",
+      pane: "22",
+      payload: {
+        conversation_title: "Inbox Antigravity Fixes",
+        session_id: "conv-1",
+      },
+    });
+    expect(ingestor.getDetail("0", 22)!.title).toBe("Inbox Antigravity Fixes");
+
+    // New conversation (different session_id without SessionStart): resets title to new prompt
+    clock += 5_000;
+    ingestor.emit({
+      agent: "antigravity",
+      event: "PreInvocation",
+      session: "0",
+      pane: "22",
+      payload: {
+        prompt: "Audit metrics collector",
+        session_id: "conv-2",
+      },
+    });
+    expect(ingestor.getDetail("0", 22)!.title).toBe("Audit metrics collector");
+
+    store.close();
+  });
 });
 
 describe("computeStatusBar", () => {
