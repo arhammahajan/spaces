@@ -151,7 +151,8 @@ import { canonicalAgent as canonicalHookAgent, HookIngestor } from "../hooks/ing
 import { OpenCodeSseManager, type OpenCodeWatchTarget } from "../hooks/opencode-sse";
 import { computeStatusBar } from "../hooks/statusbar";
 import { IssueTrackerRegistry } from "../issues/registry";
-import { ensureRestoreEnvScript, realHomeDir } from "../plugins/profiles";
+import { materializeShadowConfigOverlay } from "../plugins/overlay";
+import { ensureRestoreEnvScript, loadEffectiveProfileConfig, realHomeDir } from "../plugins/profiles";
 import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import type { HarnessPluginRegistry } from "../plugins/registry";
 import type { DeltaCursor, HeadlessSession } from "../plugins/types";
@@ -2714,11 +2715,25 @@ export class SpacesDaemon {
       spacesDir: this.spacesDir,
     });
 
+    const baseHome = realHomeDir();
     if (launch.shadowHome) {
       try {
         mkdirSync(launch.shadowHome, { recursive: true });
+        if (baseHome) {
+          const { profile } = loadEffectiveProfileConfig(plugin.spec.id, thread.profile, {
+            homeDir: baseHome,
+            spacesDir: this.spacesDir,
+          });
+          materializeShadowConfigOverlay({
+            agent: plugin.spec.id,
+            shadowHome: launch.shadowHome,
+            realHome: baseHome,
+            env: launchEnv,
+            overlay: profile?.overlay,
+          });
+        }
       } catch {
-        // Best-effort shadow home directory creation.
+        // Best-effort shadow home directory and shared config overlay creation.
       }
     }
 
@@ -2730,7 +2745,6 @@ export class SpacesDaemon {
         // Best-effort restore script materialization.
       }
     }
-    const baseHome = realHomeDir();
     if (baseHome) {
       const dataHome = path.join(baseHome, ".local", "share");
       const extraPathDirs = [

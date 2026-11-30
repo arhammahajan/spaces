@@ -77,6 +77,7 @@ export * from "./backend/service";
 export * from "./client/rpc-client";
 export * from "./plugins/types";
 export * from "./plugins/profiles";
+export * from "./plugins/overlay";
 export * from "./plugins/registry";
 export * from "./plugins/providers/claude";
 export * from "./plugins/providers/index";
