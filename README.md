@@ -1,254 +1,222 @@
-# tmux-spaces
+# spaces
 
-Native tmux port of `plugins/zellij-spaces`: spaces are tmux sessions,
-windows are tmux windows, and agent attention state lives in native
-per-pane tmux options (`@spaces_*`). No Zellij required at runtime.
+`spaces` manages tmux sessions, coding agents, git worktrees, and agent attention state from one control plane.
 
-The Zellij plugin (`plugins/zellij-spaces`) and the `spaces` helpers keep
-working untouched — this plugin only adds a tmux path.
+A Rust binary (`spaces`) handles the CLI, PTY hosting, and Ratatui terminal interface. A Bun TypeScript daemon (`spacesd`) owns state, SQLite storage, tmux operations, agent detection, telemetry, conversation indexing, and provider plugins. Both halves communicate over a Unix domain socket using NDJSON-RPC 2.0 with shared types generated from Rust via `ts-rs`.
+
+## Requirements
+
+- Rust toolchain (edition 2024) for building `spaces`
+- [Bun](https://bun.sh) for running `spacesd`
+- tmux for session, window, and popup management
 
 ## Install
 
-### TPM (recommended)
+### Build from source
 
-Add to `~/.tmux.conf`:
+```sh
+bun install --frozen-lockfile
+./build.sh
+```
+
+`./build.sh` builds `target/release/spaces` and symlinks it to `./spaces`.
+
+### TPM
+
+Add the plugin directory to `~/.tmux.conf`:
 
 ```tmux
 set -g @plugin 'tmux-plugins/tpm'
-set -g @plugin 'tmux-spaces'   # path to this directory
+set -g @plugin 'arhammahajan/spaces'
 run '~/.tmux/plugins/tpm/tpm'
 ```
 
-Then `prefix + I` to install. The plugin script (`tmux-spaces.tmux`)
-finds the `tmux-spaces` binary next to itself, on `PATH`, or builds it
-with `go` when available.
+Press `prefix + I` to load it. On load, `tmux-spaces.tmux` locates `./target/release/spaces`, `./target/debug/spaces`, `./spaces`, or `spaces` on `PATH`. If none exist and `cargo` is installed, it runs `cargo build --release -p spaces-cli`.
 
-### Manual
+### Manual tmux setup
 
-```sh
-cd plugins/tmux-spaces
-./build.sh            # runs tests, writes ./tmux-spaces
-```
-
-Then source the plugin from `~/.tmux.conf`:
+Source the plugin script from `~/.tmux.conf`:
 
 ```tmux
-run-shell /path/to/plugins/tmux-spaces/tmux-spaces.tmux
+run-shell /path/to/spaces/tmux-spaces.tmux
 ```
+
+## Architecture and runtime files
+
+![Unified spaces architecture](docs/unified-hub-tmux-arch.png)
+
+The workspace splits responsibilities across two layers:
+
+- `crates/spaces-types` defines domain models, IDs, OSC payloads, and RPC schemas, and exports 237 TypeScript bindings into `packages/types/src/generated/`.
+- `crates/spaces-rpc` shares `DaemonEndpoint` discovery and validation, UDS NDJSON-RPC 2.0 framing, and the authenticated async `RpcClient` across all Rust binaries and crates.
+- `crates/spaces-pty` runs the supervised `__pty-host` process with session/PGID isolation, a 1 MiB output replay ring, and OSC 7501 and OSC 7577 scanning.
+- `crates/spaces-tui` implements the eight Ratatui views (`spaces`, `tabs`, `inbox`, `conversations`, `shared`, `worktrees`, `agents`, `usage`) and the embedded 7-panel monitor.
+- `crates/spaces-cli` compiles the `spaces` binary.
+- `packages/spacesd` runs the daemon, SQLite WAL database (`v5`), actor and lease state machine, tmux driver, screen arbitrator, resurrect engine, git/worktree/forge services, telemetry collectors, and 33 coding agent plugins.
+
+By default, runtime state lives in `~/.spaces` (override with `--spaces-dir` or `SPACES_DIR`):
+
+- `spaces.db` stores threads, leases, events, worktrees, usage records, imported legacy chats, and the FTS5 conversation index.
+- `daemon.sock` serves authenticated NDJSON-RPC 2.0 connections.
+- `daemon.endpoint.json` records the active daemon socket path, PID, boot ID, and auth token.
+- `spacesd.log` captures daemon stdout and stderr logs.
+
+See [docs/architecture.md](docs/architecture.md) for the full wire protocol, lease state machine, SQLite schema, 6-tier resurrect chain, and Go-to-Rust migration summary.
 
 ## Keybindings
 
-All keys are bound in the `prefix` table.
+`tmux-spaces.tmux` binds these keys in the `prefix` table:
 
-| Key (default)   | Command              | Action                        |
-| --------------- | -------------------- | ----------------------------- |
-| `prefix + s`    | `tmux-spaces popup`  | Navigator (spaces/panes/TUI)  |
-| `prefix + i`    | `tmux-spaces inbox`  | Attention Inbox (agents + live previews across spaces) |
-| `prefix + y`    | `tmux-spaces conversations` | Conversations (fuzzy + full-message search & resume across harnesses) |
-| `prefix + u`    | `tmux-spaces shared` | Shared MCP servers & skills browser (`~/.agents` + stowed harness configs) |
-| `prefix + T`    | `tmux-spaces tabs`   | Tabs inspector (all tabs in current workspace with full pane, git/worktree/PR & agent telemetry) |
-| `prefix + c`    | `tmux-spaces tabs --new` | Create a new tab inside the Tabs popup (optional name + existing/new git worktree) |
-| `prefix + a`    | `tmux-spaces agents` | Agents selector TUI           |
-| `prefix + N`    | `tmux-spaces popup --new` | Create a new space (with optional git worktree) |
-| `prefix + W`    | `tmux-spaces worktrees` | Git worktrees manager & cleanup TUI |
+| Key (default) | Command | Action |
+| --- | --- | --- |
+| `prefix + s` | `spaces popup` | Open the Spaces navigator |
+| `prefix + i` | `spaces inbox` | Open the Attention Inbox |
+| `prefix + y` | `spaces conversations` | Search and resume coding agent conversations |
+| `prefix + U` | `spaces shared` | Browse shared MCP servers and skills |
+| `prefix + u` | `spaces usage` | Open the Usage and Plan limits view |
+| `prefix + T` | `spaces tabs` | Open the Tabs inspector for the current space |
+| `prefix + c` | `spaces tabs --new` | Create a tab with an optional git worktree |
+| `prefix + a` | `spaces agents` | Open the Agents launcher |
+| `prefix + N` | `spaces popup --new` | Create a space with an optional git worktree |
+| `prefix + W` | `spaces worktrees` | Open the Git worktrees manager |
+| `prefix + ,` | `spaces popup --rename-window` | Open the one-line tab rename bar |
+| `prefix + $` | `spaces popup --rename-space` | Open the one-line space rename bar |
 
 ## tmux options
 
-The plugin places tmux's status bar, including the window tabs, at the bottom.
-To move it to the top, set `status-position top` after loading the plugin.
-
-Set these before the `run-shell` line (shown with defaults):
+Set any of these in `~/.tmux.conf` before sourcing `tmux-spaces.tmux`:
 
 ```tmux
-set -g @spaces-key 's'               # Navigator key
-set -g @spaces-inbox-key 'i'         # Attention Inbox key
-set -g @spaces-conversations-key 'y' # Conversations search/resume key
-set -g @spaces-shared-key 'u'        # Shared MCP & skills browser key
-set -g @spaces-shared-dir ''         # Override shared harnesses dir (default ~/.agents)
-set -g @spaces-tabs-key 'T'          # Current-workspace Tabs inspector key
-set -g @spaces-new-tab-key 'c'       # New-tab key (opens Tabs popup in new-tab flow; set 'off' to keep tmux default)
-set -g @spaces-agents-key 'a'        # Agents selector key
-set -g @spaces-new-key 'N'           # New-space key
-set -g @spaces-worktrees-key 'W'     # Worktrees manager key
-set -g @spaces-popup-width '86%'     # display-popup width
-set -g @spaces-popup-height '82%'    # display-popup height
-set -g @spaces-border 'rounded'      # display-popup border style
-set -g @spaces-pane-border 'on'      # show agent (and `— <profile>`) on top pane border
-set -g @spaces-detach-on-destroy 'off' # switch to most recent open space instead of detaching when closing a space's last pane/tab
-set -g @spaces-auto-restore 'on'     # auto-restore last-open (non-exited) spaces on fresh tmux start
+set -g @spaces-key 's'                 # Navigator key
+set -g @spaces-inbox-key 'i'           # Attention Inbox key
+set -g @spaces-conversations-key 'y'   # Conversations search and resume key
+set -g @spaces-shared-key 'U'          # Shared MCP and skills browser key
+set -g @spaces-shared-dir ''           # Override shared directory (defaults to ~/.agents)
+set -g @spaces-usage-key 'u'           # Usage and Plan limits key ('off' to disable)
+set -g @spaces-tabs-key 'T'            # Tabs inspector key
+set -g @spaces-new-tab-key 'c'         # New tab modal key ('off' to keep tmux default)
+set -g @spaces-agents-key 'a'          # Agents launcher key
+set -g @spaces-new-key 'N'             # New space modal key
+set -g @spaces-worktrees-key 'W'       # Worktrees manager key
+set -g @spaces-popup-width '86%'       # Popup width
+set -g @spaces-popup-height '82%'      # Popup height
+set -g @spaces-border 'rounded'        # Popup border style
+set -g @spaces-pane-border 'on'        # Show agent and profile on top pane border
+set -g @spaces-rename-popup 'on'       # Use one-line rename popups for ',' and '$'
+set -g @spaces-detach-on-destroy 'off' # Switch to another space when the last pane closes
+set -g @spaces-auto-restore 'on'       # Restore previously open spaces on fresh tmux start
 ```
 
-## Git worktree-backed spaces & tabs
+The plugin sets `status-position bottom`, enables `allow-passthrough all` for terminal graphics inside popups, starts `spacesd` with `spaces daemon ensure`, and installs a `client-detached` autosave hook.
 
-- **`prefix + c` / `n` in Tabs (New tab):** Opens the Tabs popup's New Tab dialog inside the current workspace with an optional tab name (leave empty to preserve tmux's `automatic-rename` showing the active process) and lets you pick an **Existing** worktree or create a **New worktree** (`Esc` returns to the Tabs popup).
-- **`prefix + N` / `n` in Spaces (New space):** Includes the same Existing / New worktree picker when the chosen folder is inside a git repository, with optional Space name (auto-derived from the worktree when omitted).
-- **Auto-assigned worktree names:** When the Branch field is left empty, names are assigned in priority order: explicit branch → tab/space name → active coding harness conversation title → active harness prompt → `<agent>-<adj>-<noun>` → collision-free `<adj>-<noun>` fallback. Press `Ctrl-g` to regenerate, or `Ctrl-t` / `Alt-w` to toggle Existing vs New worktree.
-- **Display & management:** Linked worktrees display `⎇ <branch>` badges, multi-worktree indicators (`⎇ N wt`), and worktree details (`wt <name> (<repo>) · base <base>`, `Worktree`, and `Main repo` rows) across the **Spaces**, **Tabs**, and **Inbox** popups. Press `W` in Spaces or Tabs (or `prefix + W`) for the Worktrees manager (`Enter` to jump/open, `x` for safe removal with dirty/unmerged checks, `p` to prune stale & merged orphaned worktrees), or toggle `w` when closing a worktree-backed space or tab.
-- **Storage overrides:** Managed worktrees default to `${XDG_DATA_HOME:-~/.local/share}/tmux-spaces/worktrees/<repo>/<name>` and metadata to `worktrees.json` (overridable via `TMUX_SPACES_WORKTREE_DIR`, `TMUX_SPACES_WORKTREE_STATE`, and `TMUX_SPACES_WORKTREE_PREFIX`).
+## Git worktrees
+
+Create spaces or tabs backed by git worktrees from `prefix + N`, `prefix + c`, or the Spaces and Tabs popups. Both modals let you choose an existing worktree or create a new one.
+
+When you leave the branch field empty, `spacesd` generates a branch name using the first available source in this order: explicit branch, tab or space name, active conversation title, active prompt, `<agent>-<adj>-<noun>`, or `<adj>-<noun>`. Press `Ctrl-g` to regenerate the suggestion, or `Ctrl-t` and `Alt-w` to toggle between existing and new worktree modes.
+
+The Worktrees view (`prefix + W`) jumps to a worktree on `Enter`, runs dirty and unmerged safety checks before removing one on `x`, and prunes merged or stale worktrees on `p`. Managed worktrees default to `${XDG_DATA_HOME:-~/.local/share}/tmux-spaces/worktrees/<repo>/<name>` and can be overridden with `TMUX_SPACES_WORKTREE_DIR`, `TMUX_SPACES_DATA_DIR`, and `TMUX_SPACES_WORKTREE_PREFIX`.
 
 ## Status bar integration
 
-Put the placeholder where you want the attention badge:
+Add `#{spaces_status}` to `status-right` or `status-left`:
 
 ```tmux
 set -g status-right '#{spaces_status} %H:%M '
 ```
 
-On load the plugin rewrites `#{spaces_status}` to
-`#(tmux-spaces status-bar)`. With no placeholder anywhere, the badge is
-appended to `status-right` once. Reloading is idempotent.
+When `tmux-spaces.tmux` loads, it replaces `#{spaces_status}` with `#(<bin> status-bar)`. If neither status side contains `status-bar`, the plugin appends `#(<bin> status-bar)` to `status-right`.
 
-The badge shows hot counts with Catppuccin Mocha colors
-(`●2 ◐1 ✓3`) and prints nothing when every pane is idle, so the
-status line stays clean. Manual equivalent:
+`spaces status-bar` prints attention counts (`●2 ◐1 ✓3`) when panes need attention, are working, or finished, and prints nothing when all panes are idle.
 
-```tmux
-set -g status-right '#(tmux-spaces status-bar) %H:%M '
-```
+## Hooks and pane status
 
-## Hook setup
+`spacesd` tracks pane status from hooks, OSC 7501 status sequences, HMAC-signed OSC 7577 resume hints, OpenCode SSE streams, and manifest screen rules. It projects resolved status onto native tmux per-pane options so tmux formats and external scripts can read them directly:
 
-Agent hooks work with zero tmux-specific configuration. The existing
-hook client (`internal/harness/spaceresume`, driven by `zj hook` /
-`harness` hooks) detects the tmux environment automatically:
-
-- When `ZELLIJ_SESSION_NAME` is set, everything behaves exactly as
-  before (OSC 7501 to the pane tty, Zellij session ids).
-- When it is empty but `TMUX` + `TMUX_PANE` are set, the hook resolves
-  the tmux session via `tmux display-message` and publishes to the hook
-  store with the numeric pane id, and `EmitProgramStatus` projects onto
-  native per-pane options instead of writing OSC bytes to `/dev/tty`:
-  - `@spaces_state` — `working`, `idle`, `done`, `blocked`, `error`, ...
-  - `@spaces_app` — agent app label (`claude-code`, `codex`, ...)
-  - `@spaces_profile` — harness CLI profile name when opened through `harness`
-  - `@spaces_kind` — block kind (unset when empty)
-  - `@spaces_msg` — detail message (unset when empty)
-  - `@spaces_ts` — Unix milliseconds of the last update
-
-So configuring hooks for your agent (as documented for `spaces`) is all it
-takes; inside tmux the states land on the pane options above, which the
-badge, `panes`, and `wait` commands read.
+- `@spaces_state` (`working`, `idle`, `done`, `blocked`, `error`)
+- `@spaces_app` (canonical agent name)
+- `@spaces_profile` (profile name when launched through a profile)
+- `@spaces_kind` (blocker kind when blocked)
+- `@spaces_msg` (short status detail)
+- `@spaces_ts` (Unix millisecond timestamp)
 
 ## CLI reference
 
-```sh
-tmux-spaces status-bar [--plain] [--json]
-```
+All commands accept `--spaces-dir <PATH>` and `--json`.
 
-Badge segment for the status line. Styled with `#[fg=...]` colors by
-default, `--plain` for `●2 ◐1 ✓3`, `--json` for counts. Empty output
-when all panes are idle.
+### Managed threads and PTYs
 
 ```sh
-tmux-spaces space [list|current|new|switch|rename|close] ...
-tmux-spaces spaces ...              # alias
+spaces spawn [--cwd DIR] [--profile P] [--space S] [--title T] [--model M] [-d|--detach] <AGENT> [-- ARGS...]
+spaces attach [--takeover] [--read-only] [--no-replay] <THREAD_OR_PTY_ID>
+spaces handoff --to <human|agent|system> [--id ID] [--force] [--reason R] <THREAD_ID>
+spaces ls [--all]
 ```
 
-- `space list` — table of sessions with window and needs/failed/work/done counts
-- `space current` — print the current session name
-- `space new <name> [cwd]` — create a session
-- `space switch|open <name>` — switch to a session
-- `space rename <new> [old]` — rename (defaults to current)
-- `space close|kill [name] [--yes]` — kill (prompts on a tty, refuses without `--yes` otherwise)
+`spawn` creates a thread in `spacesd`, starts a supervised PTY through `__pty-host`, and attaches by default unless `-d` is passed. `attach` replays up to 1 MiB of buffered output unless `--no-replay` is set. `handoff` transfers a thread's write lease between human, agent, and system actors.
+
+### Spaces, panes, and automation
 
 ```sh
-tmux-spaces panes [--session S] [--json]
+spaces space [list|current|new|switch|rename|close] ...
+spaces panes [--session S]
+spaces status [idle|working|done|blocked|error|failed|clear] [--app A] [--profile P] [--kind K] [--msg M] [--pane %N]
+spaces status-bar [--plain] [--skip-autosave]
+spaces next
+spaces wait <TARGET> [--until needs_you|failed|done|working|idle|any] [--timeout 60s]
+spaces prompt <TARGET> <TEXT...>
+spaces read <TARGET> [--lines 200]
 ```
 
-List panes with status, app, window, pane id, title, and CWD.
+Running `spaces status` with no state argument prints `spacesd` daemon health. `spaces wait` polls a pane ID (such as `%12`) or space name until it enters the requested state or times out. `spaces next` jumps to the highest-priority pane in order of `needs_you`, `failed`, then `done`.
+
+### Conversations, daemon, resurrect, and diagnostics
 
 ```sh
-tmux-spaces status <idle|working|done|blocked|error|clear> [--app A] [--kind K] [--msg M] [--pane %N]
+spaces search [QUERY] [--agent A] [--scope all|user|titles] [--cwd DIR] [--limit 25] [--include-archived] [--reindex] [--force-reindex]
+spaces daemon <start|ensure|stop|restart|status|logs>
+spaces resurrect <save|autosave|restore|auto-restore|list>
+spaces doctor
+spaces ping
+spaces shell-init <zsh|bash|fish>
 ```
 
-Set `@spaces_*` on the current (or target) pane. `clear` unsets all
-five options. `--kind`/`--msg` with an empty value unset their option.
-(`failed` is accepted as an alias of `error`.)
+`spaces search` queries the SQLite FTS5 conversation index in `spacesd` across all supported coding agents. `spaces doctor` checks tmux, `spacesd`, server reachability, and active sessions.
+
+### TUI views
 
 ```sh
-tmux-spaces prompt <target> <text...>
-tmux-spaces read <target> [--lines N]
+spaces tui [--view spaces|tabs|inbox|conversations|shared|worktrees|agents|usage] [--new] [--monitor] [--query Q] [--target S]
+spaces popup [--new] [--rename-space] [--rename-window] [--query Q] [--target S]
+spaces tabs [--new] [--monitor] [-s|--session S] [-q|--query Q]
+spaces inbox
+spaces agents
+spaces conversations [--query Q]
+spaces shared [--dir DIR] [--query Q]
+spaces worktrees
+spaces usage
 ```
 
-Type literal text + Enter into a pane (`send-keys -l`), or capture a
-pane viewport (`capture-pane`).
+- **Tabs (`prefix + T`).** Displays a split inspector for every window and pane in the current space, with git branch and PR status, live foreground commands, full agent telemetry, and an embedded 7-panel monitor (`--monitor`).
+- **Conversations (`prefix + y`).** Filters and searches conversations across all coding agents. Supports `@<agent>` inline filters, `Tab` and `Shift-Tab` to cycle agents, `Alt-c` for the current workspace, `Ctrl-s` to switch search scope, `Ctrl-a` to include archived chats, `Ctrl-r` to refresh, `Enter` to focus or resume, and `Ctrl-o` to open in a new tab.
+- **Shared (`prefix + U`).** Searches shared MCP servers and skills from `~/.agents` and stowed agent config files. Press `Tab` to switch between all, MCP, and skills, `Enter` to inspect details, `Ctrl-o` to open the source file in your editor, and `Ctrl-r` to reload.
+- **Usage (`prefix + u`).** Shows four tabs covering token usage, cost burndown, and per-profile plan limits. Press `1` through `4` or `Tab` to switch tabs, `r` to refresh, and `?` for the keybinding overlay.
+
+## Development
 
 ```sh
-tmux-spaces wait <target> [--until done|failed|needs_you|idle|working|any] [--timeout 60s]
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+./scripts/generate-types.sh --check
+bun run typecheck
+bun run test
 ```
 
-Poll a pane (or session rollup) until the condition holds. `any` matches
-`needs_you`, `failed`, or `done`. Timeout accepts Go durations or bare
-seconds.
+Run `./scripts/generate-types.sh` after changing Rust types in `crates/spaces-types` to regenerate `packages/types/src/generated/`.
 
-```sh
-tmux-spaces next
-```
+## Further documentation
 
-Jump to the hottest attention pane (`NeedsYou` > `Failed` > `Done`)
-across all sessions.
-
-```sh
-tmux-spaces agent <name> [--profile P] [--session S] [--cwd D] [-- args...]
-```
-
-Open an agent in a new window under `tmux-spaces __shim`. With
-`--profile`, the pane runs `harness spaces __shim-profile <agent>/<profile> ...`
-wrapped by `__shim` so status reporting is identical.
-
-```sh
-tmux-spaces __shim [--hold] <app> <bin> [args...]
-```
-
-Pane-side wrapper: primes `@spaces_state` through `working`/`idle`,
-runs the child, records `done`/`failed` on exit, and propagates the
-exit code. `--hold` drops into `$SHELL -l` afterwards.
-
-```sh
-tmux-spaces doctor [--json]
-```
-
-Check the tmux binary, server, session context, `spaces`/`harness`
-availability, and hook listener health. Exits non-zero when tmux or the
-server is missing.
-
-```sh
-tmux-spaces popup [--new]
-tmux-spaces worktrees|wt [list|new|remove|prune] ...
-tmux-spaces inbox
-tmux-spaces conversations [--query Q]
-tmux-spaces chats [--query Q]       # alias
-tmux-spaces shared [--dir DIR] [--query Q]
-tmux-spaces skills|mcp [--dir DIR] [--query Q] # aliases
-tmux-spaces tabs [--new] [--session SPACE] [--query Q]
-tmux-spaces tab [--new] [--session SPACE] [--query Q]  # alias
-tmux-spaces agents
-```
-
-Open the Navigator / Attention Inbox / Conversations / Shared MCP & Skills / Tabs / Agents TUI (wired by the full binary).
-In the Tabs popup (`prefix + T`), inspect every open tab in the current workspace in a split
-master-detail view with multi-pane breakdown, live foreground process command lines, full git
-branch/diff/PR/CI details, and full scrollable agent telemetry (state/event/model/turn timings,
-session ID, waiting-on callouts, wrapped prompt, tool call input & result, latest reply, and
-complete subagents/background jobs/services trees; `↑↓`/`jk` switch tabs, `←→`/`hl` cycle split
-panes inside a tab, `J`/`K` or `[`/`]` scroll telemetry, `v` expand telemetry width, `0`–`9` jump
-to window index, `Enter` focus pane, `/` filter, `Tab` or `b`/`w`/`d`/`i`/`a` status filters, `s`
-cycle sort order `index`/`attention`/`activity`, `n` new tab, `r` rename tab, `x` close tab, `H`
-full hook overlay).
-In the Conversations popup (`prefix + y`), start typing immediately for instant fuzzy filtering
-plus debounced full-message search across all coding harnesses (use `@<agent>` inline filters,
-`Tab`/`Shift-Tab` to cycle harnesses, `Alt-c` for current workspace, `Ctrl-s` to cycle search
-scope, `Ctrl-a` to include archived/`/tmp` chats, `Enter` to focus a live pane or resume in a new
-tab, and `Ctrl-o` to always open in a new tab).
-In the Shared MCP & Skills popup (`prefix + u`), start typing to fuzzy-filter shared MCP servers
-and skills from `~/.agents` and stowed harness configs (`Tab`/`Shift-Tab` cycles `all` / `mcp` / `skills`,
-`Enter` opens a scrollable detail inspector, `Ctrl-o` opens the source file in your editor, and
-`Ctrl-r` reloads from disk).
-
-## Adding new coding agents
-
-Agent-specific behavior (identity/aliases, screen reading, title extraction, hook arbitration policy,
-conversation store/log parsing hooks, live session discovery, launch/resume metadata, and MCP config
-paths) is encapsulated behind the overarching `agent.Plugin` interface in `internal/agent` with
-per-agent plugins in `internal/agent/plugins`. See [docs/agent-plugins.md](docs/agent-plugins.md)
-for the architecture overview and a quick-start guide to adding a new coding agent.
+- [docs/architecture.md](docs/architecture.md) documents the unified Rust and Bun architecture, wire protocol, SQLite schema, and Go-to-Rust migration summary.
+- [docs/agent-plugins.md](docs/agent-plugins.md) explains the `HarnessPlugin` interface and how to add a new coding agent.
+- [docs/features.md](docs/features.md) tracks shipped capabilities and planned work.
