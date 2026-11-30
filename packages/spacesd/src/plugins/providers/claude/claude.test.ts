@@ -184,6 +184,33 @@ describe("profiles & router config helpers", () => {
       router: true,
     });
 
+    // Profiles pointing homePath or shadowHomePath into ~/dev/dots never leak runtime data into dots.
+    writeFile(
+      path.join(spacesDir, "profiles", "kimi", "default", "profile.json"),
+      JSON.stringify({
+        agent: "kimi",
+        homePath: path.join(home, "dev", "dots", "kimi-code"),
+        shadowHomePath: path.join(home, "dev", "dots", "kimi-code", "shadow"),
+      }),
+    );
+    const kimiDefault = loadProfileConfig("kimi", "default", { homeDir: home, spacesDir });
+    expect(kimiDefault?.homePath).toBeUndefined();
+    expect(kimiDefault?.shadowHomePath).toBeUndefined();
+
+    writeFile(
+      path.join(spacesDir, "profiles", "codex", "isolated", "profile.json"),
+      JSON.stringify({
+        agent: "codex",
+        homePath: path.join(home, "dev", "dots", "codex"),
+        shadowHomePath: path.join(home, "dev", "dots", "codex", "home"),
+      }),
+    );
+    const codexIsolated = loadProfileConfig("codex", "isolated", { homeDir: home, spacesDir });
+    expect(codexIsolated?.homePath).toBeUndefined();
+    expect(codexIsolated?.shadowHomePath).toBe(
+      path.join(spacesDir, "profiles", "codex", "isolated", "home"),
+    );
+
     expect(loadProfileConfig("claude", "nonexistent", { homeDir: home, spacesDir })).toBeNull();
   });
 });

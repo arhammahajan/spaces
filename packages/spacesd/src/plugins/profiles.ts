@@ -283,10 +283,16 @@ function normalizeProfileObject(
   const binaryPath = rawBinary ? expandHomePath(rawBinary, realHome) : undefined;
 
   const rawHome = nonEmptyString(raw.homePath) ?? nonEmptyString(raw.home_path);
-  const homePath = rawHome ? expandHomePath(rawHome, realHome) : undefined;
+  let homePath = rawHome ? expandHomePath(rawHome, realHome) : undefined;
+  if (homePath && isDotfilesPath(homePath, realHome)) {
+    homePath = undefined;
+  }
 
   const rawShadow = nonEmptyString(raw.shadowHomePath) ?? nonEmptyString(raw.shadow_home_path);
   let shadowHomePath = rawShadow ? expandHomePath(rawShadow, realHome) : undefined;
+  if (shadowHomePath && isDotfilesPath(shadowHomePath, realHome)) {
+    shadowHomePath = undefined;
+  }
   if (!shadowHomePath && resolvedName !== "default") {
     shadowHomePath = path.join(
       defaultShadowBase,
@@ -413,8 +419,42 @@ const DEFAULT_SHARED_HOME_RELS: Record<string, { base: "home" | "data"; rel: str
 };
 
 /**
- * Reports whether `candidateHomePath` points at the agent's shared dotfiles
- * package (e.g. `~/dev/dots/<agent>`) or its default unisolated home
+ * Reports whether `candidatePath` points at or inside a dotfiles repository
+ * (`~/dev/dots`, `~/dots`, `~/.dotfiles`, or `$DOTFILES_DIR`) so runtime data
+ * never leaks into tracked dotfiles checkouts.
+ */
+export function isDotfilesPath(
+  candidatePath: string,
+  realHome: string,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const trimmed = candidatePath.trim();
+  if (!trimmed || !realHome) {
+    return false;
+  }
+  const resolved = path.resolve(expandHomePath(trimmed, realHome));
+
+  const dotsRoots = new Set<string>([
+    path.join(realHome, "dev", "dots"),
+    path.join(realHome, "dots"),
+    path.join(realHome, ".dotfiles"),
+  ]);
+  const envDots = (env.DOTFILES_DIR ?? "").trim();
+  if (envDots) {
+    dotsRoots.add(path.resolve(expandHomePath(envDots, realHome)));
+  }
+  for (const root of dotsRoots) {
+    const normRoot = path.resolve(root);
+    if (resolved === normRoot || resolved.startsWith(`${normRoot}${path.sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reports whether `candidateHomePath` points inside a dotfiles repository
+ * (e.g. `~/dev/dots/<agent>`) or at the agent's default unisolated home
  * (e.g. `~/.claude`, `~/.codex`), matching legacy Go `LaunchSpecFromPaths`.
  * Such paths must not be injected as isolated `shadowHome` / `CLAUDE_CONFIG_DIR` /
  * `CODEX_HOME` / `HOME` overrides.
@@ -429,24 +469,12 @@ export function isSharedDefaultHomePath(
   if (!trimmed || !realHome) {
     return false;
   }
+  if (isDotfilesPath(trimmed, realHome, env)) {
+    return true;
+  }
+
   const normAgent = agent.trim().toLowerCase();
   const resolved = path.resolve(expandHomePath(trimmed, realHome));
-
-  const dotsRoots = new Set<string>([
-    path.join(realHome, "dev", "dots"),
-    path.join(realHome, "dots"),
-    path.join(realHome, ".dotfiles"),
-  ]);
-  const envDots = (env.DOTFILES_DIR ?? "").trim();
-  if (envDots) {
-    dotsRoots.add(path.resolve(expandHomePath(envDots, realHome)));
-  }
-  for (const root of dotsRoots) {
-    if (resolved === path.resolve(path.join(root, normAgent))) {
-      return true;
-    }
-  }
-
   const sharedSpec = DEFAULT_SHARED_HOME_RELS[normAgent];
   if (sharedSpec) {
     const base =
