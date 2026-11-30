@@ -1,18 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { materializeShadowConfigOverlay } from "./overlay";
+import { createDefaultPluginRegistry } from "./providers/index";
 
 function writeFile(filePath: string, content: string): void {
   mkdirSync(path.dirname(filePath), { recursive: true });
@@ -130,5 +121,165 @@ describe("materializeShadowConfigOverlay", () => {
 
     expect(lstatSync(dest).isSymbolicLink()).toBe(true);
     expect(readlinkSync(dest)).toBe(realpathSync(dotsSettings));
+  });
+
+  test("isolated profile launch + dotfiles overlay matrix works across all 18 shadow-capable harnesses", () => {
+    const spacesDir = path.join(realHome, ".spaces");
+    const registry = createDefaultPluginRegistry({ homeDir: realHome, spacesDir });
+
+    // Seed shared static configs inside ~/dev/dots + shared skills
+    const dotsSkills = path.join(dotsDir, "agents", ".agents", "skills");
+    writeFile(path.join(dotsSkills, "unslop", "SKILL.md"), "# unslop");
+    const dotFilesToSeed: string[] = [
+      "antigravity/.gemini/config/hooks.json",
+      "antigravity/.gemini/config/mcp_config.json",
+      "claude/.claude/settings.json",
+      "cline/.cline/data/settings/cline_mcp_settings.json",
+      "codex/.codex/hooks.json",
+      "codex/.codex/config.toml",
+      "copilot/.copilot/hooks/zellij.json",
+      "copilot/.copilot/settings.json",
+      "copilot/.copilot/mcp-config.json",
+      "deepseek/.dsh/cordis.patch.yml",
+      "fx/.fx/settings.json",
+      "fx/.fx/mcp.json",
+      "gemini/.gemini/settings.json",
+      "grok/.grok/hooks/zellij.json",
+      "grok/.grok/config.toml",
+      "kimi-code/.kimi-code/config.toml",
+      "kimi-code/.kimi-code/mcp.json",
+      "kimi-cli/.kimi/config.toml",
+      "kimi-cli/.kimi/mcp.json",
+      "mcode/.minimax/config.yaml",
+      "mcode/.minimax/mcp.json",
+      "pi/.pi/agent/settings.json",
+      "pi/.pi/agent/mcp.json",
+      "qwen/.qwen/settings.json",
+      "vibe/.vibe/config.toml",
+    ];
+    for (const rel of dotFilesToSeed) {
+      writeFile(path.join(dotsDir, rel), "{}\n");
+    }
+
+    const matrix: Array<{
+      agent: string;
+      envVar: string;
+      subpath?: string;
+      expectedLinks: string[];
+    }> = [
+      {
+        agent: "antigravity",
+        envVar: "HOME",
+        expectedLinks: [
+          ".gemini/config/hooks.json",
+          ".gemini/config/mcp_config.json",
+          ".gemini/config/skills",
+          ".gemini/skills",
+        ],
+      },
+      { agent: "claude", envVar: "CLAUDE_CONFIG_DIR", expectedLinks: ["settings.json", "skills"] },
+      {
+        agent: "cline",
+        envVar: "CLINE_DATA_DIR",
+        expectedLinks: ["settings/cline_mcp_settings.json"],
+      },
+      {
+        agent: "codex",
+        envVar: "CODEX_HOME",
+        expectedLinks: ["hooks.json", "config.toml", "skills/shared"],
+      },
+      {
+        agent: "copilot",
+        envVar: "COPILOT_HOME",
+        expectedLinks: ["hooks/zellij.json", "settings.json", "mcp-config.json"],
+      },
+      { agent: "deepseek", envVar: "DSH_HOME", expectedLinks: ["cordis.patch.yml"] },
+      { agent: "fx", envVar: "FX_HOME", expectedLinks: ["settings.json", "mcp.json", "skills"] },
+      {
+        agent: "gemini",
+        envVar: "GEMINI_CLI_HOME",
+        expectedLinks: [".gemini/settings.json", ".gemini/skills"],
+      },
+      {
+        agent: "grok",
+        envVar: "GROK_HOME",
+        expectedLinks: ["hooks/zellij.json", "config.toml"],
+      },
+      { agent: "kilo", envVar: "XDG_DATA_HOME", expectedLinks: [] },
+      {
+        agent: "kimi",
+        envVar: "KIMI_CODE_HOME",
+        expectedLinks: ["config.toml", "mcp.json", "skills"],
+      },
+      {
+        agent: "kimi-cli",
+        envVar: "KIMI_SHARE_DIR",
+        expectedLinks: ["config.toml", "mcp.json", "skills"],
+      },
+      {
+        agent: "mcode",
+        envVar: "MINIMAX_DATA_DIR",
+        expectedLinks: ["config.yaml", "mcp.json", "skills"],
+      },
+      { agent: "muse", envVar: "MUSE_AUTH_PATH", subpath: "auth.json", expectedLinks: [] },
+      { agent: "opencode", envVar: "XDG_DATA_HOME", expectedLinks: [] },
+      {
+        agent: "pi",
+        envVar: "PI_CODING_AGENT_DIR",
+        expectedLinks: ["settings.json", "mcp.json"],
+      },
+      { agent: "qwen", envVar: "QWEN_HOME", expectedLinks: ["settings.json"] },
+      { agent: "vibe", envVar: "VIBE_HOME", expectedLinks: ["config.toml"] },
+    ];
+
+    for (const row of matrix) {
+      const plugin = registry.get(row.agent);
+      expect(plugin).toBeDefined();
+
+      const profDir = path.join(spacesDir, "profiles", row.agent, "work");
+      writeFile(
+        path.join(profDir, "profile.json"),
+        JSON.stringify({
+          agent: row.agent,
+          display_name: `Work ${row.agent}`,
+          enabled: true,
+          router: false,
+          overlay: true,
+          env: { PROFILE_TEST_ID: row.agent },
+        }),
+      );
+
+      const spec = plugin!.buildInteractiveLaunch({
+        cwd: "/tmp/repo",
+        profile: "work",
+        homeDir: realHome,
+        spacesDir,
+        env: {},
+      });
+
+      const expectedShadow = path.join(profDir, "home");
+      expect(spec.shadowHome).toBe(expectedShadow);
+      expect(spec.env[row.envVar]).toBe(
+        row.subpath ? path.join(expectedShadow, row.subpath) : expectedShadow,
+      );
+      expect(spec.env.PROFILE_TEST_ID).toBe(row.agent);
+
+      mkdirSync(spec.shadowHome!, { recursive: true });
+      const linked = materializeShadowConfigOverlay({
+        agent: row.agent,
+        shadowHome: spec.shadowHome!,
+        realHome,
+        env: {},
+        overlay: true,
+      });
+
+      const relLinked = linked.map((p) => path.relative(expectedShadow, p).replaceAll("\\", "/"));
+      expect(relLinked).toEqual(row.expectedLinks);
+      for (const dest of linked) {
+        expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+        expect(existsSync(dest)).toBe(true);
+        expect(readlinkSync(dest).startsWith(realpathSync(dotsDir))).toBe(true);
+      }
+    }
   });
 });
