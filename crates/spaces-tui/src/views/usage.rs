@@ -265,6 +265,7 @@ pub struct UsageViewState {
     pub scroll: usize,
     pub loading_usage: bool,
     pub loading_limits: bool,
+    pub refreshing_limits: bool,
     pub last_plan_refresh_ms: i64,
     pub status_notice: Option<String>,
     pub model_sort: ModelSort,
@@ -297,6 +298,7 @@ impl UsageViewState {
             scroll: 0,
             loading_usage: false,
             loading_limits: false,
+            refreshing_limits: false,
             last_plan_refresh_ms: 0,
             status_notice: None,
             model_sort: ModelSort::Cost,
@@ -319,7 +321,56 @@ impl UsageViewState {
     pub fn set_limits(&mut self, limits: LimitsSnapshot) {
         self.limits = Some(limits);
         self.loading_limits = false;
+        self.refreshing_limits = false;
         self.clamp_selection();
+    }
+
+    pub fn set_limits_from_fetch(&mut self, limits: LimitsSnapshot, force: bool, now_ms: i64) {
+        let should_apply = force
+            || self
+                .limits
+                .as_ref()
+                .is_none_or(|cur| limits.generated_at_ms.0 >= cur.generated_at_ms.0);
+        if should_apply {
+            self.limits = Some(limits);
+        }
+        if force {
+            self.refreshing_limits = false;
+            self.loading_limits = false;
+            self.last_plan_refresh_ms = now_ms;
+        } else if !self.refreshing_limits {
+            self.loading_limits = false;
+        }
+        self.clamp_selection();
+    }
+
+    /// Starts a background live limits refresh if none is in flight and the
+    /// cooldown has elapsed. Returns `true` when the caller should dispatch
+    /// `load_usage_limits(true)`.
+    pub fn begin_limits_refresh(&mut self, now_ms: i64) -> bool {
+        if self.refreshing_limits {
+            return false;
+        }
+        if self.last_plan_refresh_ms > 0
+            && now_ms.saturating_sub(self.last_plan_refresh_ms) < PLAN_REFRESH_COOLDOWN_MS
+        {
+            return false;
+        }
+        self.last_plan_refresh_ms = now_ms;
+        self.loading_limits = true;
+        self.refreshing_limits = true;
+        true
+    }
+
+    fn maybe_refresh_plan_limits(&mut self, now_ms: i64) -> UsageAction {
+        if self.active_tab != UsageTab::Plan {
+            return UsageAction::None;
+        }
+        if self.begin_limits_refresh(now_ms) {
+            UsageAction::FetchLimits { force: true }
+        } else {
+            UsageAction::None
+        }
     }
 
     pub fn set_tab(&mut self, tab: UsageTab) {
@@ -498,7 +549,7 @@ impl UsageViewState {
             KeyCode::Char('2') => {
                 self.dashboard_open = false;
                 self.set_tab(UsageTab::Plan);
-                UsageAction::None
+                self.maybe_refresh_plan_limits(now_ms)
             }
             KeyCode::Char('3') => {
                 self.dashboard_open = false;
@@ -513,18 +564,20 @@ impl UsageViewState {
             KeyCode::Tab => {
                 if self.dashboard_open {
                     self.dash_focus = (self.dash_focus + 1) % 4;
+                    UsageAction::None
                 } else {
                     self.set_tab(self.active_tab.next());
+                    self.maybe_refresh_plan_limits(now_ms)
                 }
-                UsageAction::None
             }
             KeyCode::BackTab => {
                 if self.dashboard_open {
                     self.dash_focus = (self.dash_focus + 3) % 4;
+                    UsageAction::None
                 } else {
                     self.set_tab(self.active_tab.prev());
+                    self.maybe_refresh_plan_limits(now_ms)
                 }
-                UsageAction::None
             }
             KeyCode::Enter => {
                 if self.dashboard_open {
@@ -532,10 +585,11 @@ impl UsageViewState {
                     if let Some(tab) = UsageTab::from_index(self.dash_focus) {
                         self.set_tab(tab);
                     }
+                    self.maybe_refresh_plan_limits(now_ms)
                 } else {
                     self.expanded = !self.expanded;
+                    UsageAction::None
                 }
-                UsageAction::None
             }
             KeyCode::Char('z') => {
                 if self.dashboard_open {
@@ -543,12 +597,13 @@ impl UsageViewState {
                     if let Some(tab) = UsageTab::from_index(self.dash_focus) {
                         self.set_tab(tab);
                     }
+                    self.maybe_refresh_plan_limits(now_ms)
                 } else {
                     self.dashboard_open = true;
                     self.dash_focus = self.active_tab.index();
                     self.scroll = 0;
+                    UsageAction::None
                 }
-                UsageAction::None
             }
             KeyCode::Char('r') if !ctrl => {
                 self.range = self.range.next();
@@ -572,6 +627,7 @@ impl UsageViewState {
                     }
                     self.last_plan_refresh_ms = now_ms;
                     self.loading_limits = true;
+                    self.refreshing_limits = true;
                     self.status_notice = None;
                     UsageAction::FetchLimits { force: true }
                 } else {
@@ -3348,14 +3404,37 @@ mod tests {
         state.set_limits(sample_limits());
 
         assert_eq!(state.active_tab, UsageTab::Overview);
-        state.handle_key(key(KeyCode::Char('2')), 10_000);
+        let tab_act = state.handle_key(key(KeyCode::Char('2')), 10_000);
         assert_eq!(state.active_tab, UsageTab::Plan);
+        assert_eq!(tab_act, UsageAction::FetchLimits { force: true });
+
+        // Complete the initial auto-refresh before testing manual refresh + cooldown.
+        state.set_limits_from_fetch(sample_limits(), true, 11_000);
+        assert!(!state.loading_limits);
+        assert!(!state.refreshing_limits);
+
+        // Switching back to Plan within cooldown does not trigger a duplicate probe.
+        state.handle_key(key(KeyCode::Char('1')), 12_000);
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('2')), 20_000),
+            UsageAction::None
+        );
 
         let a1 = state.handle_key(key(KeyCode::Char('R')), 100_000);
         assert_eq!(a1, UsageAction::FetchLimits { force: true });
         let a2 = state.handle_key(key(KeyCode::Char('R')), 105_000);
         assert_eq!(a2, UsageAction::None);
         assert!(state.status_notice.is_some());
+
+        // Stale cached response arriving after a newer live response must not overwrite it.
+        let mut fresher = sample_limits();
+        fresher.generated_at_ms = TimestampMs(1_800_000_000_000);
+        state.set_limits_from_fetch(fresher, true, 101_000);
+        state.set_limits_from_fetch(sample_limits(), false, 101_500);
+        assert_eq!(
+            state.limits.as_ref().unwrap().generated_at_ms,
+            TimestampMs(1_800_000_000_000)
+        );
 
         let r_act = state.handle_key(key(KeyCode::Char('r')), 120_000);
         assert_eq!(

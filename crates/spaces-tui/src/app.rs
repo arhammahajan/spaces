@@ -139,7 +139,10 @@ pub enum AppMessage {
     WorktreeSuggestionLoaded(WorktreeNameSuggestion),
     TelemetryLoaded(TelemetrySnapshot),
     UsageLoaded(UsageReport),
-    LimitsLoaded(LimitsSnapshot),
+    LimitsLoaded {
+        snapshot: LimitsSnapshot,
+        force: bool,
+    },
     PreviewsLoaded(BTreeMap<String, String>),
     VerbFinished {
         close_after: bool,
@@ -406,8 +409,8 @@ impl App {
             AppMessage::UsageLoaded(report) => {
                 self.usage.set_report(report);
             }
-            AppMessage::LimitsLoaded(limits) => {
-                self.usage.set_limits(limits);
+            AppMessage::LimitsLoaded { snapshot, force } => {
+                self.usage.set_limits_from_fetch(snapshot, force, now_ms());
             }
             AppMessage::PreviewsLoaded(previews) => {
                 for (pane_id, content) in previews {
@@ -436,6 +439,7 @@ impl App {
                 self.agents.loading = false;
                 self.usage.loading_usage = false;
                 self.usage.loading_limits = false;
+                self.usage.refreshing_limits = false;
                 if let Some(ModalState::HookDetail { loading, .. }) = &mut self.modal {
                     *loading = false;
                 }
@@ -740,9 +744,19 @@ impl App {
                 self.usage.loading_usage = true;
                 let days = self.usage.range.days();
                 spawn_load_usage(client, tx, force, if days > 0 { Some(days) } else { None });
-                if self.usage.active_tab == UsageTab::Plan || self.usage.limits.is_none() {
+                if force {
                     self.usage.loading_limits = true;
-                    spawn_load_limits(client, tx, force);
+                    self.usage.refreshing_limits = true;
+                    self.usage.last_plan_refresh_ms = now_ms();
+                    spawn_load_limits(client, tx, true);
+                } else {
+                    if self.usage.limits.is_none() {
+                        self.usage.loading_limits = true;
+                        spawn_load_limits(client, tx, false);
+                    }
+                    if self.usage.begin_limits_refresh(now_ms()) {
+                        spawn_load_limits(client, tx, true);
+                    }
                 }
             }
         }
@@ -1347,6 +1361,9 @@ impl App {
             }
             UsageAction::FetchLimits { force } => {
                 self.usage.loading_limits = true;
+                if force {
+                    self.usage.refreshing_limits = true;
+                }
                 spawn_load_limits(client, tx, force);
             }
             UsageAction::Back => self.go_back(client, tx),
@@ -1867,7 +1884,10 @@ fn spawn_load_limits(
     tokio::spawn(async move {
         match c.load_usage_limits(force).await {
             Ok(res) => {
-                let _ = tx.send(AppMessage::LimitsLoaded(res.snapshot));
+                let _ = tx.send(AppMessage::LimitsLoaded {
+                    snapshot: res.snapshot,
+                    force,
+                });
             }
             Err(e) => {
                 let _ = tx.send(AppMessage::Error(e.to_string()));

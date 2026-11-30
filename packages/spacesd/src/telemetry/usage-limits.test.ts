@@ -807,4 +807,59 @@ describe("LimitsCollector", () => {
       },
     ]);
   });
+
+  test("ignores shared default home_path on default profiles so plugins do not double-nest config dirs", async () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const spacesDir = path.join(homeDir, ".spaces");
+    const cachePath = path.join(spacesDir, "usage-limits-cache.json");
+    const nowMs = Date.UTC(2026, 4, 20, 17, 0, 0);
+
+    // Default profile with home_path set to ~/.codex (the shared default config dir).
+    const profileDir = path.join(spacesDir, "profiles", "codex", "default");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(
+      path.join(profileDir, "profile.json"),
+      JSON.stringify({
+        agent: "codex",
+        display_name: "Default",
+        enabled: true,
+        home_path: "~/.codex",
+      }),
+      "utf8",
+    );
+
+    const seenHomeDirs: string[] = [];
+    const registry = new HarnessPluginRegistry();
+    registry.register(
+      makeFakePlugin({
+        id: "codex",
+        readQuota: async (q) => {
+          seenHomeDirs.push(q.homeDir);
+          return {
+            provider: "codex",
+            profile: q.profile,
+            source: "api",
+            observedAtMs: nowMs,
+            windows: [
+              { id: "primary", label: "Session", kind: "session", used_percent: 12 },
+            ],
+          };
+        },
+      }),
+    );
+
+    const collector = new LimitsCollector({
+      registry,
+      homeDir,
+      spacesDir,
+      cachePath,
+      now: () => nowMs,
+    });
+
+    const snap = await collector.getLimits({ force: true });
+    expect(seenHomeDirs).toEqual([homeDir]);
+    expect(snap.accounts).toHaveLength(1);
+    expect(snap.notices).toEqual([]);
+  });
 });

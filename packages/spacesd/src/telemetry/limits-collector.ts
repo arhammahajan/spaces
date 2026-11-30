@@ -17,6 +17,7 @@ import type {
 } from "@spaces/types";
 import {
   defaultSpacesDir,
+  effectiveProfileHomePath,
   loadProfileConfig,
   realHomeDir,
 } from "../plugins/profiles";
@@ -404,7 +405,8 @@ export class LimitsCollector {
           query: {
             profile: "default",
             displayName: defaultCfg?.displayName ?? "Default",
-            homeDir: defaultCfg?.homePath ?? realHome,
+            homeDir:
+              effectiveProfileHomePath(providerId, defaultCfg, realHome) ?? realHome,
             realHomeDir: realHome,
             isDefault: true,
             ...(defaultCfg && Object.keys(defaultCfg.env).length > 0

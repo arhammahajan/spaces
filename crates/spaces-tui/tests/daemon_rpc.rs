@@ -229,7 +229,10 @@ async fn tui_rpc_client_hydrates_all_views_and_renders_cleanly() {
     });
     app.apply_message(AppMessage::TelemetryLoaded(telemetry));
     app.apply_message(AppMessage::UsageLoaded(usage));
-    app.apply_message(AppMessage::LimitsLoaded(limits));
+    app.apply_message(AppMessage::LimitsLoaded {
+        snapshot: limits,
+        force: false,
+    });
 
     let backend = TestBackend::new(120, 36);
     let mut terminal = Terminal::new(backend).expect("terminal");
