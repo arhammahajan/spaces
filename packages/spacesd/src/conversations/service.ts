@@ -36,7 +36,7 @@ const DEFAULT_MAX_WORKERS = 8;
 const MAX_CONV_TITLE_RUNES = 120;
 const MAX_CONV_PREVIEW_RUNES = 200;
 const MAX_CONV_SNIPPET_RUNES = 140;
-const CURRENT_CONV_CACHE_VERSION = 4;
+export const CURRENT_CONV_CACHE_VERSION = 4;
 const TITLE_LIVE_REFRESH_INTERVAL_MS = 1000;
 
 export interface ConversationServiceOptions {

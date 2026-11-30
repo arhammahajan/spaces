@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { CURRENT_CONV_CACHE_VERSION } from "../conversations/service";
 import {
   PROTOCOL_VERSION,
   RPC_METHODS,
@@ -191,7 +192,7 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
       launch_cmd: [],
     }));
     writeFileSync(path.join(dir, "conversations-cache.json"), JSON.stringify({
-      version: 3,
+      version: CURRENT_CONV_CACHE_VERSION,
       synced_ms: 2,
       indexed_messages: 0,
       conversations,
