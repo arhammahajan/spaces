@@ -5,9 +5,34 @@ import type {
   TurnUsage,
   UsageLimitWindow,
 } from "@spaces/types";
+import type {
+  SessionTransferRequest,
+  SessionTransferResult,
+} from "./helpers/transfer";
 import type { VendorSessionLookup } from "../resurrect/capture";
 
+export type { SessionTransferRequest, SessionTransferResult };
+
 export type AccessLevel = "read-only" | "default" | "auto" | "full";
+
+export type ProfileKind = "subscription" | "api_key" | "router" | "custom";
+export type ProfileIsolationMode = "isolated" | "auth_overlay" | "credential_only";
+
+export interface ProfileDiagnostic {
+  agent: string;
+  name: string;
+  path: string;
+  severity: "error" | "warning";
+  code:
+    | "invalid_json"
+    | "unknown_agent"
+    | "invalid_field"
+    | "disabled"
+    | "dangling_symlink"
+    | "insecure_permissions"
+    | "symlinked_auth_file";
+  message: string;
+}
 
 export interface HarnessProfileConfig {
   agent: string;
@@ -21,6 +46,8 @@ export interface HarnessProfileConfig {
   prependArgs: string[];
   router: boolean;
   overlay?: boolean;
+  kind?: ProfileKind;
+  isolationMode?: ProfileIsolationMode;
 }
 
 export interface InteractiveLaunchRequest {
@@ -44,6 +71,34 @@ export interface InteractiveLaunchSpec {
   cwd: string;
   shadowHome?: string;
   configDir?: string;
+  overlay?: boolean;
+}
+
+export interface SharedHomeRel {
+  base: "home" | "data";
+  rel: string;
+}
+
+export interface ProfileOverlayLink {
+  shadowRel: string;
+  homeRel?: string;
+  dotfilesRel?: string;
+  dirOnly?: boolean;
+  base?: boolean;
+}
+
+export interface ProfileHomeLayout {
+  sharedHomeRel?: SharedHomeRel;
+  overlayLinks?: readonly ProfileOverlayLink[];
+  privateFiles?: readonly string[];
+}
+
+export interface ProfilePrepareContext {
+  launch: InteractiveLaunchSpec;
+  realHome: string;
+  spacesDir: string;
+  env: Record<string, string | undefined>;
+  profileName?: string;
 }
 
 export interface HeadlessStartRequest {
@@ -189,6 +244,7 @@ export interface HarnessPluginSpec {
   worktreeOnly?: boolean;
   titlePrefixes: string[];
   mcpTargets: string[];
+  profileLayout?: ProfileHomeLayout;
 }
 
 export interface UsageRecordInput {
@@ -359,6 +415,12 @@ export interface HarnessPlugin {
   /** Optional provider-specific viewport title extractor (overrides generic prompt extraction). */
   extractViewportTitle?(viewport: string): string;
   /**
+   * Optional provider-specific OSC pane title extractor returning a non-empty
+   * title only when the harness has emitted an assigned conversation title
+   * (never generic app self-names or shell/host titles).
+   */
+  extractAssignedOscTitle?(oscTitle: string): string;
+  /**
    * Optional predicate reporting whether a visibly-idle viewport represents a
    * brand-new or cleared welcome screen with no submitted prompt yet, preventing
    * startup spinners from synthesizing a false `done` transition.
@@ -366,6 +428,8 @@ export interface HarnessPlugin {
   isFreshIdleViewport?(viewport: string): boolean;
 
   buildInteractiveLaunch(req: InteractiveLaunchRequest): InteractiveLaunchSpec;
+  prepareProfileHome?(ctx: ProfilePrepareContext): void;
+  transferSession?(req: SessionTransferRequest): SessionTransferResult;
   startHeadless(req: HeadlessStartRequest): HeadlessSession;
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null>;
   readDelta(

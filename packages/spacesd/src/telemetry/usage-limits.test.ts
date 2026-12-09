@@ -9,10 +9,11 @@ import {
 } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { UsageLimitWindow } from "@spaces/types";
+import type { LimitAccount, UsageLimitWindow } from "@spaces/types";
 import { HarnessPluginRegistry } from "../plugins/registry";
 import type {
   HarnessPlugin,
+  HarnessProfileConfig,
   ProviderUsageLimits,
   QuotaQuery,
   UsageRecordInput,
@@ -21,8 +22,13 @@ import type {
 import { SpacesStore } from "../store/db";
 import { aggregateUsageReport, type CostEstimator } from "./aggregator";
 import { sha256Fingerprint } from "./helpers";
-import { LimitsCollector } from "./limits-collector";
-import { USAGE_REPORT_META_KEY, UsageCollector } from "./usage-collector";
+import { annotateQuotaHeadroom, LimitsCollector } from "./limits-collector";
+import {
+  discoverNamedProfiles,
+  type ProfileStoreLike,
+  USAGE_REPORT_META_KEY,
+  UsageCollector,
+} from "./usage-collector";
 
 const HOUR_MS = 3_600_000;
 const FIVE_HOUR_MS = 5 * HOUR_MS;
@@ -861,5 +867,610 @@ describe("LimitsCollector", () => {
     expect(seenHomeDirs).toEqual([homeDir]);
     expect(snap.accounts).toHaveLength(1);
     expect(snap.notices).toEqual([]);
+  });
+
+  test("skips remote quota probing for explicit kind api_key or router while probing subscription and omitted kind", async () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const spacesDir = path.join(homeDir, ".spaces");
+    const cachePath = path.join(spacesDir, "usage-limits-cache.json");
+    const nowMs = Date.UTC(2026, 4, 20, 18, 0, 0);
+
+    const writeProfile = (provider: string, name: string, doc: Record<string, unknown>) => {
+      const dir = path.join(spacesDir, "profiles", provider, name);
+      mkdirSync(path.join(dir, "home"), { recursive: true });
+      writeFileSync(path.join(dir, "profile.json"), JSON.stringify(doc), "utf8");
+    };
+
+    writeProfile("prov-a", "default", { enabled: true, kind: "api_key" });
+    writeProfile("prov-a", "router-prof", { enabled: true, kind: "router" });
+    writeProfile("prov-a", "sub-prof", { enabled: true, kind: "subscription" });
+    writeProfile("prov-a", "legacy-prof", { enabled: true });
+
+    writeProfile("prov-b", "default", { enabled: true, kind: "router" });
+    writeProfile("prov-b", "sub-b", { enabled: true, kind: "subscription" });
+
+    const probed: string[] = [];
+    const registry = new HarnessPluginRegistry();
+
+    for (const id of ["prov-a", "prov-b", "prov-c"]) {
+      registry.register(
+        makeFakePlugin({
+          id,
+          readQuota: async (q) => {
+            probed.push(`${id}:${q.profile}`);
+            return {
+              provider: id,
+              profile: q.profile,
+              source: "oauth",
+              observedAtMs: nowMs,
+              windows: [
+                { id: "session", label: "Session", kind: "session", used_percent: 15 },
+              ],
+            };
+          },
+        }),
+      );
+    }
+
+    const collector = new LimitsCollector({
+      registry,
+      homeDir,
+      spacesDir,
+      cachePath,
+      now: () => nowMs,
+    });
+
+    const snap = await collector.getLimits({ force: true });
+    expect(probed.sort()).toEqual([
+      "prov-a:legacy-prof",
+      "prov-a:sub-prof",
+      "prov-b:sub-b",
+      "prov-c:default",
+    ]);
+    expect(snap.accounts.map((a) => `${a.provider}:${a.profiles[0]}`).sort()).toEqual([
+      "prov-a:legacy-prof",
+      "prov-a:sub-prof",
+      "prov-b:sub-b",
+      "prov-c:default",
+    ]);
+  });
+
+  test("annotates quota headroom ranking across multi-account providers in snapshot", async () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const spacesDir = path.join(homeDir, ".spaces");
+    const cachePath = path.join(spacesDir, "usage-limits-cache.json");
+    const nowMs = Date.UTC(2026, 4, 20, 19, 0, 0);
+
+    mkdirSync(path.join(spacesDir, "profiles", "prov-a", "work", "home"), {
+      recursive: true,
+    });
+    writeFileSync(
+      path.join(spacesDir, "profiles", "prov-a", "work", "profile.json"),
+      JSON.stringify({ enabled: true, kind: "subscription" }),
+      "utf8",
+    );
+
+    const registry = new HarnessPluginRegistry();
+    registry.register(
+      makeFakePlugin({
+        id: "prov-a",
+        readQuota: async (q) => ({
+          provider: "prov-a",
+          profile: q.profile,
+          source: "oauth",
+          observedAtMs: nowMs,
+          windows: [
+            {
+              id: "session",
+              label: "Session",
+              kind: "session",
+              used_percent: q.profile === "default" ? 75 : 15,
+            },
+          ],
+        }),
+      }),
+    );
+
+    const collector = new LimitsCollector({
+      registry,
+      homeDir,
+      spacesDir,
+      cachePath,
+      now: () => nowMs,
+    });
+
+    const snap = await collector.getLimits({ force: true });
+    expect(snap.accounts).toHaveLength(2);
+    const defAcc = snap.accounts.find((a) => a.profiles.includes("default"))!;
+    const workAcc = snap.accounts.find((a) => a.profiles.includes("work"))!;
+    expect(workAcc.recommended).toBe(true);
+    expect(workAcc.headroom_hint).toBe("most_room");
+    expect(defAcc.recommended).toBeUndefined();
+    expect(defAcc.headroom_hint).toBeUndefined();
+  });
+
+  test("uses injected ProfileStoreLike for default (including disabled default) and named profiles", async () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const spacesDir = path.join(homeDir, ".spaces");
+    const cachePath = path.join(spacesDir, "usage-limits-cache.json");
+    const nowMs = Date.UTC(2026, 4, 20, 18, 0, 0);
+
+    const makeProfile = (
+      overrides: Partial<HarnessProfileConfig> & { name: string },
+    ): HarnessProfileConfig => ({
+      agent: "codex",
+      enabled: true,
+      env: {},
+      prependArgs: [],
+      router: true,
+      ...overrides,
+    });
+
+    const workShadow = path.join(tmp, "work-shadow");
+    const altHome = path.join(tmp, "alt-home");
+    const customDefaultHome = path.join(tmp, "custom-default-home");
+
+    let defaultCfg: HarnessProfileConfig | null = makeProfile({
+      name: "default",
+      displayName: "Primary Codex",
+      homePath: customDefaultHome,
+      env: { CODEX_DEFAULT: "1" },
+      binaryPath: "/opt/bin/codex-default",
+    });
+
+    const namedConfigs: HarnessProfileConfig[] = [
+      makeProfile({
+        name: "zeta",
+        displayName: "Zeta",
+        homePath: altHome,
+        env: { FOO: "bar" },
+        binaryPath: "/opt/bin/codex-zeta",
+      }),
+      makeProfile({
+        name: "disabled-named",
+        enabled: false,
+        shadowHomePath: path.join(tmp, "disabled-shadow"),
+      }),
+      makeProfile({
+        name: "alpha",
+        displayName: "Alpha",
+        shadowHomePath: workShadow,
+        homePath: path.join(tmp, "ignored-home"),
+        env: { ALPHA_KEY: "abc" },
+        binaryPath: "/opt/bin/codex-alpha",
+      }),
+    ];
+
+    const listCalls: Array<Parameters<ProfileStoreLike["list"]>[0]> = [];
+    const getCalls: Array<[string, string]> = [];
+    const profileStore: ProfileStoreLike = {
+      list: (opts) => {
+        listCalls.push(opts);
+        return namedConfigs.filter((cfg) => {
+          if (opts?.agent && cfg.agent !== opts.agent) return false;
+          if (opts?.includeDisabled === false && !cfg.enabled) return false;
+          if (opts?.includeDefault === false && cfg.name === "default") return false;
+          return true;
+        });
+      },
+      get: (agent, name) => {
+        getCalls.push([agent, name]);
+        if (agent === "codex" && name === "default") {
+          return defaultCfg;
+        }
+        return namedConfigs.find((c) => c.agent === agent && c.name === name) ?? null;
+      },
+    };
+
+    const seenQueries: QuotaQuery[] = [];
+    const registry = new HarnessPluginRegistry();
+    registry.register(
+      makeFakePlugin({
+        id: "codex",
+        readQuota: async (q) => {
+          seenQueries.push(q);
+          return {
+            provider: "codex",
+            profile: q.profile,
+            displayName: q.displayName,
+            source: "api",
+            observedAtMs: nowMs,
+            windows: [{ id: "primary", label: "Session", kind: "session", used_percent: 5 }],
+          };
+        },
+      }),
+    );
+
+    const collector = new LimitsCollector({
+      registry,
+      homeDir,
+      spacesDir,
+      cachePath,
+      now: () => nowMs,
+      profileStore,
+    });
+
+    const snap1 = await collector.getLimits({ force: true });
+    expect(getCalls).toEqual([["codex", "default"]]);
+    expect(listCalls).toEqual([
+      {
+        agent: "codex",
+        includeDisabled: false,
+        includeDefault: false,
+        includeImplicitDirs: true,
+      },
+    ]);
+    expect(seenQueries.map((q) => q.profile)).toEqual(["default", "alpha", "zeta"]);
+    expect(seenQueries[0]).toMatchObject({
+      profile: "default",
+      displayName: "Primary Codex",
+      homeDir: customDefaultHome,
+      realHomeDir: homeDir,
+      isDefault: true,
+      env: { CODEX_DEFAULT: "1" },
+      binaryPath: "/opt/bin/codex-default",
+    });
+    expect(seenQueries[1]).toMatchObject({
+      profile: "alpha",
+      displayName: "Alpha",
+      homeDir: workShadow,
+      realHomeDir: homeDir,
+      isDefault: false,
+      env: { ALPHA_KEY: "abc" },
+      binaryPath: "/opt/bin/codex-alpha",
+    });
+    expect(seenQueries[2]).toMatchObject({
+      profile: "zeta",
+      displayName: "Zeta",
+      homeDir: altHome,
+      realHomeDir: homeDir,
+      isDefault: false,
+      env: { FOO: "bar" },
+      binaryPath: "/opt/bin/codex-zeta",
+    });
+    expect(snap1.accounts).toHaveLength(3);
+
+    // Disabled default profile should be omitted from targets.
+    seenQueries.length = 0;
+    defaultCfg = makeProfile({
+      name: "default",
+      enabled: false,
+    });
+    const snap2 = await collector.getLimits({ force: true });
+    expect(seenQueries.map((q) => q.profile)).toEqual(["alpha", "zeta"]);
+    expect(seenQueries.every((q) => !q.isDefault)).toBe(true);
+    expect(snap2.accounts).toHaveLength(2);
+
+    // Missing default profile (get returns null) still probes default at realHome.
+    seenQueries.length = 0;
+    defaultCfg = null;
+    const snap3 = await collector.getLimits({ force: true });
+    expect(seenQueries.map((q) => q.profile)).toEqual(["default", "alpha", "zeta"]);
+    expect(seenQueries[0]).toMatchObject({
+      profile: "default",
+      displayName: "Default",
+      homeDir,
+      realHomeDir: homeDir,
+      isDefault: true,
+    });
+    expect(snap3.accounts).toHaveLength(3);
+  });
+});
+
+describe("discoverNamedProfiles with ProfileStoreLike", () => {
+  test("filters enabled/default, sorts by name, resolves shadowHomePath vs homePath vs fallback, and propagates env & binaryPath", () => {
+    const tmp = makeTempDir();
+    const realHome = path.join(tmp, "home");
+    const spacesDir = path.join(realHome, ".spaces");
+
+    // Create <profileRoot>/home for "implicit-home" fallback check, and bare <profileRoot> for "implicit-root".
+    const implicitHomeSubdir = path.join(
+      spacesDir,
+      "profiles",
+      "codex",
+      "implicit-home",
+      "home",
+    );
+    mkdirSync(implicitHomeSubdir, { recursive: true });
+    const implicitRootDir = path.join(spacesDir, "profiles", "codex", "implicit-root");
+    mkdirSync(implicitRootDir, { recursive: true });
+
+    const configs: HarnessProfileConfig[] = [
+      {
+        agent: "codex",
+        name: "zeta",
+        displayName: "Zeta Profile",
+        enabled: true,
+        homePath: path.join(tmp, "zeta-home"),
+        env: { ZETA_VAR: "1" },
+        prependArgs: [],
+        router: true,
+        binaryPath: "/usr/local/bin/codex-zeta",
+      },
+      {
+        agent: "codex",
+        name: "disabled-one",
+        enabled: false,
+        shadowHomePath: path.join(tmp, "disabled-shadow"),
+        env: {},
+        prependArgs: [],
+        router: true,
+      },
+      {
+        agent: "codex",
+        name: "default",
+        enabled: true,
+        homePath: path.join(tmp, "default-home"),
+        env: {},
+        prependArgs: [],
+        router: true,
+      },
+      {
+        agent: "codex",
+        name: ".hidden",
+        enabled: true,
+        homePath: path.join(tmp, "hidden-home"),
+        env: {},
+        prependArgs: [],
+        router: true,
+      },
+      {
+        agent: "codex",
+        name: "alpha",
+        displayName: "Alpha Shadow",
+        enabled: true,
+        shadowHomePath: path.join(tmp, "alpha-shadow"),
+        homePath: path.join(tmp, "alpha-home-ignored"),
+        env: { ALPHA_ENV: "yes" },
+        prependArgs: [],
+        router: true,
+        binaryPath: "/usr/local/bin/codex-alpha",
+      },
+      {
+        agent: "codex",
+        name: "implicit-root",
+        enabled: true,
+        env: {},
+        prependArgs: [],
+        router: true,
+      },
+      {
+        agent: "codex",
+        name: "implicit-home",
+        enabled: true,
+        env: {},
+        prependArgs: [],
+        router: true,
+      },
+    ];
+
+    const listCalls: Array<Parameters<ProfileStoreLike["list"]>[0]> = [];
+    // Intentionally return all entries regardless of opts to verify defensive filtering & sorting too.
+    const profileStore: ProfileStoreLike = {
+      list: (opts) => {
+        listCalls.push(opts);
+        return configs;
+      },
+      get: () => null,
+    };
+
+    const discovered = discoverNamedProfiles("Codex", realHome, spacesDir, profileStore);
+
+    expect(listCalls).toEqual([
+      {
+        agent: "codex",
+        includeDisabled: false,
+        includeDefault: false,
+        includeImplicitDirs: true,
+      },
+    ]);
+
+    expect(discovered).toEqual([
+      {
+        name: "alpha",
+        displayName: "Alpha Shadow",
+        homeDir: path.join(tmp, "alpha-shadow"),
+        env: { ALPHA_ENV: "yes" },
+        binaryPath: "/usr/local/bin/codex-alpha",
+      },
+      {
+        name: "implicit-home",
+        homeDir: implicitHomeSubdir,
+      },
+      {
+        name: "implicit-root",
+        homeDir: implicitRootDir,
+      },
+      {
+        name: "zeta",
+        displayName: "Zeta Profile",
+        homeDir: path.join(tmp, "zeta-home"),
+        env: { ZETA_VAR: "1" },
+        binaryPath: "/usr/local/bin/codex-zeta",
+      },
+    ]);
+
+    // Returned env objects should be defensive clones.
+    discovered[0]!.env!.ALPHA_ENV = "mutated";
+    expect(configs.find((c) => c.name === "alpha")!.env.ALPHA_ENV).toBe("yes");
+  });
+
+  test("UsageCollector threads ProfileStoreLike into discoverNamedProfiles", async () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const spacesDir = path.join(homeDir, ".spaces");
+    mkdirSync(homeDir, { recursive: true });
+    const db = new SpacesStore(path.join(tmp, "spaces.db"));
+
+    try {
+      const workHome = path.join(tmp, "work-shadow");
+      const profileConfigs: HarnessProfileConfig[] = [
+        {
+          agent: "alpha",
+          name: "work",
+          enabled: true,
+          shadowHomePath: workHome,
+          env: { WORK_TOKEN: "secret" },
+          prependArgs: [],
+          router: true,
+        },
+        {
+          agent: "alpha",
+          name: "off",
+          enabled: false,
+          shadowHomePath: path.join(tmp, "off-shadow"),
+          env: {},
+          prependArgs: [],
+          router: true,
+        },
+      ];
+      const profileStore: ProfileStoreLike = {
+        list: () => profileConfigs,
+        get: () => null,
+      };
+
+      const scanCalls: Array<{ homeDir: string; profile?: string; isRealHome: boolean; env?: Record<string, string | undefined> }> = [];
+      const registry = new HarnessPluginRegistry();
+      registry.register(
+        makeFakePlugin({
+          id: "alpha",
+          readUsage: async (opts) => {
+            scanCalls.push({
+              homeDir: opts.homeDir,
+              profile: opts.profile,
+              isRealHome: opts.isRealHome,
+              env: opts.env,
+            });
+            return [];
+          },
+        }),
+      );
+
+      const collector = new UsageCollector({
+        registry,
+        store: db,
+        homeDir,
+        spacesDir,
+        profileStore,
+      });
+
+      await collector.getReport({ force: true });
+      expect(scanCalls).toEqual([
+        { homeDir, profile: undefined, isRealHome: true, env: undefined },
+        { homeDir: workHome, profile: "work", isRealHome: false, env: { WORK_TOKEN: "secret" } },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("annotateQuotaHeadroom", () => {
+  function makeAccount(
+    overrides: Partial<LimitAccount> & { provider: string; identity_key: string },
+  ): LimitAccount {
+    return {
+      profiles: ["default"],
+      source: "oauth",
+      observed_at_ms: 1_700_000_000_000,
+      stale: false,
+      windows: [],
+      ...overrides,
+    };
+  }
+
+  test("marks best account recommended with most_room when >= 20% ahead and marks >= 50% peers ready", () => {
+    const accounts: LimitAccount[] = [
+      makeAccount({
+        provider: "claude",
+        identity_key: "claude:def",
+        profiles: ["default"],
+        windows: [
+          { id: "session", label: "Session", kind: "session", used_percent: 45 },
+          { id: "weekly", label: "Weekly", kind: "weekly", used_percent: 70 },
+        ],
+      }),
+      makeAccount({
+        provider: "claude",
+        identity_key: "claude:work",
+        profiles: ["work"],
+        windows: [
+          { id: "session", label: "Session", kind: "session", used_percent: -10 },
+          { id: "weekly", label: "Weekly", kind: "weekly", used_percent: 15 },
+        ],
+      }),
+      makeAccount({
+        provider: "claude",
+        identity_key: "claude:spare",
+        profiles: ["spare"],
+        windows: [{ id: "session", label: "Session", kind: "session", used_percent: 40 }],
+      }),
+    ];
+
+    annotateQuotaHeadroom(accounts);
+
+    expect(accounts[0]!.recommended).toBeUndefined();
+    expect(accounts[0]!.headroom_hint).toBeUndefined();
+
+    expect(accounts[1]!.recommended).toBe(true);
+    expect(accounts[1]!.headroom_hint).toBe("most_room");
+
+    expect(accounts[2]!.recommended).toBeUndefined();
+    expect(accounts[2]!.headroom_hint).toBe("ready");
+  });
+
+  test("does not set recommended when accounts are within < 20% or only 1 available account exists", () => {
+    const accounts: LimitAccount[] = [
+      makeAccount({
+        provider: "codex",
+        identity_key: "codex:a",
+        profiles: ["default"],
+        windows: [{ id: "session", label: "Session", kind: "session", used_percent: 20 }],
+      }),
+      makeAccount({
+        provider: "codex",
+        identity_key: "codex:b",
+        profiles: ["work"],
+        windows: [{ id: "session", label: "Session", kind: "session", used_percent: 35 }],
+      }),
+      makeAccount({
+        provider: "gemini",
+        identity_key: "gemini:only",
+        profiles: ["default"],
+        recommended: true,
+        headroom_hint: "most_room",
+        windows: [{ id: "session", label: "Session", kind: "session", used_percent: 10 }],
+      }),
+      makeAccount({
+        provider: "gemini",
+        identity_key: "gemini:stale",
+        profiles: ["work"],
+        stale: true,
+        windows: [{ id: "session", label: "Session", kind: "session", used_percent: 95 }],
+      }),
+      makeAccount({
+        provider: "gemini",
+        identity_key: "gemini:empty",
+        profiles: ["empty"],
+        windows: [],
+      }),
+    ];
+
+    annotateQuotaHeadroom(accounts);
+
+    expect(accounts[0]!.recommended).toBeUndefined();
+    expect(accounts[0]!.headroom_hint).toBe("ready");
+    expect(accounts[1]!.recommended).toBeUndefined();
+    expect(accounts[1]!.headroom_hint).toBe("ready");
+
+    expect(accounts[2]!.recommended).toBeUndefined();
+    expect(accounts[2]!.headroom_hint).toBeUndefined();
+    expect(accounts[3]!.recommended).toBeUndefined();
+    expect(accounts[3]!.headroom_hint).toBeUndefined();
+    expect(accounts[4]!.recommended).toBeUndefined();
+    expect(accounts[4]!.headroom_hint).toBeUndefined();
   });
 });

@@ -11,7 +11,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { SPACES_CONFIG_DIR_NAME } from "@spaces/types";
-import type { HarnessProfileConfig } from "./types";
+import type {
+  HarnessProfileConfig,
+  ProfileIsolationMode,
+  ProfileKind,
+  SharedHomeRel,
+} from "./types";
 
 const SHADOW_MARKERS = ["/.spaces/"] as const;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -33,13 +38,27 @@ export interface LoadRouterConfigOptions {
 export interface LoadProfileConfigOptions {
   homeDir?: string;
   spacesDir?: string;
+  env?: Record<string, string | undefined>;
 }
 
-function isRecord(val: unknown): val is Record<string, unknown> {
+export const VALID_PROFILE_KINDS: ReadonlySet<ProfileKind> = new Set([
+  "subscription",
+  "api_key",
+  "router",
+  "custom",
+]);
+
+export const VALID_ISOLATION_MODES: ReadonlySet<ProfileIsolationMode> = new Set([
+  "isolated",
+  "auth_overlay",
+  "credential_only",
+]);
+
+export function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
-function nonEmptyString(val: unknown): string | undefined {
+export function nonEmptyString(val: unknown): string | undefined {
   if (typeof val !== "string") {
     return undefined;
   }
@@ -53,14 +72,17 @@ function containsShadowMarker(targetPath: string): boolean {
 }
 
 /**
- * Unwraps `/.spaces/` shadow-profile home prefixes back to the user's real
- * home directory. Falls back to `$HOME` then `os.homedir()` when `homeDir` is
- * empty.
+ * Unwraps `/.spaces/` (or custom `$SPACES_DIR/profiles/...`) shadow-profile
+ * home prefixes back to the user's real home directory. Falls back to `$HOME`
+ * then `os.homedir()` when `homeDir` is empty.
  */
-export function realHomeDir(homeDir?: string): string {
+export function realHomeDir(
+  homeDir?: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
   let home = (homeDir ?? "").trim();
   if (!home) {
-    home = (process.env.HOME ?? "").trim();
+    home = (env.HOME ?? "").trim();
   }
   if (!home) {
     home = os.homedir();
@@ -80,6 +102,32 @@ export function realHomeDir(homeDir?: string): string {
   if (earliest > 0) {
     return home.slice(0, earliest);
   }
+
+  const rawSpacesDir = (env.SPACES_DIR ?? process.env.SPACES_DIR ?? "").trim();
+  if (rawSpacesDir) {
+    const normSpaces = rawSpacesDir.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (
+      normSpaces &&
+      (normalized === `${normSpaces}/profiles` ||
+        normalized.startsWith(`${normSpaces}/profiles/`))
+    ) {
+      const rawEnvHome = (env.HOME ?? process.env.HOME ?? "").trim();
+      if (rawEnvHome) {
+        const trimmedEnvHome = rawEnvHome.replace(/[\\/]+$/, "") || rawEnvHome;
+        const normEnvHome = trimmedEnvHome.replaceAll("\\", "/");
+        if (
+          normEnvHome &&
+          (normSpaces === normEnvHome ||
+            normEnvHome === "/" ||
+            normSpaces.startsWith(`${normEnvHome}/`))
+        ) {
+          return trimmedEnvHome;
+        }
+      }
+      return os.homedir();
+    }
+  }
+
   return home;
 }
 
@@ -213,7 +261,7 @@ function resolveXdgConfigHome(
  */
 export function loadRouterConfig(opts?: LoadRouterConfigOptions): RouterConfig {
   const env = opts?.env ?? process.env;
-  const realHome = realHomeDir(env.HOME);
+  const realHome = realHomeDir(env.HOME, env);
   const configHome = resolveXdgConfigHome(opts, env, realHome);
   const envFilePath = path.join(configHome, "ai", "model-router.env");
 
@@ -267,7 +315,7 @@ function normalizeStringArray(raw: unknown): string[] {
   return raw.filter((item): item is string => typeof item === "string");
 }
 
-function normalizeProfileObject(
+export function normalizeProfileObject(
   raw: Record<string, unknown>,
   agent: string,
   name: string,
@@ -308,6 +356,18 @@ function normalizeProfileObject(
   const router = typeof raw.router === "boolean" ? raw.router : true;
   const overlay = typeof raw.overlay === "boolean" ? raw.overlay : undefined;
 
+  const rawKind = nonEmptyString(raw.kind);
+  const kind =
+    rawKind && VALID_PROFILE_KINDS.has(rawKind as ProfileKind)
+      ? (rawKind as ProfileKind)
+      : undefined;
+
+  const rawIsolationMode = nonEmptyString(raw.isolation_mode);
+  const isolationMode =
+    rawIsolationMode && VALID_ISOLATION_MODES.has(rawIsolationMode as ProfileIsolationMode)
+      ? (rawIsolationMode as ProfileIsolationMode)
+      : undefined;
+
   const config: HarnessProfileConfig = {
     agent: resolvedAgent,
     name: resolvedName,
@@ -321,6 +381,8 @@ function normalizeProfileObject(
   if (homePath !== undefined) config.homePath = homePath;
   if (shadowHomePath !== undefined) config.shadowHomePath = shadowHomePath;
   if (overlay !== undefined) config.overlay = overlay;
+  if (kind !== undefined) config.kind = kind;
+  if (isolationMode !== undefined) config.isolationMode = isolationMode;
   return config;
 }
 
@@ -340,7 +402,7 @@ function readJsonRecord(filePath: string): Record<string, unknown> | null {
   }
 }
 
-function parseQualifiedProfileRef(
+export function parseQualifiedProfileRef(
   agent: string,
   profileName: string,
 ): { agent: string; name: string } | null {
@@ -376,11 +438,16 @@ export function loadProfileConfig(
     return null;
   }
 
-  const realHome = realHomeDir(opts?.homeDir);
+  const env = opts?.env ?? process.env;
+  const realHome = realHomeDir(opts?.homeDir, env);
   const explicitSpacesDir = (opts?.spacesDir ?? "").trim();
+  const envSpacesDir = opts?.env ? (opts.env.SPACES_DIR ?? "").trim() : "";
   const spacesDir =
     explicitSpacesDir ||
-    (opts?.homeDir ? path.join(realHome, SPACES_CONFIG_DIR_NAME) : defaultSpacesDir(realHome));
+    envSpacesDir ||
+    (opts?.homeDir
+      ? path.join(realHome, SPACES_CONFIG_DIR_NAME)
+      : defaultSpacesDir(realHome, env));
 
   const spacesProfilePath = path.join(
     spacesDir,
@@ -462,6 +529,7 @@ export function isSharedDefaultHomePath(
   candidateHomePath: string,
   realHome: string,
   env: Record<string, string | undefined> = process.env,
+  sharedHomeRel?: SharedHomeRel,
 ): boolean {
   const trimmed = candidateHomePath.trim();
   if (!trimmed || !realHome) {
@@ -473,7 +541,7 @@ export function isSharedDefaultHomePath(
 
   const normAgent = agent.trim().toLowerCase();
   const resolved = path.resolve(expandHomePath(trimmed, realHome));
-  const sharedSpec = DEFAULT_SHARED_HOME_RELS[normAgent];
+  const sharedSpec = sharedHomeRel ?? DEFAULT_SHARED_HOME_RELS[normAgent];
   if (sharedSpec) {
     const base =
       sharedSpec.base === "data" ? path.join(realHome, ".local", "share") : realHome;
@@ -493,12 +561,13 @@ export function effectiveProfileHomePath(
   profile: HarnessProfileConfig | null,
   realHome: string,
   env: Record<string, string | undefined> = process.env,
+  sharedHomeRel?: SharedHomeRel,
 ): string | undefined {
   const raw = profile?.homePath?.trim();
   if (!raw) {
     return undefined;
   }
-  if (isSharedDefaultHomePath(agent, raw, realHome, env)) {
+  if (isSharedDefaultHomePath(agent, raw, realHome, env, sharedHomeRel)) {
     return undefined;
   }
   return raw;

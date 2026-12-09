@@ -14,6 +14,7 @@ use crate::commands::handoff::HandoffArgs;
 use crate::commands::hooks::SpaceHooksArgs;
 use crate::commands::ls::LsArgs;
 use crate::commands::panes::PanesArgs;
+use crate::commands::profile::ProfileArgs;
 use crate::commands::prompt::{PromptArgs, ReadArgs};
 use crate::commands::resurrect::ResurrectArgs;
 use crate::commands::search::SearchArgs;
@@ -81,6 +82,9 @@ pub enum Command {
     Daemon(DaemonArgs),
     /// Save, restore, and list persisted space snapshots
     Resurrect(ResurrectArgs),
+    /// Manage harness profiles (list, show, create, remove, doctor)
+    #[command(alias = "profiles")]
+    Profile(ProfileArgs),
     /// Print an idempotent interactive shell hook for zsh, bash, or fish
     #[command(name = "shell-init")]
     ShellInit(ShellInitArgs),
@@ -215,6 +219,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Command::Prompt(args) => commands::prompt::run_prompt(client, args).await,
         Command::Read(args) => commands::prompt::run_read(client, args).await,
         Command::Resurrect(args) => commands::resurrect::run(client, args, cli.json).await,
+        Command::Profile(args) => commands::profile::run(client, args, cli.json).await,
         Command::PtyHost
         | Command::Shim(_)
         | Command::SpaceHooks(_)
@@ -359,7 +364,7 @@ mod tests {
         match cli.command {
             Command::Handoff(args) => {
                 assert_eq!(args.thread_id, "thr_1");
-                assert_eq!(args.to, OwnerKindArg::Agent);
+                assert_eq!(args.to, Some(OwnerKindArg::Agent));
                 assert_eq!(args.id.as_deref(), Some("coordinator"));
                 assert!(args.force);
                 assert_eq!(args.reason, Some(HandoffReasonArg::AgentClaim));
@@ -501,6 +506,8 @@ mod tests {
         assert!(Cli::try_parse_from(["spaces", "resurrect", "autosave", "--force"]).is_ok());
         assert!(Cli::try_parse_from(["spaces", "resurrect", "auto-restore"]).is_ok());
         assert!(Cli::try_parse_from(["spaces", "resurrect", "restore", "dev"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "profile", "ls", "--agent", "claude"]).is_ok());
+        assert!(Cli::try_parse_from(["spaces", "profiles", "doctor", "--json"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "spaces",

@@ -1,14 +1,16 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import * as path from "node:path";
 import type { PlanConfig, UsageReport } from "@spaces/types";
+import { createProfileStore } from "../plugins/profile-store";
 import {
   defaultSpacesDir,
-  loadProfileConfig,
   realHomeDir,
 } from "../plugins/profiles";
 import type { HarnessPluginRegistry } from "../plugins/registry";
 import type {
   HarnessPlugin,
+  HarnessProfileConfig,
+  ProfileKind,
   UsageFileCache,
   UsageRecordInput,
 } from "../plugins/types";
@@ -21,6 +23,16 @@ const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_MAX_WORKERS = 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export interface ProfileStoreLike {
+  list(opts?: {
+    agent?: string;
+    includeDisabled?: boolean;
+    includeDefault?: boolean;
+    includeImplicitDirs?: boolean;
+  }): HarnessProfileConfig[];
+  get(agent: string, name: string): HarnessProfileConfig | null;
+}
+
 export interface UsageCollectorOptions {
   registry: HarnessPluginRegistry;
   store: SpacesStore;
@@ -32,6 +44,7 @@ export interface UsageCollectorOptions {
   maxWorkers?: number;
   plans?: readonly PlanConfig[];
   now?: () => number;
+  profileStore?: ProfileStoreLike;
 }
 
 export interface GetUsageReportOptions {
@@ -43,69 +56,82 @@ export interface GetUsageReportOptions {
 export interface DiscoveredProfile {
   name: string;
   displayName?: string;
+  kind?: ProfileKind;
   homeDir: string;
   env?: Record<string, string>;
   binaryPath?: string;
 }
 
+function resolveProfileHome(
+  spacesDir: string,
+  normAgent: string,
+  name: string,
+  cfg?: HarnessProfileConfig | null,
+): string {
+  const shadow = cfg?.shadowHomePath?.trim();
+  if (shadow) {
+    return shadow;
+  }
+  const home = cfg?.homePath?.trim();
+  if (home) {
+    return home;
+  }
+  const profileRoot = path.join(spacesDir, "profiles", normAgent, name);
+  const defaultHomeSubdir = path.join(profileRoot, "home");
+  return existsSync(defaultHomeSubdir) ? defaultHomeSubdir : profileRoot;
+}
+
+function toDiscoveredProfile(
+  spacesDir: string,
+  normAgent: string,
+  name: string,
+  cfg?: HarnessProfileConfig | null,
+): DiscoveredProfile {
+  return {
+    name,
+    ...(cfg?.displayName ? { displayName: cfg.displayName } : {}),
+    ...(cfg?.kind ? { kind: cfg.kind } : {}),
+    homeDir: resolveProfileHome(spacesDir, normAgent, name, cfg),
+    ...(cfg?.env && Object.keys(cfg.env).length > 0 ? { env: { ...cfg.env } } : {}),
+    ...(cfg?.binaryPath ? { binaryPath: cfg.binaryPath } : {}),
+  };
+}
+
 /**
- * Discovers enabled named profiles for `agentId` under
- * `<spacesDir>/profiles/<agentId>/<name>`.
+ * Discovers enabled named profiles for `agentId` via `profileStore` (when
+ * provided) or under `<spacesDir>/profiles/<agentId>/<name>`.
  */
 export function discoverNamedProfiles(
   agentId: string,
   realHome: string,
   spacesDir: string,
+  profileStore?: ProfileStoreLike,
 ): DiscoveredProfile[] {
   const normAgent = agentId.trim().toLowerCase();
   if (!normAgent || !realHome) {
     return [];
   }
 
-  const root = path.join(spacesDir, "profiles", normAgent);
-  if (!existsSync(root)) {
-    return [];
-  }
-
-  let entries;
-  try {
-    entries = readdirSync(root, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
+  const store = profileStore ?? createProfileStore({ homeDir: realHome, spacesDir });
+  const configs = store.list({
+    agent: normAgent,
+    includeDisabled: false,
+    includeDefault: false,
+    includeImplicitDirs: true,
+  });
   const seen = new Set<string>();
   const out: DiscoveredProfile[] = [];
 
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const name = entry.name.trim();
+  for (const cfg of configs) {
+    const name = cfg.name.trim();
     if (!name || name === "default" || name.startsWith(".") || seen.has(name)) {
       continue;
     }
-    seen.add(name);
-
-    const cfg = loadProfileConfig(normAgent, name, { homeDir: realHome, spacesDir });
-    if (cfg && !cfg.enabled) {
+    if (!cfg.enabled) {
       continue;
     }
-
-    const profileRoot = path.join(root, name);
-    const defaultHomeSubdir = path.join(profileRoot, "home");
-    const resolvedHome =
-      cfg?.shadowHomePath ??
-      cfg?.homePath ??
-      (existsSync(defaultHomeSubdir) ? defaultHomeSubdir : profileRoot);
-
-    out.push({
-      name,
-      ...(cfg?.displayName ? { displayName: cfg.displayName } : {}),
-      homeDir: resolvedHome,
-      ...(cfg && Object.keys(cfg.env).length > 0 ? { env: { ...cfg.env } } : {}),
-      ...(cfg?.binaryPath ? { binaryPath: cfg.binaryPath } : {}),
-    });
+    seen.add(name);
+    out.push(toDiscoveredProfile(spacesDir, normAgent, name, cfg));
   }
 
   out.sort((a, b) => a.name.localeCompare(b.name));
@@ -163,6 +189,7 @@ export class UsageCollector {
   private readonly maxWorkers: number;
   private readonly plans?: readonly PlanConfig[];
   private readonly now: () => number;
+  private readonly profileStore?: ProfileStoreLike;
 
   private cached: UsageReport | null = null;
   private cachedAtMs = 0;
@@ -180,6 +207,7 @@ export class UsageCollector {
     this.maxWorkers = Math.max(1, opts.maxWorkers ?? DEFAULT_MAX_WORKERS);
     this.plans = opts.plans;
     this.now = opts.now ?? Date.now;
+    this.profileStore = opts.profileStore;
   }
 
   async getReport(opts: GetUsageReportOptions = {}): Promise<UsageReport> {
@@ -267,7 +295,7 @@ export class UsageCollector {
           isRealHome: true,
         });
       }
-      for (const prof of discoverNamedProfiles(providerId, realHome, spacesDir)) {
+      for (const prof of discoverNamedProfiles(providerId, realHome, spacesDir, this.profileStore)) {
         if (prof.homeDir && prof.homeDir !== realHome) {
           jobs.push({
             plugin,

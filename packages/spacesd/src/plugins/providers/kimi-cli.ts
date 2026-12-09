@@ -14,6 +14,7 @@ import {
   unsupportedHeadless,
   type StandardLaunchConfig,
 } from "../helpers/launch";
+import { SHARED_SKILLS_DOTFILES_REL } from "../helpers/overlay";
 import { realHomeDir } from "../profiles";
 import type {
   ConversationListOptions,
@@ -41,6 +42,27 @@ export const KIMI_CLI_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".kimi/mcp.json", ".kimi/config.toml"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".kimi" },
+    overlayLinks: [
+      {
+        shadowRel: "config.toml",
+        homeRel: path.join(".kimi", "config.toml"),
+        dotfilesRel: path.join("kimi-cli", ".kimi", "config.toml"),
+      },
+      {
+        shadowRel: "mcp.json",
+        homeRel: path.join(".kimi", "mcp.json"),
+        dotfilesRel: path.join("kimi-cli", ".kimi", "mcp.json"),
+      },
+      {
+        shadowRel: "skills",
+        homeRel: path.join(".kimi", "skills"),
+        dotfilesRel: SHARED_SKILLS_DOTFILES_REL,
+        dirOnly: true,
+      },
+    ],
+  },
 };
 
 const KIMI_CLI_LAUNCH_CONFIG: StandardLaunchConfig = {

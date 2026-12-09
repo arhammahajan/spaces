@@ -33,6 +33,27 @@ export const COPILOT_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".copilot/mcp-config.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".copilot" },
+    overlayLinks: [
+      {
+        shadowRel: path.join("hooks", "zellij.json"),
+        homeRel: path.join(".copilot", "hooks", "zellij.json"),
+        dotfilesRel: path.join("copilot", ".copilot", "hooks", "zellij.json"),
+        base: true,
+      },
+      {
+        shadowRel: "settings.json",
+        homeRel: path.join(".copilot", "settings.json"),
+        dotfilesRel: path.join("copilot", ".copilot", "settings.json"),
+      },
+      {
+        shadowRel: "mcp-config.json",
+        homeRel: path.join(".copilot", "mcp-config.json"),
+        dotfilesRel: path.join("copilot", ".copilot", "mcp-config.json"),
+      },
+    ],
+  },
 };
 
 const COPILOT_LAUNCH_CONFIG: StandardLaunchConfig = {

@@ -25,8 +25,10 @@ import {
   type Status,
   type Window,
 } from "@spaces/types";
+import { createProfileStore } from "../plugins/profile-store";
 import { realHomeDir } from "../plugins/profiles";
 import type { HarnessPluginRegistry } from "../plugins/registry";
+import type { HarnessProfileConfig } from "../plugins/types";
 import {
   Arbitrator,
   commandName,
@@ -135,13 +137,33 @@ export interface BackendServiceOptions {
   titleRefreshIntervalMs?: number;
   /** Optional binary lookup override for in-process harness discovery tests. */
   resolveBinary?: (binaryName: string) => string | null;
+  /** Optional unified profile store for profile discovery. */
+  profileStore?: {
+    list(opts?: {
+      agent?: string;
+      includeDisabled?: boolean;
+      includeDefault?: boolean;
+      includeImplicitDirs?: boolean;
+    }): HarnessProfileConfig[];
+  };
   /** Injectable clock for deterministic tests. */
   now?: () => number;
 }
 
 const DEFAULT_AUTOSAVE_INTERVAL_MS = 30_000;
 const DEFAULT_SCREEN_CAPTURE_INTERVAL_MS = 1_000;
-const DEFAULT_TITLE_REFRESH_INTERVAL_MS = 15_000;
+const KITTY_GRAPHICS_APC_TITLE_RE =
+  /^G[A-Za-z0-9_]+=[A-Za-z0-9_-]+(?:,[A-Za-z0-9_]+=[A-Za-z0-9_-]+)*(?:;[A-Za-z0-9+/=]*)?$/;
+
+function sanitizeTmuxPaneTitle(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || KITTY_GRAPHICS_APC_TITLE_RE.test(trimmed)) {
+    return "";
+  }
+  return raw;
+}
+
+const DEFAULT_TITLE_REFRESH_INTERVAL_MS = 2_000;
 const DEFAULT_CAPTURE_LINES = 80;
 const MAX_CAPTURE_PANES = 24;
 const MAX_CAPTURE_CONCURRENCY = 8;
@@ -322,6 +344,14 @@ export class BackendService {
   ) => Promise<Record<string, string>>;
   private readonly titleRefreshIntervalMs: number;
   private readonly resolveBinaryFn: (binaryName: string) => string | null;
+  private readonly profileStore?: {
+    list(opts?: {
+      agent?: string;
+      includeDisabled?: boolean;
+      includeDefault?: boolean;
+      includeImplicitDirs?: boolean;
+    }): HarnessProfileConfig[];
+  };
   private readonly now: () => number;
   private lastAutosaveMs = 0;
   private lastScreenCaptureMs = 0;
@@ -329,6 +359,7 @@ export class BackendService {
   private lastTitlesAtMs = 0;
   private cachedTitles = new Map<string, string>();
   private cachedTitleQueries = new Map<string, ConversationTitleQuery>();
+  private cachedTitleSignatures = new Map<string, string>();
   private recordedLiveProfiles = new Map<string, string>();
   private gitRefreshInFlight = false;
 
@@ -359,6 +390,7 @@ export class BackendService {
     this.titleRefreshIntervalMs =
       options.titleRefreshIntervalMs ?? DEFAULT_TITLE_REFRESH_INTERVAL_MS;
     this.resolveBinaryFn = options.resolveBinary ?? ((bin) => this.defaultResolveBinary(bin));
+    this.profileStore = options.profileStore;
     this.arbitrator = new Arbitrator({
       registry: this.registry,
       procIsLive: this.procIsLiveFn,
@@ -949,6 +981,7 @@ export class BackendService {
     }
 
     await this.populateSessionStoreTitles(spaces, nowMs);
+    this.applyPluginAssignedOscTitles(spaces);
 
     const newlyDone = this.arbitrator.takeNewlyDone();
     if (readings === undefined && this.enableScreenDetection) {
@@ -981,6 +1014,39 @@ export class BackendService {
           plugin.spec.binary.trim().toLowerCase() === lowerTitle
         ) {
           pane.title = "";
+        }
+      }
+    }
+  }
+
+  private applyPluginAssignedOscTitles(spaces: Space[]): void {
+    if (!this.plugins) {
+      return;
+    }
+    const norm = (s: string | null | undefined): string =>
+      (s ?? "").replace(/\s+/g, " ").trim();
+    for (const sp of spaces) {
+      for (const pane of sp.panes) {
+        if (pane.is_dead || !pane.app.trim() || !pane.title.trim()) {
+          continue;
+        }
+        const plugin = this.plugins.get(pane.app);
+        if (!plugin?.extractAssignedOscTitle) {
+          continue;
+        }
+        const assigned = plugin.extractAssignedOscTitle(pane.title).trim();
+        if (!assigned) {
+          continue;
+        }
+        const current = norm(pane.conversation_title);
+        const screenPrompt = norm(pane.screen_title);
+        const hookTitle = norm(pane.hook?.title);
+        const isPreliminaryPrompt =
+          current === "" ||
+          (screenPrompt !== "" && current === screenPrompt) ||
+          (hookTitle !== "" && current === hookTitle);
+        if (isPreliminaryPrompt) {
+          pane.conversation_title = assigned;
         }
       }
     }
@@ -1088,6 +1154,7 @@ export class BackendService {
     }
 
     const queries: ConversationTitleQuery[] = [];
+    const querySignatures = new Map<string, string>();
     const skipped: string[] = [];
     const exactSidPanes = new Set<string>();
     const minUpdatedAtMs: Record<string, number> = {};
@@ -1207,12 +1274,17 @@ export class BackendService {
           cwd: pane.cwd,
           session_id: sid,
         });
+        querySignatures.set(
+          pane.id,
+          `${pane.status}\0${pane.title.trim()}\0${pane.hook?.event ?? ""}`,
+        );
       }
     }
 
     for (const id of skipped) {
       this.cachedTitles.delete(id);
       this.cachedTitleQueries.delete(id);
+      this.cachedTitleSignatures.delete(id);
     }
 
     if (queries.length === 0) {
@@ -1235,6 +1307,10 @@ export class BackendService {
           useCache = false;
           break;
         }
+        if (this.cachedTitleSignatures.get(q.key) !== querySignatures.get(q.key)) {
+          useCache = false;
+          break;
+        }
         const cached = this.cachedTitles.get(q.key);
         if (!cached || cached.trim() === "") {
           useCache = false;
@@ -1254,6 +1330,7 @@ export class BackendService {
           for (const q of queries) {
             this.cachedTitles.set(q.key, fetched[q.key] ?? "");
             this.cachedTitleQueries.set(q.key, q);
+            this.cachedTitleSignatures.set(q.key, querySignatures.get(q.key) ?? "");
           }
         }
       } catch {
@@ -1305,7 +1382,7 @@ export class BackendService {
       }
     }
 
-    const diskProfiles = discoverDiskProfiles(this.spacesDir);
+    const diskProfiles = discoverDiskProfiles(this.spacesDir, this.profileStore);
 
     if (!usedExplicitFile && this.plugins) {
       rawEntries = this.mergeDiscoveredPluginHarnesses(rawEntries, diskProfiles);
@@ -1989,7 +2066,7 @@ export class BackendService {
       window_id: p.windowId,
       window_index: p.windowIndex,
       window_name: p.windowName,
-      title: p.title,
+      title: sanitizeTmuxPaneTitle(p.title),
       conversation_title: convTitle,
       base_conv_title: convTitle,
       screen_title: "",
@@ -2095,65 +2172,57 @@ function normalizeHarnessEntry(raw: unknown): HarnessEntry | null {
   };
 }
 
-function discoverDiskProfiles(spacesDir: string): Map<string, HarnessProfile[]> {
+function pushDiscoveredProfile(
+  out: Map<string, HarnessProfile[]>,
+  agent: string,
+  name: string,
+  displayName: string,
+): void {
+  const list = out.get(agent) ?? [];
+  if (!list.some((existing) => existing.name.toLowerCase() === name.toLowerCase())) {
+    list.push({
+      name,
+      display_name: displayName || name,
+      source: "store",
+      agent,
+    });
+    out.set(agent, list);
+  }
+}
+
+function discoverDiskProfiles(
+  spacesDir: string,
+  profileStore?: {
+    list(opts?: {
+      agent?: string;
+      includeDisabled?: boolean;
+      includeDefault?: boolean;
+      includeImplicitDirs?: boolean;
+    }): HarnessProfileConfig[];
+  },
+): Map<string, HarnessProfile[]> {
   const out = new Map<string, HarnessProfile[]>();
-  const root = path.join(spacesDir, "profiles");
-  if (!existsSync(root)) {
-    return out;
-  }
-
-  let agentDirs;
-  try {
-    agentDirs = readdirSync(root, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const agentEntry of agentDirs) {
-    if (!agentEntry.isDirectory()) {
+  const store = profileStore ?? createProfileStore({ spacesDir });
+  const configs = store.list({
+    includeDisabled: false,
+    includeDefault: false,
+    includeImplicitDirs: false,
+  });
+  for (const cfg of configs) {
+    if (!cfg.enabled) {
       continue;
     }
-    const agent = agentEntry.name.trim().toLowerCase();
-    if (!agent) {
+    const agent = asNonEmptyString(cfg.agent).toLowerCase();
+    const profName = asNonEmptyString(cfg.name);
+    if (!agent || !profName || profName.toLowerCase() === "default") {
       continue;
     }
-    let profDirs;
-    try {
-      profDirs = readdirSync(path.join(root, agentEntry.name), { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const profEntry of profDirs) {
-      if (!profEntry.isDirectory()) {
-        continue;
-      }
-      const profName = profEntry.name.trim();
-      if (!profName || profName.toLowerCase() === "default") {
-        continue;
-      }
-      const profPath = path.join(root, agentEntry.name, profEntry.name, "profile.json");
-      if (!existsSync(profPath)) {
-        continue;
-      }
-      try {
-        const parsed = JSON.parse(readFileSync(profPath, "utf8")) as Record<string, unknown>;
-        if (parsed.enabled === false) {
-          continue;
-        }
-        const list = out.get(agent) ?? [];
-        if (!list.some((existing) => existing.name.toLowerCase() === profName.toLowerCase())) {
-          list.push({
-            name: profName,
-            display_name: asNonEmptyString(parsed.display_name) || profName,
-            source: "store",
-            agent,
-          });
-          out.set(agent, list);
-        }
-      } catch {
-        // Ignore unreadable profile.json files.
-      }
-    }
+    pushDiscoveredProfile(
+      out,
+      agent,
+      profName,
+      asNonEmptyString(cfg.displayName) || profName,
+    );
   }
-
   return out;
 }

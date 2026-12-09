@@ -6,6 +6,7 @@ pub mod hooks;
 pub mod ls;
 pub mod next;
 pub mod panes;
+pub mod profile;
 pub mod prompt;
 pub mod resurrect;
 pub mod search;

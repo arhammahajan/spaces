@@ -22,6 +22,7 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   expandTilde,
+  prepareStandardProfileHome,
   runStandardStopAndFlush,
 } from "../helpers/launch";
 import {
@@ -32,6 +33,7 @@ import {
 import {
   defaultSpacesDir,
   effectiveProfileHomePath,
+  ensureRestoreEnvScript,
   loadEffectiveProfileConfig,
   loadProfileConfig,
   loadRouterConfig,
@@ -55,6 +57,7 @@ import {
   type InteractiveLaunchSpec,
   type LimitUnavailableReason,
   type ParsedLogMessage,
+  type ProfilePrepareContext,
   type ProviderUsageLimits,
   type QuotaQuery,
   type StopAndFlushOptions,
@@ -103,6 +106,34 @@ export const ANTIGRAVITY_PLUGIN_SPEC: HarnessPluginSpec = {
     ".gemini/config/mcp_config.json",
     ".gemini/antigravity-cli/settings.json",
   ],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".gemini" },
+    overlayLinks: [
+      {
+        shadowRel: path.join(".gemini", "config", "hooks.json"),
+        homeRel: path.join(".gemini", "config", "hooks.json"),
+        dotfilesRel: path.join("antigravity", ".gemini", "config", "hooks.json"),
+        base: true,
+      },
+      {
+        shadowRel: path.join(".gemini", "config", "mcp_config.json"),
+        homeRel: path.join(".gemini", "config", "mcp_config.json"),
+        dotfilesRel: path.join("antigravity", ".gemini", "config", "mcp_config.json"),
+      },
+      {
+        shadowRel: path.join(".gemini", "config", "skills"),
+        homeRel: path.join(".gemini", "config", "skills"),
+        dotfilesRel: path.join("agents", ".agents", "skills"),
+        dirOnly: true,
+      },
+      {
+        shadowRel: path.join(".gemini", "skills"),
+        homeRel: path.join(".gemini", "skills"),
+        dotfilesRel: path.join("agents", ".agents", "skills"),
+        dirOnly: true,
+      },
+    ],
+  },
 };
 
 /**
@@ -898,7 +929,13 @@ export class AntigravityPlugin implements HarnessPlugin {
     const routerEnabled =
       req.noRouter === true ? false : profile ? profile.router : true;
 
-    const effectiveHome = effectiveProfileHomePath(this.spec.id, profile, baseHome, reqEnv);
+    const effectiveHome = effectiveProfileHomePath(
+      this.spec.id,
+      profile,
+      baseHome,
+      reqEnv,
+      this.spec.profileLayout?.sharedHomeRel,
+    );
     let shadowHome: string | undefined;
     if (profile?.shadowHomePath) {
       shadowHome = profile.shadowHomePath;
@@ -1031,7 +1068,15 @@ export class AntigravityPlugin implements HarnessPlugin {
       unsetEnv: Array.from(new Set(unsetEnv)).filter((k) => !Object.hasOwn(env, k)),
       cwd: req.cwd,
       ...(shadowHome ? { shadowHome } : {}),
+      ...(profile?.overlay !== undefined ? { overlay: profile.overlay } : {}),
     };
+  }
+
+  prepareProfileHome(ctx: ProfilePrepareContext): void {
+    prepareStandardProfileHome(this.spec, ctx);
+    if (ctx.launch.env.BASH_ENV?.endsWith("/harness-restore-env.sh")) {
+      ctx.launch.env.BASH_ENV = ensureRestoreEnvScript(ctx.spacesDir);
+    }
   }
 
   startHeadless(_req: HeadlessStartRequest): HeadlessSession {

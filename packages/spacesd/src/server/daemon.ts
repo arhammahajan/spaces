@@ -151,11 +151,13 @@ import { canonicalAgent as canonicalHookAgent, HookIngestor } from "../hooks/ing
 import { OpenCodeSseManager, type OpenCodeWatchTarget } from "../hooks/opencode-sse";
 import { computeStatusBar } from "../hooks/statusbar";
 import { IssueTrackerRegistry } from "../issues/registry";
-import { materializeShadowConfigOverlay } from "../plugins/overlay";
-import { ensureRestoreEnvScript, loadEffectiveProfileConfig, realHomeDir } from "../plugins/profiles";
+import { prepareStandardProfileHome } from "../plugins/helpers/launch";
+import { createProfileStore } from "../plugins/profile-store";
+import { realHomeDir } from "../plugins/profiles";
 import { createDefaultPluginRegistry } from "../plugins/providers/index";
 import type { HarnessPluginRegistry } from "../plugins/registry";
 import type { DeltaCursor, HeadlessSession } from "../plugins/types";
+import { handleProfileRpc } from "./profile-rpc";
 import { loadShared } from "../shared/index";
 import {
   SpacesStore,
@@ -1792,6 +1794,111 @@ export class SpacesDaemon {
         return this.backend.autoRestoreSpaces();
       }
 
+      case "profile.list":
+      case "profile.get":
+      case "profile.upsert":
+      case "profile.remove":
+      case "profile.doctor": {
+        const profileStore = createProfileStore({
+          spacesDir: this.spacesDir,
+          knownAgents: (agent) => this.plugins.get(agent)?.spec.id,
+        });
+        try {
+          return handleProfileRpc(method, params, profileStore, {
+            normalizeAgent: (agent) =>
+              this.plugins.get(agent)?.spec.id ?? agent.trim().toLowerCase(),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new RpcFailure(RPC_INVALID_PARAMS, msg);
+        }
+      }
+
+      case "profile.transfer_session": {
+        const p = requireObject<{
+          thread_id?: string;
+          target_profile?: string;
+          overwrite?: boolean;
+        }>(params, "profile.transfer_session params required");
+        const threadId = requireNonEmptyString(
+          p.thread_id,
+          "profile.transfer_session requires thread_id",
+        );
+        const targetProfile = requireNonEmptyString(
+          p.target_profile,
+          "profile.transfer_session requires target_profile",
+        );
+        const overwrite = Boolean(p.overwrite);
+        const thread = this.requireThread(threadId);
+        const plugin = this.plugins.get(thread.agent);
+        if (!plugin || !plugin.transferSession) {
+          throw new RpcFailure(
+            RPC_INVALID_PARAMS,
+            `session transfer is not supported for agent "${thread.agent}"`,
+          );
+        }
+        const sessionId = (thread.vendor_session_id ?? "").trim();
+        if (!sessionId) {
+          throw new RpcFailure(
+            RPC_INVALID_PARAMS,
+            `thread ${threadId} has no vendor_session_id to transfer`,
+          );
+        }
+        const baseHome = realHomeDir();
+        const fromProfile = (thread.profile ?? "").trim() || "default";
+        const fromLaunch = plugin.buildInteractiveLaunch({
+          cwd: thread.cwd,
+          ...(fromProfile !== "default" ? { profile: fromProfile } : {}),
+          homeDir: baseHome,
+          spacesDir: this.spacesDir,
+        });
+        const toLaunch = plugin.buildInteractiveLaunch({
+          cwd: thread.cwd,
+          ...(targetProfile !== "default" ? { profile: targetProfile } : {}),
+          homeDir: baseHome,
+          spacesDir: this.spacesDir,
+        });
+        const prepareCtx = {
+          launch: toLaunch,
+          realHome: baseHome,
+          spacesDir: this.spacesDir,
+          env: process.env,
+          ...(targetProfile !== "default" ? { profileName: targetProfile } : {}),
+        };
+        if (plugin.prepareProfileHome) {
+          plugin.prepareProfileHome(prepareCtx);
+        } else {
+          prepareStandardProfileHome(plugin.spec, prepareCtx);
+        }
+        const fromConfigDir = fromLaunch.configDir ?? fromLaunch.shadowHome ?? baseHome;
+        const toConfigDir = toLaunch.configDir ?? toLaunch.shadowHome ?? baseHome;
+        try {
+          const result = plugin.transferSession({
+            sessionId,
+            fromConfigDir,
+            toConfigDir,
+            cwd: thread.cwd,
+            overwrite,
+          });
+          this.store.updateThread(thread.id, {
+            profile: targetProfile === "default" ? null : targetProfile,
+          });
+          return {
+            thread_id: thread.id,
+            agent: plugin.spec.id,
+            session_id: sessionId,
+            from_profile: fromProfile,
+            target_profile: targetProfile,
+            root_path: result.rootPath,
+            copied_files: result.copiedFiles,
+            skipped_existing: result.skippedExisting,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new RpcFailure(RPC_INVALID_PARAMS, msg);
+        }
+      }
+
       case RPC_METHODS.PTY_SPAWN: {
         const p = requireObject<PtySpawnParams>(params, "pty.spawn params required");
         const threadId = requireNonEmptyString(p.thread_id, "pty.spawn requires thread_id");
@@ -2719,35 +2826,24 @@ export class SpacesDaemon {
     });
 
     const baseHome = realHomeDir();
-    if (launch.shadowHome) {
-      try {
-        mkdirSync(launch.shadowHome, { recursive: true });
-        if (baseHome) {
-          const { profile } = loadEffectiveProfileConfig(plugin.spec.id, thread.profile, {
-            homeDir: baseHome,
-            spacesDir: this.spacesDir,
-          });
-          materializeShadowConfigOverlay({
-            agent: plugin.spec.id,
-            shadowHome: launch.shadowHome,
-            realHome: baseHome,
-            env: launchEnv,
-            overlay: profile?.overlay,
-          });
-        }
-      } catch {
-        // Best-effort shadow home directory and shared config overlay creation.
+    const prepareCtx = {
+      launch,
+      realHome: baseHome,
+      spacesDir: this.spacesDir,
+      env: launchEnv,
+      ...(thread.profile ? { profileName: thread.profile } : {}),
+    };
+    try {
+      if (plugin.prepareProfileHome) {
+        plugin.prepareProfileHome(prepareCtx);
+      } else {
+        prepareStandardProfileHome(plugin.spec, prepareCtx);
       }
+    } catch {
+      // Best-effort shadow home directory and shared config overlay preparation.
     }
 
     const env: Record<string, string> = { ...launch.env };
-    if (env.BASH_ENV && env.BASH_ENV.endsWith("/harness-restore-env.sh")) {
-      try {
-        env.BASH_ENV = ensureRestoreEnvScript(this.spacesDir);
-      } catch {
-        // Best-effort restore script materialization.
-      }
-    }
     if (baseHome) {
       const dataHome = path.join(baseHome, ".local", "share");
       const extraPathDirs = [

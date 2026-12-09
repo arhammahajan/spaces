@@ -1,8 +1,15 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
+  chmodSync,
+  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  readlinkSync,
   rmSync,
+  statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -17,9 +24,10 @@ import {
   type CodexSdkThreadLike,
 } from "./executor";
 import type { CodexOptions, ThreadEvent, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
+import * as profilesModule from "../../profiles";
 import { HarnessPluginRegistry } from "../../registry";
 import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../../types";
-import { CodexPlugin } from "./index";
+import { CodexPlugin, prepareCodexAuthOverlay } from "./index";
 
 const tempDirs: string[] = [];
 
@@ -55,7 +63,7 @@ describe("CodexPlugin spec & registry integration", () => {
     const home = makeTempDir("codex-spec-");
     const plugin = new CodexPlugin({ homeDir: home });
 
-    expect(plugin.spec).toEqual({
+    expect(plugin.spec).toMatchObject({
       id: "codex",
       aliases: ["openai-codex"],
       displayApp: "codex",
@@ -69,6 +77,8 @@ describe("CodexPlugin spec & registry integration", () => {
       titlePrefixes: ["Codex - ", "Codex: "],
       mcpTargets: [".codex/config.toml"],
     });
+    expect(plugin.spec.profileLayout?.sharedHomeRel).toEqual({ base: "home", rel: ".codex" });
+    expect(plugin.spec.profileLayout?.overlayLinks?.length).toBeGreaterThan(0);
 
     expect(plugin.resumeArgs("019a-1234")).toEqual(["resume", "019a-1234"]);
     expect(plugin.resumeArgs("   ")).toEqual([]);
@@ -200,7 +210,7 @@ describe("CodexPlugin buildInteractiveLaunch", () => {
     expect(profiled.env.HOME).toBeUndefined();
     expect(profiled.unsetEnv).toEqual(["HARNESS_AGENT"]);
 
-    // noRouter=true with full access level unsets OPENAI_API_KEY and OPENAI_BASE_URL
+    // noRouter=true with full access level unsets OPENAI_API_KEY, CODEX_API_KEY, and OPENAI_BASE_URL
     const noRouter = plugin.buildInteractiveLaunch({
       cwd: "/repo/app",
       profile: "work",
@@ -218,6 +228,7 @@ describe("CodexPlugin buildInteractiveLaunch", () => {
     expect(noRouter.unsetEnv).toEqual([
       "HARNESS_AGENT",
       "OPENAI_API_KEY",
+      "CODEX_API_KEY",
       "OPENAI_BASE_URL",
     ]);
 
@@ -232,6 +243,7 @@ describe("CodexPlugin buildInteractiveLaunch", () => {
     expect(direct.unsetEnv).toEqual([
       "HARNESS_AGENT",
       "OPENAI_API_KEY",
+      "CODEX_API_KEY",
       "OPENAI_BASE_URL",
     ]);
 
@@ -239,6 +251,143 @@ describe("CodexPlugin buildInteractiveLaunch", () => {
     expect(() =>
       plugin.buildInteractiveLaunch({ cwd: "/repo/app", profile: "disabled" }),
     ).toThrow(/profile disabled: codex\/disabled/);
+  });
+
+  test("neutralizes OPENAI_API_KEY and CODEX_API_KEY for router=false and subscription profiles while honoring profile.env overrides", () => {
+    const home = makeTempDir("codex-auth-unset-");
+    const spacesDir = path.join(home, ".spaces");
+    const plugin = new CodexPlugin({ homeDir: home, spacesDir });
+
+    writeFile(
+      path.join(spacesDir, "profiles", "codex", "api-override", "profile.json"),
+      JSON.stringify({
+        agent: "codex",
+        router: false,
+        env: {
+          OPENAI_API_KEY: "sk-explicit-openai",
+        },
+      }),
+    );
+    const overrideLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      profile: "api-override",
+      env: {},
+    });
+    expect(overrideLaunch.env.OPENAI_API_KEY).toBe("sk-explicit-openai");
+    expect(overrideLaunch.unsetEnv).toEqual([
+      "HARNESS_AGENT",
+      "CODEX_API_KEY",
+      "OPENAI_BASE_URL",
+    ]);
+
+    const spy = spyOn(profilesModule, "loadEffectiveProfileConfig");
+    try {
+      const subShadow = path.join(spacesDir, "profiles", "codex", "sub", "home");
+      spy.mockReturnValue({
+        profile: {
+          agent: "codex",
+          name: "sub",
+          enabled: true,
+          shadowHomePath: subShadow,
+          env: { CODEX_API_KEY: "explicit-codex-key" },
+          prependArgs: [],
+          router: true,
+          kind: "subscription",
+        } as unknown as NonNullable<ReturnType<typeof profilesModule.loadProfileConfig>>,
+        isExplicit: true,
+        isExplicitNamed: true,
+      });
+
+      const subLaunch = plugin.buildInteractiveLaunch({
+        cwd: "/repo/app",
+        profile: "sub",
+        env: {},
+      });
+      expect(subLaunch.env.CODEX_API_KEY).toBe("explicit-codex-key");
+      expect(subLaunch.unsetEnv).toEqual(["HARNESS_AGENT", "OPENAI_API_KEY"]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("prepareCodexAuthOverlay", () => {
+  test("creates shadowHome at 0o700, symlinks shared ~/.codex state, keeps auth/cache private, preserves non-empty state, and replaces stale symlinks", () => {
+    const root = makeTempDir("codex-overlay-");
+    const realHome = path.join(root, "real-home");
+    const realCodex = path.join(realHome, ".codex");
+    const shadowHome = path.join(root, "shadow-home");
+
+    // Populate shared directories & files in ~/.codex
+    for (const dirName of [
+      "sessions",
+      "archived_sessions",
+      "skills",
+      "plugins",
+      "cache",
+      "sqlite",
+      "worktrees",
+    ]) {
+      writeFile(path.join(realCodex, dirName, "marker.txt"), `shared-${dirName}`);
+    }
+    writeFile(path.join(realCodex, "config.toml"), 'model = "gpt-5-codex"\n');
+    writeFile(path.join(realCodex, "hooks.json"), '{"hooks":[]}\n');
+
+    // Populate private files that must NEVER be symlinked
+    writeFile(path.join(realCodex, "auth.json"), '{"token":"real-secret"}');
+    writeFile(path.join(realCodex, "auth.lock"), "lock");
+    writeFile(path.join(realCodex, "models_cache.json"), '{"models":[]}');
+
+    // Pre-create shadowHome with loose permissions, a stale symlink, a non-empty per-profile dir,
+    // an empty 0-byte file stub, and a private per-profile auth.json
+    mkdirSync(shadowHome, { recursive: true, mode: 0o755 });
+    chmodSync(shadowHome, 0o755);
+    symlinkSync(path.join(root, "nonexistent-stale-target"), path.join(shadowHome, "skills"));
+    writeFile(path.join(shadowHome, "plugins", "local-plugin.txt"), "keep-per-profile");
+    writeFile(path.join(shadowHome, "hooks.json"), "");
+    writeFile(path.join(shadowHome, "auth.json"), '{"token":"profile-secret"}');
+
+    const res = prepareCodexAuthOverlay({ shadowHome, realHome });
+
+    // Mode is 0o700
+    expect(statSync(shadowHome).mode & 0o777).toBe(0o700);
+
+    // Private files are skipped & never symlinked
+    expect(res.skippedPrivate).toEqual(["auth.json", "auth.lock", "models_cache.json"]);
+    expect(lstatSync(path.join(shadowHome, "auth.json")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(path.join(shadowHome, "auth.json"), "utf8")).toBe(
+      '{"token":"profile-secret"}',
+    );
+    expect(existsSync(path.join(shadowHome, "auth.lock"))).toBe(false);
+    expect(existsSync(path.join(shadowHome, "models_cache.json"))).toBe(false);
+
+    // Non-empty per-profile plugins dir is preserved (not clobbered)
+    expect(lstatSync(path.join(shadowHome, "plugins")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(path.join(shadowHome, "plugins", "local-plugin.txt"), "utf8")).toBe(
+      "keep-per-profile",
+    );
+
+    // Shared dirs & files (including replaced stale symlink & 0-byte stub) are symlinked
+    expect(res.linked).toEqual([
+      "sessions",
+      "archived_sessions",
+      "skills",
+      "cache",
+      "sqlite",
+      "worktrees",
+      "config.toml",
+      "hooks.json",
+    ]);
+    for (const item of ["sessions", "skills", "config.toml", "hooks.json"]) {
+      const dest = path.join(shadowHome, item);
+      expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(dest)).toBe(path.join(realCodex, item));
+    }
+
+    // Idempotent second run
+    const res2 = prepareCodexAuthOverlay({ shadowHome, realHome });
+    expect(res2.linked).toEqual(res.linked);
+    expect(res2.skippedPrivate).toEqual(res.skippedPrivate);
   });
 });
 

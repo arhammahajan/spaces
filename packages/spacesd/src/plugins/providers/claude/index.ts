@@ -1,7 +1,9 @@
 import {
+  chmodSync,
   closeSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -16,6 +18,8 @@ import {
   type TurnUsage,
   type UsageLimitWindow,
 } from "@spaces/types";
+import { isHorizontalRule } from "../../../detection/regions";
+import { cleanViewportTitle, splitLines } from "../../../detection/titles";
 import { ClaudeHeadlessExecutor } from "./executor";
 import type { VendorSessionLookup } from "../../../resurrect/capture";
 import {
@@ -28,6 +32,8 @@ import {
   sha256Fingerprint,
 } from "../../../telemetry/helpers";
 import { parseJsonOrJsonlLog } from "../../helpers/json-store";
+import { prepareStandardProfileHome } from "../../helpers/launch";
+import { transferClaudeSession } from "../../helpers/transfer";
 import {
   defaultSpacesDir,
   effectiveProfileHomePath,
@@ -51,6 +57,7 @@ import type {
   InteractiveLaunchSpec,
   ParsedDiskTurn,
   ParsedLogMessage,
+  ProfilePrepareContext,
   ProviderUsageLimits,
   QuotaQuery,
   SessionMetrics,
@@ -612,6 +619,23 @@ export class ClaudePlugin implements HarnessPlugin {
     uniqueExplicitSessions: false,
     titlePrefixes: ["Claude Code - ", "Claude Code: ", "Claude - ", "Claude: "],
     mcpTargets: [".claude.json", ".claude/mcp.json", ".claude/settings.json"],
+    profileLayout: {
+      sharedHomeRel: { base: "home", rel: ".claude" },
+      overlayLinks: [
+        {
+          shadowRel: "settings.json",
+          homeRel: path.join(".claude", "settings.json"),
+          dotfilesRel: path.join("claude", ".claude", "settings.json"),
+          base: true,
+        },
+        {
+          shadowRel: "skills",
+          homeRel: path.join(".claude", "skills"),
+          dotfilesRel: path.join("agents", ".agents", "skills"),
+          dirOnly: true,
+        },
+      ],
+    },
   };
 
   private readonly homeDir?: string;
@@ -650,7 +674,13 @@ export class ClaudePlugin implements HarnessPlugin {
     }
 
     const shadowHome = profile?.shadowHomePath?.trim() || undefined;
-    const effectiveHome = effectiveProfileHomePath("claude", profile, realHome, baseEnv);
+    const effectiveHome = effectiveProfileHomePath(
+      "claude",
+      profile,
+      realHome,
+      baseEnv,
+      this.spec.profileLayout?.sharedHomeRel,
+    );
     const routerEnabled = !req.noRouter && (profile ? profile.router : true);
 
     const env: Record<string, string> = {};
@@ -669,10 +699,14 @@ export class ClaudePlugin implements HarnessPlugin {
       env.ANTHROPIC_AUTH_TOKEN = router.apiKey;
     }
 
-    if (shadowHome) {
-      env.CLAUDE_CONFIG_DIR = shadowHome;
-    } else if (effectiveHome) {
-      env.CLAUDE_CONFIG_DIR = effectiveHome;
+    const profileDir = shadowHome ?? effectiveHome;
+    if (profileDir) {
+      if (profile?.isolationMode === "credential_only") {
+        env.CLAUDE_SECURESTORAGE_CONFIG_DIR = profileDir;
+      } else {
+        env.CLAUDE_CONFIG_DIR = profileDir;
+        env.CLAUDE_SECURESTORAGE_CONFIG_DIR = profileDir;
+      }
     }
 
     if (isExplicit && profile) {
@@ -688,7 +722,12 @@ export class ClaudePlugin implements HarnessPlugin {
       }
     }
 
-    const unsetEnvList: string[] = ["HARNESS_AGENT"];
+    const unsetEnvList: string[] = [
+      "HARNESS_AGENT",
+      "CLAUDECODE",
+      "CLAUDE_CODE_SSE_PORT",
+      "CLAUDE_CODE_ENTRYPOINT",
+    ];
     if (!isExplicit || !profile) {
       unsetEnvList.push("HARNESS_PROFILE");
     }
@@ -697,7 +736,10 @@ export class ClaudePlugin implements HarnessPlugin {
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
       );
+    } else if (profile?.kind === "subscription") {
+      unsetEnvList.push("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN");
     }
     const unsetEnv = dedupeStrings(unsetEnvList).filter((key) => !Object.hasOwn(env, key));
 
@@ -729,7 +771,40 @@ export class ClaudePlugin implements HarnessPlugin {
       cwd: req.cwd,
       ...(shadowHome ? { shadowHome } : {}),
       configDir,
+      ...(profile?.overlay !== undefined ? { overlay: profile.overlay } : {}),
     };
+  }
+
+  prepareProfileHome(ctx: ProfilePrepareContext): void {
+    const shadowHome = ctx.launch.shadowHome?.trim();
+    if (!shadowHome) {
+      return;
+    }
+    // In credential_only mode, CLAUDE_CONFIG_DIR is omitted (sharing ~/.claude)
+    // and only CLAUDE_SECURESTORAGE_CONFIG_DIR is isolated at 0o700.
+    if (
+      ctx.launch.env.CLAUDE_SECURESTORAGE_CONFIG_DIR &&
+      !ctx.launch.env.CLAUDE_CONFIG_DIR
+    ) {
+      mkdirSync(shadowHome, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(shadowHome, 0o700);
+      } catch {
+        // Ignore chmod errors on filesystems that don't support POSIX modes.
+      }
+      return;
+    }
+    prepareStandardProfileHome(this.spec, ctx);
+  }
+
+  transferSession(req: {
+    sessionId: string;
+    fromConfigDir: string;
+    toConfigDir: string;
+    cwd?: string;
+    overwrite?: boolean;
+  }) {
+    return transferClaudeSession(req);
   }
 
   startHeadless(req: HeadlessStartRequest): HeadlessSession {
@@ -1566,6 +1641,148 @@ export class ClaudePlugin implements HarnessPlugin {
       };
     });
   }
+
+  extractViewportTitle(viewport: string): string {
+    return extractClaudeViewportTitle(viewport);
+  }
+
+  extractAssignedOscTitle(oscTitle: string): string {
+    return extractClaudeAssignedOscTitle(oscTitle, this.spec.titlePrefixes);
+  }
+}
+
+const CLAUDE_OSC_SPINNER_PREFIX_RE =
+  /^[\u2800-\u28ff\u2733\u273b\u273d\u2736\u2722\u25cf\u25cb\u25c9\u25cc\u25d0-\u25d3\u25dc-\u25df\u25f0-\u25f7\u2713\u2714\u2717\u2715\u23f3\u231b\u26a1\u25b6\u25b8\u23f8\u23f9\u00b7\u2022]+\s+/u;
+const CLAUDE_GENERIC_SELF_TITLES = new Set([
+  "claude",
+  "claude code",
+  "claude-code",
+  "claude_code",
+  "claudecode",
+  "claude cli",
+]);
+const CLAUDE_PLACEHOLDER_PROMPT_RE = /^try\s+["'“”‘’]/i;
+const CLAUDE_NUMBERED_MENU_RE = /^\d+\.\s+/;
+const CLAUDE_DIALOG_FOOTER_RE =
+  /\b(?:enter to confirm|esc to cancel|space to select|↑\/↓|tab to cycle)\b/i;
+const CLAUDE_BANNER_LINE_RE =
+  /(?:Claude Code v\d|Welcome to Claude Code|▐▛███▛█|▝▜██████▀)/i;
+const RIGHT_ALIGNED_SHELL_PROMPT_RE = /^[\s\u00a0]{4,}/u;
+
+function isInsideClaudeComposerBox(lines: readonly string[], idx: number): boolean {
+  let topRule = -1;
+  for (let up = idx - 1; up >= Math.max(0, idx - 6); up -= 1) {
+    const trimmed = lines[up]!.trim();
+    if (isHorizontalRule(trimmed)) {
+      topRule = up;
+      break;
+    }
+    if (trimmed.startsWith("●") || trimmed.startsWith("✻") || trimmed.startsWith("⎿")) {
+      break;
+    }
+  }
+  if (topRule < 0) {
+    return false;
+  }
+  for (let down = idx + 1; down <= Math.min(lines.length - 1, idx + 6); down += 1) {
+    const trimmed = lines[down]!.trim();
+    if (isHorizontalRule(trimmed)) {
+      return true;
+    }
+    if (trimmed.startsWith("●") || trimmed.startsWith("✻") || trimmed.startsWith("⎿")) {
+      break;
+    }
+  }
+  return false;
+}
+
+function isClaudeMenuSelectionLine(lines: readonly string[], idx: number, rest: string): boolean {
+  if (CLAUDE_NUMBERED_MENU_RE.test(rest)) {
+    return true;
+  }
+  // Check nearby lines below for interactive confirmation dialog footers
+  // (e.g. workspace trust check: `❯ No, exit` / `Yes, I trust this folder` / `Enter to confirm · Esc to cancel`).
+  let nonEmptySeen = 0;
+  for (let down = idx + 1; down < lines.length && nonEmptySeen < 6; down += 1) {
+    const trimmed = lines[down]!.trim();
+    if (!trimmed) continue;
+    nonEmptySeen += 1;
+    if (isHorizontalRule(trimmed)) {
+      break;
+    }
+    if (CLAUDE_DIALOG_FOOTER_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractClaudeViewportTitle(viewport: string): string {
+  const lines = splitLines(viewport);
+  let startIdx = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (CLAUDE_BANNER_LINE_RE.test(lines[i]!)) {
+      startIdx = i + 1;
+    }
+  }
+  let found = "";
+  for (let i = startIdx; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed.startsWith("❯")) {
+      continue;
+    }
+    if (isInsideClaudeComposerBox(lines, i)) {
+      continue;
+    }
+    const afterMarker = trimmed.slice(1);
+    if (RIGHT_ALIGNED_SHELL_PROMPT_RE.test(afterMarker)) {
+      continue;
+    }
+    const rest = afterMarker.replace(/^[\s\u00a0]+/u, "").trim();
+    if (
+      rest === "" ||
+      rest.startsWith("Auto mode:") ||
+      rest.startsWith("You are in ") ||
+      CLAUDE_PLACEHOLDER_PROMPT_RE.test(rest) ||
+      isClaudeMenuSelectionLine(lines, i, rest)
+    ) {
+      continue;
+    }
+    const cleaned = cleanViewportTitle(rest);
+    if (cleaned !== "") {
+      found = cleaned;
+    }
+  }
+  return found;
+}
+
+export function extractClaudeAssignedOscTitle(
+  oscTitle: string,
+  titlePrefixes: readonly string[] = ["Claude Code - ", "Claude Code: ", "Claude - ", "Claude: "],
+): string {
+  let raw = oscTitle.trim();
+  if (!raw) {
+    return "";
+  }
+  let hasClaudePrefix = false;
+  if (CLAUDE_OSC_SPINNER_PREFIX_RE.test(raw)) {
+    raw = raw.replace(CLAUDE_OSC_SPINNER_PREFIX_RE, "").trim();
+    hasClaudePrefix = true;
+  }
+  for (const prefix of titlePrefixes) {
+    if (raw.toLowerCase().startsWith(prefix.toLowerCase())) {
+      raw = raw.slice(prefix.length).trim();
+      hasClaudePrefix = true;
+      break;
+    }
+  }
+  if (!hasClaudePrefix || !raw) {
+    return "";
+  }
+  if (CLAUDE_GENERIC_SELF_TITLES.has(raw.toLowerCase())) {
+    return "";
+  }
+  return cleanViewportTitle(raw);
 }
 
 interface ClaudeTranscriptCacheEntry {

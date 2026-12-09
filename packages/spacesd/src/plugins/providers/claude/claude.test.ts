@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
@@ -13,6 +13,7 @@ import { captureSpaces } from "../../../resurrect/capture";
 import { resolveAgentSessions, restoreSpace } from "../../../resurrect/restore";
 import { SpacesStore, type ResurrectSpaceSnapshot } from "../../../store/db";
 import { loadProfileConfig, loadRouterConfig, realHomeDir } from "../../profiles";
+import * as profilesModule from "../../profiles";
 import { HarnessPluginRegistry } from "../../registry";
 import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../../types";
 import { ClaudePlugin, encodeClaudeProjectSlug } from "./index";
@@ -276,7 +277,14 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
     });
     expect(bare.env.HOME).toBeUndefined();
     expect(bare.env.CLAUDE_CONFIG_DIR).toBeUndefined();
-    expect(bare.unsetEnv).toEqual(["HARNESS_AGENT", "HARNESS_PROFILE"]);
+    expect(bare.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBeUndefined();
+    expect(bare.unsetEnv).toEqual([
+      "HARNESS_AGENT",
+      "CLAUDECODE",
+      "CLAUDE_CODE_SSE_PORT",
+      "CLAUDE_CODE_ENTRYPOINT",
+      "HARNESS_PROFILE",
+    ]);
     expect(bare.configDir).toBe(path.join(home, ".claude"));
 
     // Profiled launch with router enabled
@@ -299,13 +307,19 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
       ANTHROPIC_BASE_URL: "http://127.0.0.1:4321",
       ANTHROPIC_AUTH_TOKEN: "tok-4321",
       CLAUDE_CONFIG_DIR: expectedShadow,
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: expectedShadow,
       HARNESS_PROFILE: "work",
       EXTRA_VAR: "abc",
     });
     expect(profiled.env.HOME).toBeUndefined();
-    expect(profiled.unsetEnv).toEqual(["HARNESS_AGENT"]);
+    expect(profiled.unsetEnv).toEqual([
+      "HARNESS_AGENT",
+      "CLAUDECODE",
+      "CLAUDE_CODE_SSE_PORT",
+      "CLAUDE_CODE_ENTRYPOINT",
+    ]);
 
-    // noRouter=true or profile.router=false scrubs router/API credentials
+    // noRouter=true or profile.router=false scrubs router/API/OAuth credentials
     const noRouter = plugin.buildInteractiveLaunch({
       cwd: "/repo/app",
       profile: "work",
@@ -317,11 +331,16 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
     expect(noRouter.env.ANTHROPIC_BASE_URL).toBeUndefined();
     expect(noRouter.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     expect(noRouter.env.CLAUDE_CONFIG_DIR).toBe(expectedShadow);
+    expect(noRouter.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(expectedShadow);
     expect(noRouter.unsetEnv).toEqual([
       "HARNESS_AGENT",
+      "CLAUDECODE",
+      "CLAUDE_CODE_SSE_PORT",
+      "CLAUDE_CODE_ENTRYPOINT",
       "ANTHROPIC_BASE_URL",
       "ANTHROPIC_AUTH_TOKEN",
       "ANTHROPIC_API_KEY",
+      "CLAUDE_CODE_OAUTH_TOKEN",
     ]);
 
     const profileRouterOff = plugin.buildInteractiveLaunch({
@@ -333,9 +352,13 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
     expect(profileRouterOff.argv).toEqual(["claude"]);
     expect(profileRouterOff.unsetEnv).toEqual([
       "HARNESS_AGENT",
+      "CLAUDECODE",
+      "CLAUDE_CODE_SSE_PORT",
+      "CLAUDE_CODE_ENTRYPOINT",
       "ANTHROPIC_BASE_URL",
       "ANTHROPIC_AUTH_TOKEN",
       "ANTHROPIC_API_KEY",
+      "CLAUDE_CODE_OAUTH_TOKEN",
     ]);
 
     const envOverride = plugin.buildInteractiveLaunch({
@@ -357,6 +380,114 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
     expect(() =>
       plugin.buildInteractiveLaunch({ cwd: "/repo/app", profile: "disabled" }),
     ).toThrow(/profile disabled/);
+  });
+
+  test("Phase 3 isolation: securestorage dir, credential_only mode, host-session unset, and OAuth/API key neutralization", () => {
+    const home = makeTempDir("claude-iso-");
+    const spacesDir = path.join(home, ".spaces");
+    const plugin = new ClaudePlugin({ homeDir: home, spacesDir });
+
+    // 1. router: false profile with explicit profile.env overrides keeps overrides out of unsetEnv
+    writeFile(
+      path.join(spacesDir, "profiles", "claude", "override", "profile.json"),
+      JSON.stringify({
+        agent: "claude",
+        router: false,
+        env: {
+          CLAUDECODE: "custom-nested",
+          CLAUDE_CODE_OAUTH_TOKEN: "explicit-oauth-tok",
+        },
+      }),
+    );
+    const overrideShadow = path.join(spacesDir, "profiles", "claude", "override", "home");
+    const overrideLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      profile: "override",
+      env: {},
+    });
+    expect(overrideLaunch.env).toEqual({
+      CLAUDE_CONFIG_DIR: overrideShadow,
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: overrideShadow,
+      HARNESS_PROFILE: "override",
+      CLAUDECODE: "custom-nested",
+      CLAUDE_CODE_OAUTH_TOKEN: "explicit-oauth-tok",
+    });
+    expect(overrideLaunch.unsetEnv).toEqual([
+      "HARNESS_AGENT",
+      "CLAUDE_CODE_SSE_PORT",
+      "CLAUDE_CODE_ENTRYPOINT",
+      "ANTHROPIC_BASE_URL",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_API_KEY",
+    ]);
+
+    // 2. isolationMode: "credential_only" sets only CLAUDE_SECURESTORAGE_CONFIG_DIR and shares ~/.claude
+    const credOnlyShadow = path.join(spacesDir, "profiles", "claude", "credonly", "home");
+    const spy = spyOn(profilesModule, "loadEffectiveProfileConfig");
+    try {
+      spy.mockReturnValue({
+        profile: {
+          agent: "claude",
+          name: "credonly",
+          enabled: true,
+          shadowHomePath: credOnlyShadow,
+          env: {},
+          prependArgs: [],
+          router: false,
+          isolationMode: "credential_only",
+        } as unknown as ReturnType<typeof loadProfileConfig> & object,
+        isExplicit: true,
+        isExplicitNamed: true,
+      });
+
+      const credOnlyLaunch = plugin.buildInteractiveLaunch({
+        cwd: "/repo/app",
+        profile: "credonly",
+        env: {},
+      });
+      expect(credOnlyLaunch.env.CLAUDE_CONFIG_DIR).toBeUndefined();
+      expect(credOnlyLaunch.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(credOnlyShadow);
+      expect(credOnlyLaunch.configDir).toBe(path.join(home, ".claude"));
+      expect(credOnlyLaunch.unsetEnv).toEqual([
+        "HARNESS_AGENT",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SSE_PORT",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+      ]);
+
+      // 3. kind: "subscription" neutralizes ANTHROPIC_API_KEY & CLAUDE_CODE_OAUTH_TOKEN even when router=true
+      spy.mockReturnValue({
+        profile: {
+          agent: "claude",
+          name: "sub",
+          enabled: true,
+          shadowHomePath: credOnlyShadow,
+          env: { ANTHROPIC_API_KEY: "explicit-api-key" },
+          prependArgs: [],
+          router: true,
+          kind: "subscription",
+        } as unknown as ReturnType<typeof loadProfileConfig> & object,
+        isExplicit: true,
+        isExplicitNamed: true,
+      });
+
+      const subLaunch = plugin.buildInteractiveLaunch({
+        cwd: "/repo/app",
+        profile: "sub",
+        env: {},
+      });
+      expect(subLaunch.env.CLAUDE_CONFIG_DIR).toBe(credOnlyShadow);
+      expect(subLaunch.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(credOnlyShadow);
+      expect(subLaunch.env.ANTHROPIC_API_KEY).toBe("explicit-api-key");
+      expect(subLaunch.unsetEnv).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(subLaunch.unsetEnv).not.toContain("ANTHROPIC_API_KEY");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test("startHeadless defaults to ClaudeHeadlessExecutor and delegates when headlessFactory is provided", () => {
@@ -1098,5 +1229,88 @@ describe("ClaudePlugin resolveVendorSession & HarnessPluginRegistry integration"
     ]);
 
     store.close();
+  });
+
+  test("extractViewportTitle ignores trust dialogs, menus, and composer placeholders while extracting submitted prompts", () => {
+    const plugin = new ClaudePlugin();
+
+    // Workspace trust dialog on launch must not leak `No, exit`.
+    const trustViewport = [
+      "────────────────────────────────────────",
+      " Accessing workspace:",
+      " /tmp",
+      " ❯ No, exit",
+      "   Yes, I trust this folder",
+      "",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(trustViewport)).toBe("");
+
+    // Multi-line composer box with wrapped `Try "..."` placeholder must return "".
+    const idleViewport = [
+      " ▐▛███▛█   Claude Code v2.1.332",
+      "────────────────────────────────────────",
+      '❯\u00a0Try "how do I log an error',
+      '  in this codebase?"',
+      "────────────────────────────────────────",
+      "  ⏵⏵ auto mode on (shift+tab to cycle)",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(idleViewport)).toBe("");
+
+    // Numbered permission menu must not leak into title.
+    const menuViewport = [
+      "Do you want to run this command?",
+      "❯ 1. Yes",
+      "  2. No",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(menuViewport)).toBe("");
+
+    // Pre-launch zsh/Starship shell prompt (with right-aligned clock) above Claude's banner must be ignored.
+    const starshipPreLaunchViewport = [
+      "󰉋 …/dots   main ×*",
+      "❯                                                                   20:04",
+      "",
+      " ▐▛███▛█   Claude Code v2.1.332",
+      "▝▜██████▀  Muse Spark 1.3 Contributor with medium effort · API Usage Billing",
+      " ▝▝   ▝▝   ~/dev/dots",
+      "────────────────────────────────────────",
+      '❯\u00a0Try "how does setup-zellij.sh work?"',
+      "────────────────────────────────────────",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(starshipPreLaunchViewport)).toBe("");
+
+    // Right-aligned Starship clock line even without a visible banner must still be ignored.
+    expect(
+      plugin.extractViewportTitle(
+        "❯                                                                   20:04\n",
+      ),
+    ).toBe("");
+
+    // Submitted user prompt above the composer box is extracted cleanly.
+    const activeViewport = [
+      "❯\u00a0explain what 2+2 equals in one sentence",
+      "",
+      "● 2 + 2 equals 4.",
+      "────────────────────────────────────────",
+      "❯\u00a0",
+      "────────────────────────────────────────",
+    ].join("\n");
+    expect(plugin.extractViewportTitle(activeViewport)).toBe(
+      "explain what 2+2 equals in one sentence",
+    );
+  });
+
+  test("extractAssignedOscTitle ignores host/shell titles and generic Claude self-names, returning only assigned titles", () => {
+    const plugin = new ClaudePlugin();
+
+    expect(plugin.extractAssignedOscTitle("")).toBe("");
+    expect(plugin.extractAssignedOscTitle("fedora")).toBe("");
+    expect(plugin.extractAssignedOscTitle("arhammahajan@fedora:~/dev/spaces")).toBe("");
+    expect(plugin.extractAssignedOscTitle("✳ Claude Code")).toBe("");
+    expect(plugin.extractAssignedOscTitle("⠋ Claude Code")).toBe("");
+    expect(plugin.extractAssignedOscTitle("✳ claude-code")).toBe("");
+    expect(plugin.extractAssignedOscTitle("✳ 2+2 sum")).toBe("2+2 sum");
+    expect(plugin.extractAssignedOscTitle("⠋ Fix auth middleware")).toBe("Fix auth middleware");
+    expect(plugin.extractAssignedOscTitle("Claude Code - Refactor inbox")).toBe("Refactor inbox");
   });
 });

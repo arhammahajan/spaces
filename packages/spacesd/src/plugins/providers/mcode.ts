@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
@@ -6,6 +7,7 @@ import {
   unsupportedHeadless,
   type StandardLaunchConfig,
 } from "../helpers/launch";
+import { SHARED_SKILLS_DOTFILES_REL } from "../helpers/overlay";
 import type {
   DeltaCursor,
   DeltaReadResult,
@@ -28,6 +30,27 @@ export const MCODE_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".minimax/mcp.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".mcode" },
+    overlayLinks: [
+      {
+        shadowRel: "config.yaml",
+        homeRel: path.join(".minimax", "config.yaml"),
+        dotfilesRel: path.join("mcode", ".minimax", "config.yaml"),
+      },
+      {
+        shadowRel: "mcp.json",
+        homeRel: path.join(".minimax", "mcp.json"),
+        dotfilesRel: path.join("mcode", ".minimax", "mcp.json"),
+      },
+      {
+        shadowRel: "skills",
+        homeRel: path.join(".minimax", "skills"),
+        dotfilesRel: SHARED_SKILLS_DOTFILES_REL,
+        dirOnly: true,
+      },
+    ],
+  },
 };
 
 const MCODE_LAUNCH_CONFIG: StandardLaunchConfig = {

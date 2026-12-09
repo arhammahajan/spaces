@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
@@ -28,6 +29,16 @@ export const VIBE_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".vibe/config.toml"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".vibe" },
+    overlayLinks: [
+      {
+        shadowRel: "config.toml",
+        homeRel: path.join(".vibe", "config.toml"),
+        dotfilesRel: path.join("vibe", ".vibe", "config.toml"),
+      },
+    ],
+  },
 };
 
 const VIBE_LAUNCH_CONFIG: StandardLaunchConfig = {

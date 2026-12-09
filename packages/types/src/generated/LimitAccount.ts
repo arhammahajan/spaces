@@ -3,4 +3,4 @@ import type { ResetCredits } from "./ResetCredits";
 import type { TimestampMs } from "./TimestampMs";
 import type { UsageLimitWindow } from "./UsageLimitWindow";
 
-export type LimitAccount = { provider: string, identity_key: string, profiles: Array<string>, display_name?: string, email?: string, plan?: string, source: string, observed_at_ms: TimestampMs, stale: boolean, windows: Array<UsageLimitWindow>, reset_credits?: ResetCredits, };
+export type LimitAccount = { provider: string, identity_key: string, profiles: Array<string>, display_name?: string, email?: string, plan?: string, source: string, observed_at_ms: TimestampMs, stale: boolean, windows: Array<UsageLimitWindow>, reset_credits?: ResetCredits, recommended?: boolean, headroom_hint?: "most_room" | "ready", };

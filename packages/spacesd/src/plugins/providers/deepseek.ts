@@ -41,6 +41,16 @@ export const DEEPSEEK_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: ["DeepSeek - ", "DeepSeek: "],
   mcpTargets: [".deepseek/mcp.json", ".config/deepseek/mcp.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".dsh" },
+    overlayLinks: [
+      {
+        shadowRel: "cordis.patch.yml",
+        homeRel: path.join(".dsh", "cordis.patch.yml"),
+        dotfilesRel: path.join("deepseek", ".dsh", "cordis.patch.yml"),
+      },
+    ],
+  },
 };
 
 const DEEPSEEK_LAUNCH_CONFIG: StandardLaunchConfig = {

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
@@ -28,6 +29,16 @@ export const CLINE_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".cline/cline_mcp_settings.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".cline" },
+    overlayLinks: [
+      {
+        shadowRel: path.join("settings", "cline_mcp_settings.json"),
+        homeRel: path.join(".cline", "data", "settings", "cline_mcp_settings.json"),
+        dotfilesRel: path.join("cline", ".cline", "data", "settings", "cline_mcp_settings.json"),
+      },
+    ],
+  },
 };
 
 const CLINE_LAUNCH_CONFIG: StandardLaunchConfig = {

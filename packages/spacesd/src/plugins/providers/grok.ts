@@ -45,6 +45,22 @@ export const GROK_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".grok/config.toml"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".grok" },
+    overlayLinks: [
+      {
+        shadowRel: path.join("hooks", "zellij.json"),
+        homeRel: path.join(".grok", "hooks", "zellij.json"),
+        dotfilesRel: path.join("grok", ".grok", "hooks", "zellij.json"),
+        base: true,
+      },
+      {
+        shadowRel: "config.toml",
+        homeRel: path.join(".grok", "config.toml"),
+        dotfilesRel: path.join("grok", ".grok", "config.toml"),
+      },
+    ],
+  },
 };
 
 const GROK_LAUNCH_CONFIG: StandardLaunchConfig = {

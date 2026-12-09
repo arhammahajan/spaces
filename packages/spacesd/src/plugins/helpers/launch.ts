@@ -1,5 +1,8 @@
+import { mkdirSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { loadSpacesConfig, resolveConfiguredDotfilesRoots } from "../config";
+import { materializeProfileOverlay } from "./overlay";
 import {
   defaultSpacesDir,
   effectiveProfileHomePath,
@@ -19,6 +22,7 @@ import {
   type HeadlessStartRequest,
   type InteractiveLaunchRequest,
   type InteractiveLaunchSpec,
+  type ProfilePrepareContext,
   type StopAndFlushOptions,
 } from "../types";
 
@@ -101,7 +105,13 @@ export function buildStandardInteractiveLaunch(
   }
 
   let shadowHome: string | undefined;
-  const effectiveHome = effectiveProfileHomePath(spec.id, profile, baseHome, reqEnv);
+  const effectiveHome = effectiveProfileHomePath(
+    spec.id,
+    profile,
+    baseHome,
+    reqEnv,
+    spec.profileLayout?.sharedHomeRel,
+  );
   if (profile?.shadowHomePath) {
     shadowHome = profile.shadowHomePath;
   } else if (effectiveHome) {
@@ -114,7 +124,14 @@ export function buildStandardInteractiveLaunch(
       : shadowHome;
   }
 
-  const routerEnabled = req.noRouter === true ? false : (profile ? profile.router : true);
+  const userConfig = loadSpacesConfig({
+    homeDir: baseHome,
+    spacesDir,
+    env: reqEnv,
+  });
+  const defaultRouter = userConfig.profiles.defaultRouter ?? true;
+  const routerEnabled =
+    req.noRouter === true ? false : (profile ? profile.router : defaultRouter);
   if (routerEnabled) {
     const explicitHome = req.homeDir ?? pluginDefaults?.homeDir;
     const routerEnvInput =
@@ -168,9 +185,43 @@ export function buildStandardInteractiveLaunch(
     unsetEnv: Array.from(new Set(unsetEnv)).filter((k) => !Object.hasOwn(env, k)),
     cwd: req.cwd,
     ...(shadowHome ? { shadowHome } : {}),
+    ...(profile?.overlay !== undefined ? { overlay: profile.overlay } : {}),
   };
 
   return cfg.customize ? cfg.customize(out, req, routerEnabled) : out;
+}
+
+export function prepareStandardProfileHome(
+  spec: HarnessPluginSpec,
+  ctx: ProfilePrepareContext,
+): void {
+  if (!ctx.launch.shadowHome) {
+    return;
+  }
+  mkdirSync(ctx.launch.shadowHome, { recursive: true, mode: 0o700 });
+  if (ctx.realHome) {
+    const userConfig = loadSpacesConfig({
+      homeDir: ctx.realHome,
+      spacesDir: ctx.spacesDir,
+      env: ctx.env,
+    });
+    const dotfilesRoots = resolveConfiguredDotfilesRoots(
+      ctx.realHome,
+      ctx.env,
+      userConfig,
+    );
+    materializeProfileOverlay({
+      shadowHome: ctx.launch.shadowHome,
+      realHome: ctx.realHome,
+      links: spec.profileLayout?.overlayLinks ?? [],
+      env: ctx.env,
+      overlay: ctx.launch.overlay,
+      dotfilesRoots,
+      ...(spec.profileLayout?.privateFiles
+        ? { privateFiles: spec.profileLayout.privateFiles }
+        : {}),
+    });
+  }
 }
 
 export function createEmptyDelta(sessionId: string, cursor?: DeltaCursor): DeltaReadResult {

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
@@ -6,6 +7,7 @@ import {
   unsupportedHeadless,
   type StandardLaunchConfig,
 } from "../helpers/launch";
+import { SHARED_SKILLS_DOTFILES_REL } from "../helpers/overlay";
 import type {
   DeltaCursor,
   DeltaReadResult,
@@ -28,6 +30,27 @@ export const FX_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".fx/mcp.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".fx" },
+    overlayLinks: [
+      {
+        shadowRel: "settings.json",
+        homeRel: path.join(".fx", "settings.json"),
+        dotfilesRel: path.join("fx", ".fx", "settings.json"),
+      },
+      {
+        shadowRel: "mcp.json",
+        homeRel: path.join(".fx", "mcp.json"),
+        dotfilesRel: path.join("fx", ".fx", "mcp.json"),
+      },
+      {
+        shadowRel: "skills",
+        homeRel: path.join(".fx", "skills"),
+        dotfilesRel: SHARED_SKILLS_DOTFILES_REL,
+        dirOnly: true,
+      },
+    ],
+  },
 };
 
 const FX_LAUNCH_CONFIG: StandardLaunchConfig = {

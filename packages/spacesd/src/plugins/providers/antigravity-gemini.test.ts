@@ -88,7 +88,7 @@ describe("AntigravityPlugin", () => {
 
   test("spec metadata, resumeArgs, and unsupported headless", () => {
     const plugin = new AntigravityPlugin({ homeDir, spacesDir });
-    expect(plugin.spec).toEqual({
+    expect(plugin.spec).toMatchObject({
       id: "antigravity",
       aliases: ["agy", "antigravity-cli"],
       displayApp: "antigravity",
@@ -105,6 +105,8 @@ describe("AntigravityPlugin", () => {
         ".gemini/antigravity-cli/settings.json",
       ],
     });
+    expect(plugin.spec.profileLayout?.sharedHomeRel).toEqual({ base: "home", rel: ".gemini" });
+    expect(plugin.spec.profileLayout?.overlayLinks?.length).toBeGreaterThan(0);
 
     expect(plugin.resumeArgs("conv-123")).toEqual(["--conversation", "conv-123"]);
     expect(plugin.resumeArgs("   ")).toEqual([]);
@@ -718,7 +720,7 @@ describe("GeminiPlugin & GeminiHeadlessExecutor", () => {
 
   test("GeminiPlugin spec, shadow var, router env, local dist resolution, and 4 access levels", () => {
     const plugin = new GeminiPlugin({ homeDir, spacesDir });
-    expect(plugin.spec).toEqual({
+    expect(plugin.spec).toMatchObject({
       id: "gemini",
       aliases: ["gemini-cli"],
       displayApp: "gemini",
@@ -732,6 +734,8 @@ describe("GeminiPlugin & GeminiHeadlessExecutor", () => {
       titlePrefixes: [],
       mcpTargets: [".gemini/settings.json"],
     });
+    expect(plugin.spec.profileLayout?.sharedHomeRel).toEqual({ base: "home", rel: ".gemini" });
+    expect(plugin.spec.profileLayout?.overlayLinks?.length).toBeGreaterThan(0);
 
     // Create a profile with shadowHomePath
     const profileDir = path.join(spacesDir, "profiles", "gemini", "alt");

@@ -15,10 +15,10 @@ import type {
   LimitsSnapshot,
   UsageLimitWindow,
 } from "@spaces/types";
+import { createProfileStore } from "../plugins/profile-store";
 import {
   defaultSpacesDir,
   effectiveProfileHomePath,
-  loadProfileConfig,
   realHomeDir,
 } from "../plugins/profiles";
 import type { HarnessPluginRegistry } from "../plugins/registry";
@@ -27,11 +27,17 @@ import type {
   ProviderUsageLimits,
   QuotaQuery,
 } from "../plugins/types";
-import { discoverNamedProfiles } from "./usage-collector";
+import {
+  discoverNamedProfiles,
+  type ProfileStoreLike,
+} from "./usage-collector";
 
 export const LIMITS_CACHE_VERSION = 1 as const;
 const DEFAULT_MAX_WORKERS = 8;
 const DEFAULT_PROBE_TIMEOUT_MS = 12_000;
+const MIN_HEADROOM_RECOMMEND_DELTA = 20;
+const READY_HEADROOM_THRESHOLD = 50;
+const SKIPPED_QUOTA_PROFILE_KINDS = new Set(["api_key", "router"]);
 
 export interface LimitsCollectorOptions {
   registry: HarnessPluginRegistry;
@@ -42,6 +48,7 @@ export interface LimitsCollectorOptions {
   probeTimeoutMs?: number;
   fetchFn?: typeof fetch;
   now?: () => number;
+  profileStore?: ProfileStoreLike;
 }
 
 export interface GetLimitsOptions {
@@ -227,6 +234,93 @@ function buildIdentityKey(
   return `${provider}:${suffix}`;
 }
 
+function shouldSkipQuotaProbeForKind(kind: string | undefined): boolean {
+  return kind !== undefined && SKIPPED_QUOTA_PROFILE_KINDS.has(kind.trim().toLowerCase());
+}
+
+function computeAccountHeadroom(account: LimitAccount): number {
+  let minHeadroom = 100;
+  for (const w of account.windows) {
+    const remaining = 100 - clampPercent(w.used_percent);
+    if (remaining < minHeadroom) {
+      minHeadroom = remaining;
+    }
+  }
+  return minHeadroom;
+}
+
+function isHeadroomEligible(account: LimitAccount): boolean {
+  const unavailable = (account as { unavailable?: unknown }).unavailable;
+  return !unavailable && !account.stale && account.windows.length > 0;
+}
+
+/**
+ * Annotates multi-account providers in-place with `recommended` and
+ * `headroom_hint` based on minimum remaining quota headroom across windows.
+ */
+export function annotateQuotaHeadroom(accounts: LimitAccount[]): void {
+  const byProvider = new Map<string, Array<{ account: LimitAccount; headroom: number }>>();
+
+  for (const account of accounts) {
+    delete account.recommended;
+    delete account.headroom_hint;
+
+    if (!isHeadroomEligible(account)) {
+      continue;
+    }
+
+    const provider = account.provider.trim().toLowerCase();
+    const headroom = computeAccountHeadroom(account);
+    let group = byProvider.get(provider);
+    if (!group) {
+      group = [];
+      byProvider.set(provider, group);
+    }
+    group.push({ account, headroom });
+  }
+
+  for (const group of byProvider.values()) {
+    if (group.length < 2) {
+      continue;
+    }
+
+    let best = group[0]!;
+    let worst = group[0]!;
+    for (let i = 1; i < group.length; i += 1) {
+      const entry = group[i]!;
+      if (
+        entry.headroom > best.headroom ||
+        (entry.headroom === best.headroom &&
+          !best.account.profiles.includes("default") &&
+          entry.account.profiles.includes("default"))
+      ) {
+        best = entry;
+      }
+      if (entry.headroom < worst.headroom) {
+        worst = entry;
+      }
+    }
+
+    const defaultEntry = group.find((entry) => entry.account.profiles.includes("default"));
+    const baseline =
+      defaultEntry && defaultEntry !== best ? defaultEntry : worst;
+
+    if (best.headroom - baseline.headroom >= MIN_HEADROOM_RECOMMEND_DELTA) {
+      best.account.recommended = true;
+      best.account.headroom_hint = "most_room";
+    }
+
+    for (const entry of group) {
+      if (
+        entry.account.headroom_hint !== "most_room" &&
+        entry.headroom >= READY_HEADROOM_THRESHOLD
+      ) {
+        entry.account.headroom_hint = "ready";
+      }
+    }
+  }
+}
+
 function loadLimitsCache(cachePath: string): LimitsSnapshot | null {
   if (!cachePath || !existsSync(cachePath)) {
     return null;
@@ -329,6 +423,7 @@ export class LimitsCollector {
   private readonly probeTimeoutMs: number;
   private readonly fetchFn?: typeof fetch;
   private readonly now: () => number;
+  private readonly profileStore?: ProfileStoreLike;
 
   private cached: LimitsSnapshot | null = null;
   private inflight: Promise<LimitsSnapshot> | null = null;
@@ -342,6 +437,7 @@ export class LimitsCollector {
     this.probeTimeoutMs = Math.max(100, opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS);
     this.fetchFn = opts.fetchFn;
     this.now = opts.now ?? Date.now;
+    this.profileStore = opts.profileStore;
   }
 
   private resolvePaths(): { realHome: string; spacesDir: string; cachePath: string } {
@@ -392,12 +488,11 @@ export class LimitsCollector {
       }
       const providerId = plugin.spec.id.trim().toLowerCase();
 
+      const store = this.profileStore ?? createProfileStore({ homeDir: realHome, spacesDir });
+
       // 1. Default profile
-      const defaultCfg = loadProfileConfig(providerId, "default", {
-        homeDir: realHome,
-        spacesDir,
-      });
-      if (!defaultCfg || defaultCfg.enabled) {
+      const defaultCfg = store.get(providerId, "default");
+      if ((!defaultCfg || defaultCfg.enabled) && !shouldSkipQuotaProbeForKind(defaultCfg?.kind)) {
         targets.push({
           plugin,
           providerId,
@@ -420,8 +515,16 @@ export class LimitsCollector {
       }
 
       // 2. Named profiles under <spacesDir>/profiles/<agent>/<name>
-      const named = discoverNamedProfiles(providerId, realHome, spacesDir);
+      const named = discoverNamedProfiles(
+        providerId,
+        realHome,
+        spacesDir,
+        store,
+      );
       for (const prof of named) {
+        if (shouldSkipQuotaProbeForKind(prof.kind)) {
+          continue;
+        }
         targets.push({
           plugin,
           providerId,
@@ -715,9 +818,12 @@ export class LimitsCollector {
       return a.message.localeCompare(b.message);
     });
 
+    const accounts = merged.map((m) => m.account);
+    annotateQuotaHeadroom(accounts);
+
     return {
       generated_at_ms: nowMs,
-      accounts: merged.map((m) => m.account),
+      accounts,
       notices,
     };
   }

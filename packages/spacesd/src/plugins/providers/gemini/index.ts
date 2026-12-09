@@ -7,6 +7,7 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   expandTilde,
+  prepareStandardProfileHome,
   runStandardStopAndFlush,
 } from "../../helpers/launch";
 import { normalizeEpochMs } from "../../helpers/sqlite-store";
@@ -29,6 +30,7 @@ import type {
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   ParsedLogMessage,
+  ProfilePrepareContext,
   StopAndFlushOptions,
 } from "../../types";
 
@@ -52,6 +54,23 @@ export const GEMINI_PLUGIN_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".gemini/settings.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".gemini" },
+    overlayLinks: [
+      {
+        shadowRel: path.join(".gemini", "settings.json"),
+        homeRel: path.join(".gemini", "settings.json"),
+        dotfilesRel: path.join("gemini", ".gemini", "settings.json"),
+        base: true,
+      },
+      {
+        shadowRel: path.join(".gemini", "skills"),
+        homeRel: path.join(".gemini", "skills"),
+        dotfilesRel: path.join("agents", ".agents", "skills"),
+        dirOnly: true,
+      },
+    ],
+  },
 };
 
 export interface GeminiPluginOptions {
@@ -508,6 +527,10 @@ export class GeminiPlugin implements HarnessPlugin {
       },
       { homeDir: this.homeDir, spacesDir: this.spacesDir },
     );
+  }
+
+  prepareProfileHome(ctx: ProfilePrepareContext): void {
+    prepareStandardProfileHome(this.spec, ctx);
   }
 
   startHeadless(req: HeadlessStartRequest): HeadlessSession {

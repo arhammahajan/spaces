@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
@@ -28,6 +29,17 @@ export const QWEN_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".qwen/settings.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: ".qwen" },
+    overlayLinks: [
+      {
+        shadowRel: "settings.json",
+        homeRel: path.join(".qwen", "settings.json"),
+        dotfilesRel: path.join("qwen", ".qwen", "settings.json"),
+        base: true,
+      },
+    ],
+  },
 };
 
 const QWEN_LAUNCH_CONFIG: StandardLaunchConfig = {

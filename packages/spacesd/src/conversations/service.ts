@@ -22,9 +22,15 @@ import type {
   ConversationTitleQuery,
   SnippetSpan,
 } from "@spaces/types";
-import { defaultSpacesDir, loadProfileConfig, realHomeDir } from "../plugins/profiles";
+import { createProfileStore } from "../plugins/profile-store";
+import { defaultSpacesDir, realHomeDir } from "../plugins/profiles";
 import type { HarnessPluginRegistry } from "../plugins/registry";
-import type { ConversationRecord, HarnessPlugin, ParsedLogMessage } from "../plugins/types";
+import type {
+  ConversationRecord,
+  HarnessPlugin,
+  HarnessProfileConfig,
+  ParsedLogMessage,
+} from "../plugins/types";
 import {
   canonicalConversationAgent,
   type ConversationOverlayRecord,
@@ -47,6 +53,14 @@ export interface ConversationServiceOptions {
   cachePath?: string;
   maxWorkers?: number;
   now?: () => number;
+  profileStore?: {
+    list(opts?: {
+      agent?: string;
+      includeDisabled?: boolean;
+      includeDefault?: boolean;
+      includeImplicitDirs?: boolean;
+    }): HarnessProfileConfig[];
+  };
 }
 
 export interface ConversationListParams {
@@ -637,6 +651,14 @@ export class ConversationService {
   private readonly cachePath: string;
   private readonly maxWorkers: number;
   private readonly now: () => number;
+  private readonly profileStore?: {
+    list(opts?: {
+      agent?: string;
+      includeDisabled?: boolean;
+      includeDefault?: boolean;
+      includeImplicitDirs?: boolean;
+    }): HarnessProfileConfig[];
+  };
 
   private cacheLoaded = false;
   private cachedEntries: ConversationEntry[] = [];
@@ -655,6 +677,7 @@ export class ConversationService {
       opts.cachePath ?? path.join(this.spacesDir, "conversations-cache.json");
     this.maxWorkers = Math.max(1, opts.maxWorkers ?? DEFAULT_MAX_WORKERS);
     this.now = opts.now ?? (() => Date.now());
+    this.profileStore = opts.profileStore;
   }
 
   getIndexStore(): ConversationIndexStore | undefined {
@@ -1080,63 +1103,54 @@ export class ConversationService {
     const seen = new Set<string>();
     const profilesDir = path.join(this.spacesDir, "profiles");
 
-    if (!existsSync(profilesDir)) {
-      return out;
-    }
+    const addIfExistingDir = (
+      agentId: string,
+      profile: string,
+      homeCandidate: string,
+    ): void => {
+      const key = `${agentId}/${profile}`;
+      if (seen.has(key)) return;
+      try {
+        if (statSync(homeCandidate).isDirectory()) {
+          seen.add(key);
+          out.push({
+            agent: agentId,
+            profile,
+            homeDir: homeCandidate,
+          });
+        }
+      } catch {
+        // Directory does not exist; skip.
+      }
+    };
 
-    let agentEntries;
-    try {
-      agentEntries = readdirSync(profilesDir, { withFileTypes: true });
-    } catch {
-      return out;
-    }
-
-    for (const ae of agentEntries) {
-      if (!ae.isDirectory()) continue;
-      const plugin = this.registry.get(ae.name);
-      const agentId = plugin?.spec.id ?? ae.name.trim().toLowerCase();
+    const store =
+      this.profileStore ??
+      createProfileStore({
+        homeDir: this.homeDir,
+        spacesDir: this.spacesDir,
+      });
+    const configs = store.list({
+      includeDisabled: false,
+      includeDefault: false,
+      includeImplicitDirs: true,
+    });
+    for (const cfg of configs) {
+      if (!cfg.enabled) continue;
+      const profileName = cfg.name.trim();
+      if (!profileName || profileName.toLowerCase() === "default") continue;
+      const agentId = (
+        this.registry.get(cfg.agent)?.spec.id ?? cfg.agent
+      )
+        .trim()
+        .toLowerCase();
       if (!agentId) continue;
 
-      let profEntries;
-      try {
-        profEntries = readdirSync(path.join(profilesDir, ae.name), {
-          withFileTypes: true,
-        });
-      } catch {
-        continue;
-      }
+      const homeCandidate =
+        cfg.shadowHomePath?.trim() ||
+        path.join(profilesDir, cfg.agent.trim(), profileName, "home");
 
-      for (const pe of profEntries) {
-        if (!pe.isDirectory() || pe.name === "default") continue;
-        const key = `${agentId}/${pe.name}`;
-        if (seen.has(key)) continue;
-
-        const cfg = loadProfileConfig(agentId, pe.name, {
-          homeDir: this.homeDir,
-          spacesDir: this.spacesDir,
-        });
-        if (cfg && !cfg.enabled) {
-          seen.add(key);
-          continue;
-        }
-
-        const homeCandidate =
-          cfg?.shadowHomePath ||
-          path.join(profilesDir, ae.name, pe.name, "home");
-
-        try {
-          if (statSync(homeCandidate).isDirectory()) {
-            seen.add(key);
-            out.push({
-              agent: agentId,
-              profile: pe.name,
-              homeDir: homeCandidate,
-            });
-          }
-        } catch {
-          // Directory does not exist; skip.
-        }
-      }
+      addIfExistingDir(agentId, profileName, homeCandidate);
     }
 
     out.sort((a, b) =>

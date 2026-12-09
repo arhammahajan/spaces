@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { TmuxDriver, type TmuxRunResult, type TmuxRunner } from "../drivers/tmux";
 import { createDefaultPluginRegistry } from "../plugins/providers/index";
+import type { HarnessProfileConfig } from "../plugins/types";
 import { SpacesStore } from "../store/db";
 import { BackendService, type ActivePaneThread } from "./service";
 
@@ -918,5 +919,289 @@ describe("BackendService", () => {
     service.invalidateTitleCache("%4");
     const sAssigned = await service.loadSpaces();
     expect(sAssigned[0]!.panes[0]!.conversation_title).toBe("Inbox Antigravity Title Fix");
+  });
+
+  test("Claude title progression: idle/trust -> first prompt -> generated title immediately supersedes prompt", async () => {
+    const us = "\x1f";
+    let paneTitle = "fedora";
+    let viewport = [
+      "────────────────────────────────────────",
+      " Accessing workspace:",
+      " /tmp",
+      " ❯ No, exit",
+      "   Yes, I trust this folder",
+      "",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+
+    const buildRow = () =>
+      [
+        "0", "@1", "0", "claude", "%8", paneTitle, "claude", "/home/arhammahajan/dev/spaces", "7171",
+        "1", "1", "0", "0", "0", "0",
+        "idle", "claude", "", "", "1700000100000",
+        "0", "", "", "hook", "", "120", "40", "0", "0", "claude", "0", "",
+      ].join(us);
+
+    const runner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") return { stdout: `$0${us}0${us}1${us}1700000000${us}1${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "list-windows") return { stdout: `0${us}@1${us}0${us}claude${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "list-panes") return { stdout: `${buildRow()}\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "display-message") return { stdout: `0${us}%8\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "capture-pane") return { stdout: viewport, stderr: "", exitCode: 0 };
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    const plugins = createDefaultPluginRegistry();
+    let nowMs = 1_700_000_100_000;
+    let storeTitle = "";
+    let resolveCalls = 0;
+
+    // 1. SessionStart hook (completely idle, trust dialog / generic title)
+    store.upsertHookPane({
+      session: "0",
+      pane: "8",
+      agent: "claude",
+      app: "claude-code",
+      source: "startup",
+      state: "idle",
+      kind: null,
+      event: "session_start",
+      ts_ms: nowMs,
+      state_since_ms: nowMs,
+      turn_started_ms: nowMs,
+      text: "session started",
+      title: "",
+      prompt: null,
+      tool: null,
+      reply: null,
+      model: null,
+      profile: "default",
+      session_id: "claude-sess-1",
+      cwd: "/home/arhammahajan/dev/spaces",
+      usage: null,
+      children: [],
+      background_tasks: [],
+      waiting_on: null,
+      last_event: null,
+    });
+
+    const service = new BackendService(driver, store, {
+      plugins,
+      enableScreenDetection: true,
+      screenCaptureIntervalMs: 0,
+      procIsLive: () => true,
+      detectDescendantAgent: () => "",
+      detectDescendantProfile: () => "",
+      inspectPaneProcess: () => ({ foregroundCmd: "claude", childProcessCount: 0 }),
+      resolveTitles: async (queries) => {
+        resolveCalls += 1;
+        const out: Record<string, string> = {};
+        for (const q of queries) {
+          if (q.session_id === "claude-sess-1" && storeTitle) {
+            out[q.key] = storeTitle;
+          }
+        }
+        return out;
+      },
+      now: () => nowMs,
+    });
+
+    const sTrust = await service.loadSpaces();
+    expect(sTrust[0]!.panes[0]!.conversation_title).toBe("");
+    expect(sTrust[0]!.panes[0]!.screen_title).toBe("");
+
+    // Kitty graphics APC probe leaked into tmux pane_title must be stripped to "".
+    paneTitle = "Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA";
+    nowMs += 250;
+    const sApc = await service.loadSpaces();
+    expect(sApc[0]!.panes[0]!.title).toBe("");
+    expect(sApc[0]!.panes[0]!.conversation_title).toBe("");
+
+    paneTitle = "✳ Claude Code";
+    viewport = [
+      " ▐▛███▛█   Claude Code v2.1.332",
+      "────────────────────────────────────────",
+      '❯\u00a0Try "how do I log an error?"',
+      "────────────────────────────────────────",
+    ].join("\n");
+    nowMs += 500;
+    const sIdle = await service.loadSpaces();
+    expect(sIdle[0]!.panes[0]!.conversation_title).toBe("");
+    expect(sIdle[0]!.panes[0]!.screen_title).toBe("");
+
+    // 2. First prompt submitted -> prompt becomes title while OSC is still `✳ Claude Code`.
+    nowMs += 1_000;
+    const firstPrompt = "explain what 2+2 equals in one sentence";
+    store.upsertHookPane({
+      session: "0",
+      pane: "8",
+      agent: "claude",
+      app: "claude-code",
+      source: "hook",
+      state: "working",
+      kind: null,
+      event: "prompt",
+      ts_ms: nowMs,
+      state_since_ms: nowMs,
+      turn_started_ms: nowMs,
+      text: `prompt: ${firstPrompt}`,
+      title: firstPrompt,
+      prompt: firstPrompt,
+      tool: null,
+      reply: null,
+      model: null,
+      profile: "default",
+      session_id: "claude-sess-1",
+      cwd: "/home/arhammahajan/dev/spaces",
+      usage: null,
+      children: [],
+      background_tasks: [],
+      waiting_on: null,
+      last_event: null,
+    });
+    storeTitle = firstPrompt; // JSONL before ai-title only has firstMessage
+    viewport = [
+      `❯\u00a0${firstPrompt}`,
+      "",
+      "⠋ Working...",
+      "────────────────────────────────────────",
+      "❯\u00a0",
+      "────────────────────────────────────────",
+    ].join("\n");
+    const sPrompt = await service.loadSpaces();
+    expect(sPrompt[0]!.panes[0]!.conversation_title).toBe(firstPrompt);
+
+    // 3. Claude sets OSC title `✳ 2+2 sum` BEFORE JSONL ai-title is flushed (within cache window!):
+    // OSC assigned title must immediately supersede the preliminary prompt fallback.
+    nowMs += 500;
+    paneTitle = "✳ 2+2 sum";
+    const sOscGenerated = await service.loadSpaces();
+    expect(sOscGenerated[0]!.panes[0]!.conversation_title).toBe("2+2 sum");
+    // Title cache was invalidated because paneTitle changed.
+    expect(resolveCalls).toBeGreaterThanOrEqual(2);
+
+    // 4. JSONL ai-title / custom-title updates (e.g. via /rename) -> supersedes immediately.
+    nowMs += 500;
+    paneTitle = "✳ Renamed Session Title";
+    storeTitle = "Renamed Session Title";
+    const sRenamed = await service.loadSpaces();
+    expect(sRenamed[0]!.panes[0]!.conversation_title).toBe("Renamed Session Title");
+  });
+
+  test("loadHarnesses delegates profile discovery to injected profileStore", () => {
+    const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-profile-store-home-"));
+    tempDirs.push(fakeHome);
+    const spacesDir = path.join(fakeHome, ".spaces");
+    const diskOnlyDir = path.join(spacesDir, "profiles", "claude", "disk-only");
+    mkdirSync(diskOnlyDir, { recursive: true });
+    writeFileSync(
+      path.join(diskOnlyDir, "profile.json"),
+      JSON.stringify({ agent: "claude", display_name: "Disk Only", enabled: true }),
+    );
+    writeFileSync(
+      path.join(spacesDir, "harnesses.json"),
+      JSON.stringify({
+        version: 1,
+        agents: [
+          { name: "claude", binary: "claude", binary_state: "ok", profiles: [] },
+          { name: "codex", binary: "codex", binary_state: "missing", profiles: [] },
+        ],
+      }),
+    );
+
+    const listCalls: Array<unknown> = [];
+    const profileStore = {
+      list(opts?: {
+        agent?: string;
+        includeDisabled?: boolean;
+        includeDefault?: boolean;
+        includeImplicitDirs?: boolean;
+      }): HarnessProfileConfig[] {
+        listCalls.push(opts);
+        return [
+          {
+            agent: "claude",
+            name: "work",
+            displayName: "Work Claude",
+            enabled: true,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "claude",
+            name: "Work",
+            displayName: "Duplicate Work",
+            enabled: true,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "Claude",
+            name: "personal",
+            displayName: "",
+            enabled: true,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "claude",
+            name: "default",
+            displayName: "Default",
+            enabled: true,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "codex",
+            name: "alpha",
+            enabled: true,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "codex",
+            name: "disabled-one",
+            displayName: "Disabled One",
+            enabled: false,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+        ];
+      },
+    };
+
+    const runner = new RecordingTmuxRunner();
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    const service = new BackendService(driver, store, {
+      spacesDir,
+      homeDir: fakeHome,
+      profileStore,
+    });
+
+    const harnesses = service.loadHarnesses();
+    expect(listCalls).toEqual([
+      {
+        includeDisabled: false,
+        includeDefault: false,
+        includeImplicitDirs: false,
+      },
+    ]);
+    expect(harnesses.map((h) => h.name)).toEqual(["claude", "codex"]);
+    expect(harnesses[0]!.profiles).toEqual([
+      { name: "work", display_name: "Work Claude", source: "store", agent: "claude" },
+      { name: "personal", display_name: "personal", source: "store", agent: "claude" },
+    ]);
+    expect(harnesses[1]!.profiles).toEqual([
+      { name: "alpha", display_name: "alpha", source: "store", agent: "codex" },
+    ]);
   });
 });

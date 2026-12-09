@@ -525,6 +525,9 @@ export class OpenCodePlugin implements HarnessPlugin {
     uniqueExplicitSessions: false,
     titlePrefixes: ["OC | ", "OpenCode - ", "OpenCode: "],
     mcpTargets: [".config/opencode/opencode.json"],
+    profileLayout: {
+      sharedHomeRel: { base: "data", rel: "opencode" },
+    },
   };
 
   private readonly opts: OpenCodePluginOptions;

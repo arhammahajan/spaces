@@ -36,6 +36,25 @@ export const PI_SPEC: HarnessPluginSpec = {
   uniqueExplicitSessions: false,
   titlePrefixes: [],
   mcpTargets: [".pi/agent/mcp.json"],
+  profileLayout: {
+    sharedHomeRel: { base: "home", rel: path.join(".pi", "agent") },
+    overlayLinks: [
+      {
+        shadowRel: "settings.json",
+        homeRel: path.join(".pi", "agent", "settings.json"),
+        dotfilesRel: path.join("pi", ".pi", "agent", "settings.json"),
+      },
+      {
+        shadowRel: "mcp.json",
+        homeRel: path.join(".pi", "agent", "mcp.json"),
+        dotfilesRel: path.join("pi", ".pi", "agent", "mcp.json"),
+      },
+      {
+        shadowRel: path.join("extensions", "router.ts"),
+        homeRel: path.join(".pi", "agent", "extensions", "router.ts"),
+      },
+    ],
+  },
 };
 
 const PI_LAUNCH_CONFIG: StandardLaunchConfig = {

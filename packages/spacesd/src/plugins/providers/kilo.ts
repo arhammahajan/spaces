@@ -491,6 +491,9 @@ export class KiloPlugin implements HarnessPlugin {
     uniqueExplicitSessions: false,
     titlePrefixes: ["Kilo - ", "Kilo: ", "Kilo Code - "],
     mcpTargets: [".config/kilo/kilo.json"],
+    profileLayout: {
+      sharedHomeRel: { base: "data", rel: "kilo" },
+    },
   };
 
   private readonly opts: KiloPluginOptions;

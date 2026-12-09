@@ -10,10 +10,12 @@ import {
 } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AntigravityPlugin } from "../plugins/providers/antigravity";
 import { KiloPlugin } from "../plugins/providers/kilo";
 import { MusePlugin } from "../plugins/providers/muse";
 import { OpenCodePlugin } from "../plugins/providers/opencode";
 import { HarnessPluginRegistry } from "../plugins/registry";
+import type { HarnessProfileConfig } from "../plugins/types";
 import { SpacesStore } from "../store/db";
 import { ConversationService, matchAndBuildSnippet } from "./service";
 
@@ -584,5 +586,163 @@ describe("ConversationService", () => {
     expect(fromV4.conversations[0]!.title).toBe("");
 
     store.close();
+  });
+
+  test("discoverProfileRoots uses injected profileStore with alias normalization, missing dir skipping, deterministic sorting, and disabled exclusion", async () => {
+    const homeDir = makeTempDir("conv-profile-store-home-");
+    const spacesDir = path.join(homeDir, ".spaces");
+    mkdirSync(spacesDir, { recursive: true });
+
+    const agyWorkHome = path.join(spacesDir, "profiles", "antigravity", "work", "home");
+    const agyDupHome = path.join(spacesDir, "profiles", "antigravity", "work-dup", "home");
+    const ocAlphaHome = path.join(spacesDir, "profiles", "opencode", "alpha", "home");
+    const ocZetaHome = path.join(spacesDir, "profiles", "opencode", "zeta", "home");
+    const ocDisabledHome = path.join(spacesDir, "profiles", "opencode", "disabled-prof", "home");
+    const ocDefaultHome = path.join(spacesDir, "profiles", "opencode", "default", "home");
+    const kiloDiskOnlyHome = path.join(spacesDir, "profiles", "kilo", "disk-only", "home");
+
+    mkdirSync(agyWorkHome, { recursive: true });
+    mkdirSync(agyDupHome, { recursive: true });
+    mkdirSync(ocAlphaHome, { recursive: true });
+    mkdirSync(ocZetaHome, { recursive: true });
+    mkdirSync(ocDisabledHome, { recursive: true });
+    mkdirSync(ocDefaultHome, { recursive: true });
+    seedOpenCodeDb(ocZetaHome, [
+      {
+        id: "oc-zeta-1",
+        directory: "/work/zeta",
+        title: "Zeta session",
+        createdMs: 1700000100000,
+        updatedMs: 1700000200000,
+        messages: [{ role: "user", text: "Hello from zeta" }],
+      },
+    ]);
+    seedKiloDb(kiloDiskOnlyHome, [
+      {
+        id: "kilo-disk-1",
+        directory: "/work/kilo",
+        title: "Disk only kilo",
+        updatedMs: 1700000200000,
+        userText: "Should not be scanned when profileStore is injected",
+      },
+    ]);
+
+    const listCalls: Array<unknown> = [];
+    const profileStore = {
+      list(opts?: {
+        agent?: string;
+        includeDisabled?: boolean;
+        includeDefault?: boolean;
+        includeImplicitDirs?: boolean;
+      }): HarnessProfileConfig[] {
+        listCalls.push(opts);
+        const all: HarnessProfileConfig[] = [
+          {
+            agent: "opencode",
+            name: "zeta",
+            enabled: true,
+            shadowHomePath: ocZetaHome,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "agy",
+            name: "work",
+            enabled: true,
+            shadowHomePath: agyWorkHome,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "antigravity",
+            name: "work",
+            enabled: true,
+            shadowHomePath: agyDupHome,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "opencode",
+            name: "alpha",
+            enabled: true,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "opencode",
+            name: "missing-home",
+            enabled: true,
+            shadowHomePath: path.join(spacesDir, "profiles", "opencode", "missing-home", "home"),
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "opencode",
+            name: "disabled-prof",
+            enabled: false,
+            shadowHomePath: ocDisabledHome,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+          {
+            agent: "opencode",
+            name: "default",
+            enabled: true,
+            shadowHomePath: ocDefaultHome,
+            env: {},
+            prependArgs: [],
+            router: true,
+          },
+        ];
+        // Intentionally return disabled-prof if store ignores includeDisabled, to verify
+        // discoverProfileRoots also defends against disabled entries.
+        return all.filter((item) => {
+          if (opts?.includeDefault === false && item.name === "default") return false;
+          return true;
+        });
+      },
+    };
+
+    const registry = new HarnessPluginRegistry();
+    registry.register(new OpenCodePlugin({ homeDir, spacesDir }));
+    registry.register(new KiloPlugin({ homeDir, spacesDir }));
+    registry.register(new AntigravityPlugin({ homeDir, spacesDir }));
+
+    const service = new ConversationService({
+      registry,
+      homeDir,
+      spacesDir,
+      profileStore,
+    });
+
+    const roots = (
+      service as unknown as {
+        discoverProfileRoots(): Array<{ agent: string; profile: string; homeDir: string }>;
+      }
+    ).discoverProfileRoots();
+
+    expect(listCalls).toEqual([
+      {
+        includeDisabled: false,
+        includeDefault: false,
+        includeImplicitDirs: true,
+      },
+    ]);
+    expect(roots).toEqual([
+      { agent: "antigravity", profile: "work", homeDir: agyWorkHome },
+      { agent: "opencode", profile: "alpha", homeDir: ocAlphaHome },
+      { agent: "opencode", profile: "zeta", homeDir: ocZetaHome },
+    ]);
+
+    const snap = await service.list({ refresh: true });
+    expect(snap.conversations.map((c) => `${c.agent}:${c.profile}:${c.id}`)).toEqual([
+      "opencode:zeta:oc-zeta-1",
+    ]);
   });
 });
