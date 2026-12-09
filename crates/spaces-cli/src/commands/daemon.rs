@@ -163,9 +163,21 @@ async fn start_daemon(
 
     let self_bin = std::env::current_exe().ok();
 
+    let sanitize_daemon_term = |cmd: &mut Command| {
+        let usable = std::env::var("TERM")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("dumb"));
+        if !usable {
+            cmd.env_remove("TERM");
+        }
+    };
+
     if foreground {
         let mut cmd = Command::new(&bun);
         cmd.arg("run").arg(&entry).env("SPACES_DIR", spaces_dir);
+        sanitize_daemon_term(&mut cmd);
         if let Some(ref exe) = self_bin {
             cmd.env("SPACES_BIN", exe);
         }
@@ -193,6 +205,7 @@ async fn start_daemon(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
+    sanitize_daemon_term(&mut cmd);
     if let Some(ref exe) = self_bin {
         cmd.env("SPACES_BIN", exe);
     }

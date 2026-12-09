@@ -136,6 +136,7 @@ async fn spawn_thread_and_pty(
     argv.extend(args.args);
 
     let size = query_terminal_size(std::io::stdin().as_raw_fd());
+    let caller_env = collect_caller_terminal_env();
     let pty_res: PtySpawnResult = client
         .call(
             rpc_methods::PTY_SPAWN,
@@ -143,7 +144,7 @@ async fn spawn_thread_and_pty(
                 thread_id: spawn_res.thread.id.clone(),
                 argv,
                 cwd: cwd_str,
-                env: BTreeMap::new(),
+                env: caller_env,
                 unset_env: None,
                 size,
             },
@@ -152,6 +153,37 @@ async fn spawn_thread_and_pty(
         .context("pty.spawn RPC failed")?;
 
     Ok((spawn_res, pty_res))
+}
+
+fn collect_caller_terminal_env() -> BTreeMap<String, String> {
+    collect_terminal_env_from(|key| std::env::var(key).ok())
+}
+
+fn collect_terminal_env_from(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if let Some(term) = lookup("TERM") {
+        let trimmed = term.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("dumb") {
+            env.insert("TERM".into(), trimmed.to_owned());
+        }
+    }
+    for key in [
+        "COLORTERM",
+        "TERMINFO",
+        "TERMINFO_DIRS",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+    ] {
+        if let Some(val) = lookup(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                env.insert(key.into(), trimmed.to_owned());
+            }
+        }
+    }
+    env
 }
 
 fn resolve_cwd(override_cwd: Option<&std::path::Path>) -> Result<PathBuf> {
@@ -291,5 +323,32 @@ mod tests {
         assert_eq!(pty_res.pty_id, PtyId::from("pty_new"));
         server.await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn collect_terminal_env_forwards_real_term_and_skips_dumb() {
+        let env = collect_terminal_env_from(|key| match key {
+            "TERM" => Some("tmux-256color".into()),
+            "COLORTERM" => Some("truecolor".into()),
+            "TERMINFO" => Some("/usr/lib64/kitty/terminfo".into()),
+            _ => None,
+        });
+        assert_eq!(env.get("TERM").map(String::as_str), Some("tmux-256color"));
+        assert_eq!(env.get("COLORTERM").map(String::as_str), Some("truecolor"));
+        assert_eq!(
+            env.get("TERMINFO").map(String::as_str),
+            Some("/usr/lib64/kitty/terminfo")
+        );
+
+        let dumb_env = collect_terminal_env_from(|key| match key {
+            "TERM" => Some("dumb".into()),
+            "COLORTERM" => Some("truecolor".into()),
+            _ => None,
+        });
+        assert!(!dumb_env.contains_key("TERM"));
+        assert_eq!(
+            dumb_env.get("COLORTERM").map(String::as_str),
+            Some("truecolor")
+        );
     }
 }

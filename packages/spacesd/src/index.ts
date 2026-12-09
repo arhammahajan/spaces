@@ -175,11 +175,19 @@ if (import.meta.main) {
       );
       return;
     }
+    const hostEnv: Record<string, string | undefined> = {
+      ...process.env,
+      SPACES_DIR: spacesDir,
+    };
+    const inheritedTerm = hostEnv.TERM?.trim() ?? "";
+    if (!inheritedTerm || inheritedTerm.toLowerCase() === "dumb") {
+      delete hostEnv.TERM;
+    }
     const proc = Bun.spawn([spacesBin, "--spaces-dir", spacesDir, "__pty-host"], {
       stdin: "ignore",
       stdout: "inherit",
       stderr: "inherit",
-      env: { ...process.env, SPACES_DIR: spacesDir },
+      env: hostEnv,
     });
     ptyHostProc = proc;
     console.log(

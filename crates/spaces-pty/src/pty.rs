@@ -96,7 +96,10 @@ impl PtyChild {
         if !params.cwd.is_empty() {
             cmd.current_dir(&params.cwd);
         }
-        if !params.env.contains_key("TERM") && std::env::var_os("TERM").is_none() {
+        if should_use_default_term(
+            params.env.get("TERM").map(String::as_str),
+            std::env::var("TERM").ok().as_deref(),
+        ) {
             cmd.env("TERM", "xterm-256color");
         }
         if let Some(unset_env) = &params.unset_env {
@@ -261,6 +264,15 @@ impl PtyChild {
         self.cached_exit = Some(parsed.clone());
         Ok(parsed)
     }
+}
+
+fn should_use_default_term(explicit: Option<&str>, inherited: Option<&str>) -> bool {
+    if explicit.is_some() {
+        return false;
+    }
+    !inherited
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("dumb"))
 }
 
 /// Parses an optional signal string (e.g. `"SIGTERM"`, `"TERM"`, `"KILL"`) into a [`Signal`].
@@ -525,6 +537,33 @@ mod tests {
             output.contains("HOME=<unset>|KEEP=explicit-value"),
             "output={output:?}"
         );
+        assert_eq!(child.wait_exit().expect("wait_exit"), (Some(0), None));
+    }
+
+    #[test]
+    fn pty_replaces_missing_empty_or_dumb_inherited_term_with_xterm_256color() {
+        assert!(should_use_default_term(None, None));
+        assert!(should_use_default_term(None, Some("")));
+        assert!(should_use_default_term(None, Some("   ")));
+        assert!(should_use_default_term(None, Some("dumb")));
+        assert!(should_use_default_term(None, Some("DUMB")));
+        assert!(!should_use_default_term(None, Some("xterm-kitty")));
+        assert!(!should_use_default_term(None, Some("tmux-256color")));
+        // Explicit TERM from caller is always respected.
+        assert!(!should_use_default_term(Some("dumb"), Some("dumb")));
+        assert!(!should_use_default_term(Some("vt100"), None));
+
+        let params = base_params(
+            vec!["/bin/sh", "-c", "printf 'TERM=%s\\n' \"${TERM:-<unset>}\""],
+            BTreeMap::new(),
+        );
+        let mut child = PtyChild::spawn(&params).expect("spawn term check");
+        let output = read_master_until_eof(child.master_raw_fd());
+        let term_val = output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("TERM="))
+            .unwrap_or("");
+        assert!(!term_val.is_empty() && term_val != "<unset>" && !term_val.eq_ignore_ascii_case("dumb"), "output={output:?}");
         assert_eq!(child.wait_exit().expect("wait_exit"), (Some(0), None));
     }
 }

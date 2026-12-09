@@ -160,7 +160,12 @@ export function extractPromptMarkerLine(viewport: string, marker: string): strin
     ) {
       continue;
     }
-    const rest = line.slice(marker.length).trim();
+    const afterMarker = line.slice(marker.length);
+    // Ignore empty shell prompts with right-aligned status/clock text (e.g. Starship `❯         20:04`).
+    if (/^[\s\u00a0]{4,}/u.test(afterMarker)) {
+      continue;
+    }
+    const rest = afterMarker.trim();
     if (rest === "") {
       continue;
     }
@@ -194,7 +199,12 @@ export function extractMultilinePrompt(viewport: string, marker: string): string
     ) {
       continue;
     }
-    const rest = line.slice(marker.length).trim();
+    const afterMarker = line.slice(marker.length);
+    // Ignore empty shell prompts with right-aligned status/clock text (e.g. Starship `❯         20:04`).
+    if (/^[\s\u00a0]{4,}/u.test(afterMarker)) {
+      continue;
+    }
+    const rest = afterMarker.trim();
     if (rest === "" || rest.startsWith("Auto mode:") || rest.includes(" Default ")) {
       continue;
     }

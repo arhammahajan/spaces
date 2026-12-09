@@ -62,6 +62,11 @@ enum InboxEntry {
     },
 }
 
+struct LivePaneIdentity {
+    app: String,
+    session_id: Option<String>,
+}
+
 /// State for the Attention Inbox view (live agent panes + persisted outcomes across all spaces).
 #[derive(Debug, Clone)]
 pub struct InboxViewState {
@@ -143,33 +148,39 @@ impl InboxViewState {
         out
     }
 
-    fn live_conversation_sets(&self) -> (HashSet<String>, HashMap<String, String>) {
+    fn live_conversation_sets(&self) -> (HashSet<String>, HashMap<String, LivePaneIdentity>) {
         let mut session_ids = HashSet::new();
-        let mut pane_apps = HashMap::new();
+        let mut pane_info = HashMap::new();
         for sp in &self.spaces {
             for p in &sp.panes {
                 if !p.is_agent() {
                     continue;
                 }
+                let mut live_sid: Option<String> = None;
                 let rs = p.resume_session.trim();
                 if !rs.is_empty() {
                     session_ids.insert(rs.to_owned());
+                    live_sid = Some(rs.to_owned());
                 }
                 if let Some(h) = &p.hook {
                     let sid = h.session_id.trim();
                     if !sid.is_empty() {
                         session_ids.insert(sid.to_owned());
+                        live_sid = Some(sid.to_owned());
                     }
                 }
                 if p.numeric_id >= 0 {
-                    pane_apps.insert(
+                    pane_info.insert(
                         format!("{}\0{}", sp.name, p.numeric_id),
-                        p.app.trim().to_owned(),
+                        LivePaneIdentity {
+                            app: p.app.trim().to_owned(),
+                            session_id: live_sid,
+                        },
                     );
                 }
             }
         }
-        (session_ids, pane_apps)
+        (session_ids, pane_info)
     }
 
     fn item_status(&self, item: InboxItem) -> Status {
@@ -1142,7 +1153,7 @@ pub fn outcome_status(outcome: &HookOutcome) -> Status {
 fn outcome_is_live(
     o: &HookOutcome,
     live_sids: &HashSet<String>,
-    live_panes: &HashMap<String, String>,
+    live_panes: &HashMap<String, LivePaneIdentity>,
 ) -> bool {
     let sid = o.session_id.trim();
     if !sid.is_empty() && live_sids.contains(sid) {
@@ -1151,12 +1162,22 @@ fn outcome_is_live(
     if !o.session.is_empty() && !o.pane.is_empty() {
         let pane_num = o.pane.trim().trim_start_matches('%');
         let key = format!("{}\0{pane_num}", o.session);
-        if let Some(live_app) = live_panes.get(&key) {
+        if let Some(live) = live_panes.get(&key) {
+            // If both the completed outcome and the live agent in this pane have
+            // session IDs and they differ, a brand-new conversation was started
+            // in the reused pane — keep the previous DONE outcome visible.
+            if !sid.is_empty()
+                && let Some(cur_sid) = live.session_id.as_deref()
+                && !cur_sid.is_empty()
+                && cur_sid != sid
+            {
+                return false;
+            }
             let o_app = o.display_app();
-            if live_app.is_empty()
+            if live.app.is_empty()
                 || o_app.is_empty()
-                || live_app.eq_ignore_ascii_case(o_app)
-                || live_app.eq_ignore_ascii_case(o.agent.trim())
+                || live.app.eq_ignore_ascii_case(o_app)
+                || live.app.eq_ignore_ascii_case(o.agent.trim())
             {
                 return true;
             }
@@ -1260,6 +1281,29 @@ fn local_hostnames() -> &'static [String] {
     })
 }
 
+fn is_kitty_graphics_apc_payload(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('G') else {
+        return false;
+    };
+    if rest.is_empty() || s.contains(char::is_whitespace) {
+        return false;
+    }
+    let header = rest.split(';').next().unwrap_or("");
+    if header.is_empty() || !header.contains('=') {
+        return false;
+    }
+    header.split(',').all(|part| {
+        let Some((k, v)) = part.split_once('=') else {
+            return false;
+        };
+        !k.is_empty()
+            && !v.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
 fn clean_pane_osc_title_with_hostnames(
     raw: &str,
     app: &str,
@@ -1268,7 +1312,7 @@ fn clean_pane_osc_title_with_hostnames(
     hostnames: &[String],
 ) -> String {
     let mut t = strip_title_decorations(raw);
-    if t.is_empty() {
+    if t.is_empty() || is_kitty_graphics_apc_payload(&t) {
         return String::new();
     }
     if let Some(pipe) = t.rfind(" | ") {
@@ -2349,5 +2393,58 @@ mod tests {
             ..p_prompt
         };
         assert_eq!(pane_display_title(&p_assigned), "Inbox Antigravity Fixes");
+
+        // Kitty graphics APC capability probes leaked into tmux `pane_title` must be ignored.
+        let p_kitty_apc = Pane {
+            app: "claude-code".into(),
+            title: "Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA".into(),
+            window_name: "spaces".into(),
+            cwd: "/home/arhammahajan/dev/dots".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p_kitty_apc), "claude-code");
+    }
+
+    #[test]
+    fn outcome_in_reused_pane_stays_visible_when_new_session_id_starts() {
+        let live_pane = Pane {
+            id: "%0".into(),
+            numeric_id: 0,
+            app: "claude-code".into(),
+            status: Status::Idle,
+            hook: Some(spaces_types::HookSummary {
+                agent: "claude".into(),
+                app: "claude-code".into(),
+                state: "idle".into(),
+                event: "session_start".into(),
+                session_id: "sess-new".into(),
+                ..spaces_types::HookSummary::default()
+            }),
+            ..Pane::default()
+        };
+
+        let space = Space {
+            name: "0".into(),
+            panes: vec![live_pane],
+            ..Space::default()
+        };
+
+        let old_outcome = OutcomeEntry {
+            session: "0".into(),
+            pane: "0".into(),
+            agent: "claude".into(),
+            app: "claude-code".into(),
+            outcome: "done".into(),
+            title: "Photosynthesis".into(),
+            session_id: "sess-old".into(),
+            ts_ms: TimestampMs(1_700_000_000_000),
+            ..OutcomeEntry::default()
+        };
+
+        let mut state = InboxViewState::new(vec![old_outcome]);
+        state.set_spaces(vec![space]);
+
+        let items = state.inbox_items();
+        assert_eq!(items.len(), 2, "both DONE outcome and new IDLE session should appear");
     }
 }
