@@ -4,18 +4,20 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import type {
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { QwenHeadlessExecutor } from "./executor";
 
 export const QWEN_SPEC: HarnessPluginSpec = {
   id: "qwen",
@@ -54,6 +56,10 @@ const QWEN_LAUNCH_CONFIG: StandardLaunchConfig = {
 export interface QwenPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  /**
+   * Optional override for constructing a headless session (primarily for unit tests).
+   */
+  headlessFactory?: (req: HeadlessStartRequest, launch: InteractiveLaunchSpec) => HeadlessSession;
 }
 
 export class QwenPlugin implements HarnessPlugin {
@@ -72,7 +78,29 @@ export class QwenPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, QWEN_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(QWEN_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch({
+      cwd: req.cwd,
+      profile: req.profile,
+      accessLevel: req.accessLevel,
+      sessionId: req.sessionId,
+      model: req.model,
+      effort: req.effort,
+      extraArgs: req.extraArgs,
+      env: req.env,
+    });
+    if (this.defaults.headlessFactory) {
+      return this.defaults.headlessFactory(req, launch);
+    }
+    return new QwenHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
@@ -82,3 +110,12 @@ export class QwenPlugin implements HarnessPlugin {
     return createEmptyDelta(sessionId, cursor);
   }
 }
+
+export {
+  QwenHeadlessError,
+  QwenHeadlessExecutor,
+  buildQwenSdkOptions,
+  type QwenHeadlessExecutorOptions,
+  type QwenQueryFactory,
+  type QwenSdkQueryLike,
+} from "./executor";

@@ -91,6 +91,7 @@ export * from "./plugins/providers/letta/executor";
 export * from "./plugins/providers/muse/executor";
 export * from "./plugins/providers/opencode/executor";
 export * from "./plugins/providers/pi/executor";
+export * from "./plugins/providers/qwen/executor";
 export * from "./conversations/service";
 export * from "./git/driver";
 export * from "./git/diff-parser";

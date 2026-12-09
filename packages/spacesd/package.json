@@ -22,6 +22,7 @@
     "@muse-code/sdk": "^1.4.28",
     "@openai/codex-sdk": "^0.172.0",
     "@opencode/sdk": "^2.5.0",
+    "@qwen-code/sdk": "^0.1.48",
     "@spaces/types": "workspace:*"
   },
   "devDependencies": {
