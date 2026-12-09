@@ -3,26 +3,25 @@ import type { Database } from "bun:sqlite";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { VendorSessionLookup } from "../../resurrect/capture";
-import { isSafeRegularFile, resolveProfileHome } from "../../telemetry/helpers";
+import type { VendorSessionLookup } from "../../../resurrect/capture";
+import { isSafeRegularFile, resolveProfileHome } from "../../../telemetry/helpers";
 import {
   listJsonStoreConversations,
   parseJsonOrJsonlLog,
   type JsonStoreScanSpec,
-} from "../helpers/json-store";
+} from "../../helpers/json-store";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import {
   normalizeEpochMs,
   sqliteTableExists,
   withReadOnlySqlite,
-} from "../helpers/sqlite-store";
-import { loadProfileConfig, realHomeDir } from "../profiles";
+} from "../../helpers/sqlite-store";
+import { loadProfileConfig, realHomeDir } from "../../profiles";
 import type {
   ConversationListOptions,
   ConversationRecord,
@@ -39,7 +38,8 @@ import type {
   ProviderUsageLimits,
   QuotaQuery,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { MuseHeadlessExecutor } from "./executor";
 
 const MAX_DERIVED_TITLE_LEN = 120;
 
@@ -57,6 +57,10 @@ const MUSE_JSON_SPEC: JsonStoreScanSpec = {
 export interface MusePluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  headlessFactory?: (
+    req: HeadlessStartRequest,
+    launch: InteractiveLaunchSpec,
+  ) => HeadlessSession;
 }
 
 function cleanSingleLine(raw: string, maxRunes: number): string {
@@ -385,8 +389,20 @@ export class MusePlugin implements HarnessPlugin {
     );
   }
 
-  startHeadless: (req: HeadlessStartRequest) => HeadlessSession =
-    unsupportedHeadless("muse");
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch(req);
+    if (this.opts.headlessFactory) {
+      return this.opts.headlessFactory(req, launch);
+    }
+    return new MuseHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   readDelta(
     sessionId: string,

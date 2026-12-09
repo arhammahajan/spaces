@@ -85,6 +85,7 @@ export * from "./plugins/providers/claude/executor";
 export * from "./plugins/providers/codex/executor";
 export * from "./plugins/providers/gemini/executor";
 export * from "./plugins/providers/grok/executor";
+export * from "./plugins/providers/muse/executor";
 export * from "./plugins/providers/opencode/executor";
 export * from "./plugins/providers/pi/executor";
 export * from "./conversations/service";
