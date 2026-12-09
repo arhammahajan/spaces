@@ -23,6 +23,7 @@
     "@letta-ai/letta-agent-sdk": "^0.8.93",
     "@microsoft/copilot-sdk": "^2.0.10",
     "@muse-code/sdk": "^1.4.28",
+    "@oh-my-pi/pi-coding-agent": "^19.4.9",
     "@openai/codex-sdk": "^0.172.0",
     "@opencode/sdk": "^2.5.0",
     "@qwen-code/sdk": "^0.1.48",

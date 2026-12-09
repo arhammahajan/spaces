@@ -92,6 +92,7 @@ export * from "./plugins/providers/grok/executor";
 export * from "./plugins/providers/kilo/executor";
 export * from "./plugins/providers/letta/executor";
 export * from "./plugins/providers/muse/executor";
+export * from "./plugins/providers/omp/executor";
 export * from "./plugins/providers/opencode/executor";
 export * from "./plugins/providers/pi/executor";
 export * from "./plugins/providers/qwen/executor";

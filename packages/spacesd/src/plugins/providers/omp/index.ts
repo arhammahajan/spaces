@@ -3,17 +3,19 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import type {
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { OmpHeadlessExecutor } from "./executor";
 
 export const OMP_SPEC: HarnessPluginSpec = {
   id: "omp",
@@ -32,6 +34,10 @@ export const OMP_SPEC: HarnessPluginSpec = {
 export interface OmpPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  /**
+   * Optional override for constructing a headless session (primarily for unit tests).
+   */
+  headlessFactory?: (req: HeadlessStartRequest, launch: InteractiveLaunchSpec) => HeadlessSession;
 }
 
 export class OmpPlugin implements HarnessPlugin {
@@ -50,7 +56,29 @@ export class OmpPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, {}, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(OMP_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch({
+      cwd: req.cwd,
+      profile: req.profile,
+      accessLevel: req.accessLevel,
+      sessionId: req.sessionId,
+      model: req.model,
+      effort: req.effort,
+      extraArgs: req.extraArgs,
+      env: req.env,
+    });
+    if (this.defaults.headlessFactory) {
+      return this.defaults.headlessFactory(req, launch);
+    }
+    return new OmpHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
@@ -60,3 +88,14 @@ export class OmpPlugin implements HarnessPlugin {
     return createEmptyDelta(sessionId, cursor);
   }
 }
+
+export {
+  OmpHeadlessError,
+  OmpHeadlessExecutor,
+  buildOmpSessionConfig,
+  type OmpHeadlessExecutorOptions,
+  type OmpResolvedSessionConfig,
+  type OmpSdkSessionLike,
+  type OmpSessionFactory,
+  type OmpThinkingLevel,
+} from "./executor";
