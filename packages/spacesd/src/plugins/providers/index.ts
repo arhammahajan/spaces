@@ -5,6 +5,7 @@ import { AntigravityPlugin } from "./antigravity";
 import { ClaudePlugin } from "./claude";
 import { ClinePlugin } from "./cline";
 import { CodexPlugin } from "./codex";
+import { CodexSecurityPlugin } from "./codex-security";
 import { CopilotPlugin } from "./copilot";
 import { CrushPlugin } from "./crush";
 import { CursorAgentPlugin } from "./cursor-agent";
@@ -55,6 +56,7 @@ export function createDefaultPluginRegistry(
   // Dedicated & store-backed providers
   registry.register(new ClaudePlugin(baseOpts));
   registry.register(new CodexPlugin(baseOpts));
+  registry.register(new CodexSecurityPlugin(baseOpts));
   registry.register(new AntigravityPlugin(baseOpts));
   registry.register(new GeminiPlugin(baseOpts));
   registry.register(new OpenCodePlugin(baseOpts));
@@ -104,6 +106,7 @@ export {
   ClaudePlugin,
   ClinePlugin,
   CodexPlugin,
+  CodexSecurityPlugin,
   CopilotPlugin,
   CrushPlugin,
   CursorAgentPlugin,
