@@ -18,6 +18,7 @@
     "@cursor/sdk": "^1.5.6",
     "@earendil-works/pi-coding-agent": "^1.8.0",
     "@factory/droid-sdk": "^0.12.0",
+    "@kilocode/sdk": "^7.8.40",
     "@letta-ai/letta-agent-sdk": "^0.8.93",
     "@microsoft/copilot-sdk": "^2.0.10",
     "@muse-code/sdk": "^1.4.28",

@@ -2,25 +2,24 @@ import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { VendorSessionLookup } from "../../resurrect/capture";
+import type { VendorSessionLookup } from "../../../resurrect/capture";
 import {
   listJsonStoreConversations,
   parseJsonOrJsonlLog,
   type JsonStoreScanSpec,
-} from "../helpers/json-store";
+} from "../../helpers/json-store";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import {
   normalizeEpochMs,
   sqliteTableExists,
   withReadOnlySqlite,
-} from "../helpers/sqlite-store";
-import { loadProfileConfig, realHomeDir } from "../profiles";
+} from "../../helpers/sqlite-store";
+import { loadProfileConfig, realHomeDir } from "../../profiles";
 import type {
   ConversationListOptions,
   ConversationRecord,
@@ -34,7 +33,8 @@ import type {
   InteractiveLaunchSpec,
   ParsedLogMessage,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { KiloHeadlessExecutor } from "./executor";
 
 const MAX_DERIVED_TITLE_LEN = 120;
 
@@ -61,6 +61,10 @@ const BOILERPLATE_USER_PREFIXES = [
 export interface KiloPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  /**
+   * Optional override for constructing a headless session (primarily for unit tests).
+   */
+  headlessFactory?: (req: HeadlessStartRequest, launch: InteractiveLaunchSpec) => HeadlessSession;
 }
 
 interface SqliteSessionSummary {
@@ -621,8 +625,29 @@ export class KiloPlugin implements HarnessPlugin {
     );
   }
 
-  startHeadless: (req: HeadlessStartRequest) => HeadlessSession =
-    unsupportedHeadless("kilo");
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch({
+      cwd: req.cwd,
+      profile: req.profile,
+      accessLevel: req.accessLevel,
+      sessionId: req.sessionId,
+      model: req.model,
+      effort: req.effort,
+      extraArgs: req.extraArgs,
+      env: req.env,
+    });
+    if (this.opts.headlessFactory) {
+      return this.opts.headlessFactory(req, launch);
+    }
+    return new KiloHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   readDelta(
     sessionId: string,
@@ -637,3 +662,15 @@ export class KiloPlugin implements HarnessPlugin {
     return runStandardStopAndFlush(this, opts);
   }
 }
+
+export {
+  KiloHeadlessError,
+  KiloHeadlessExecutor,
+  buildKiloSdkConfig,
+  type KiloHeadlessExecutorOptions,
+  type KiloInstanceFactory,
+  type KiloModelRef,
+  type KiloResolvedConfig,
+  type KiloSdkClientLike,
+  type KiloSdkInstanceLike,
+} from "./executor";
