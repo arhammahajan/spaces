@@ -4,18 +4,20 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import type {
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { ClineHeadlessExecutor } from "./executor";
 
 export const CLINE_SPEC: HarnessPluginSpec = {
   id: "cline",
@@ -49,6 +51,10 @@ const CLINE_LAUNCH_CONFIG: StandardLaunchConfig = {
 export interface ClinePluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  /**
+   * Optional override for constructing a headless session (primarily for unit tests).
+   */
+  headlessFactory?: (req: HeadlessStartRequest, launch: InteractiveLaunchSpec) => HeadlessSession;
 }
 
 export class ClinePlugin implements HarnessPlugin {
@@ -67,7 +73,29 @@ export class ClinePlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, CLINE_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(CLINE_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch({
+      cwd: req.cwd,
+      profile: req.profile,
+      accessLevel: req.accessLevel,
+      sessionId: req.sessionId,
+      model: req.model,
+      effort: req.effort,
+      extraArgs: req.extraArgs,
+      env: req.env,
+    });
+    if (this.defaults.headlessFactory) {
+      return this.defaults.headlessFactory(req, launch);
+    }
+    return new ClineHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
@@ -77,3 +105,13 @@ export class ClinePlugin implements HarnessPlugin {
     return createEmptyDelta(sessionId, cursor);
   }
 }
+
+export {
+  ClineHeadlessError,
+  ClineHeadlessExecutor,
+  buildClineSdkConfig,
+  type ClineCoreFactory,
+  type ClineHeadlessExecutorOptions,
+  type ClineSdkConfigBundle,
+  type ClineSdkCoreLike,
+} from "./executor";
