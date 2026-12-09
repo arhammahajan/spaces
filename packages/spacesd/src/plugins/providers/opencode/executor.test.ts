@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import type { OpenCodeEvent } from "@opencode/sdk";
+import type { OpenCodeEvent } from "@opencode/client";
 import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../../types";
 import {
+  buildOpenCodeBasicAuthHeader,
   buildOpenCodeSdkConfig,
+  buildOpenCodeServerEnv,
+  createOpenCodeClientHost,
   OpenCodeHeadlessError,
   OpenCodeHeadlessExecutor,
+  type OpenCodeClientLike,
   type OpenCodeHostFactory,
   type OpenCodeResolvedConfig,
   type OpenCodeSdkHostLike,
@@ -169,7 +173,45 @@ function makeMockHost(opts: {
   };
 }
 
-describe("buildOpenCodeSdkConfig (@opencode/sdk)", () => {
+describe("buildOpenCodeSdkConfig (@opencode/client)", () => {
+  test("builds UTF-8 Basic auth header, server env, and adapts @opencode/client", async () => {
+    expect(buildOpenCodeBasicAuthHeader("secret-pw")).toBe(
+      `Basic ${Buffer.from("opencode:secret-pw", "utf8").toString("base64")}`,
+    );
+
+    const serverEnv = buildOpenCodeServerEnv(
+      { OPENCODE_SERVER_PASSWORD: "old-1x-password", OTHER: "1" },
+      "fresh-2x-password",
+    );
+    expect(serverEnv.OPENCODE_PASSWORD).toBe("fresh-2x-password");
+    expect(serverEnv.OPENCODE_SERVER_PASSWORD).toBeUndefined();
+    expect(serverEnv.OTHER).toBe("1");
+
+    let createdDir: string | undefined;
+    let closed = false;
+    const mockClient: OpenCodeClientLike = {
+      session: {
+        create: async (input) => {
+          createdDir = input?.location?.directory;
+          return { id: "oc-client-1" };
+        },
+        prompt: async () => {},
+      },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {},
+        }),
+      },
+    };
+    const adapted = createOpenCodeClientHost(mockClient, async () => {
+      closed = true;
+    });
+    const info = await adapted.sessions.create({ location: { directory: "/repo" } });
+    expect(info.id).toBe("oc-client-1");
+    expect(createdDir).toBe("/repo");
+    await adapted.close();
+    expect(closed).toBe(true);
+  });
   test("translates launch spec, env/unsetEnv, accessLevel permissions, model/effort, and CLI flags", () => {
     const prevDrop = process.env.SPACES_OPENCODE_DROP_TEST;
     process.env.SPACES_OPENCODE_DROP_TEST = "remove-me";

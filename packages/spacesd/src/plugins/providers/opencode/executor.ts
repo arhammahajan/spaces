@@ -1,4 +1,7 @@
-import type { OpenCodeEvent } from "@opencode/sdk";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:net";
+import type { OpenCodeClient, OpenCodeEvent } from "@opencode/client";
 import type { TurnUsage } from "@spaces/types";
 import type {
   AccessLevel,
@@ -40,8 +43,40 @@ export interface OpenCodeSessionInfoLike {
 }
 
 /**
- * Minimal structural interface satisfied by `@opencode/sdk`'s `OpenCode.Interface`
- * (allowing deterministic mock hosts in unit tests).
+ * Minimal structural interface satisfied by `@opencode/client`'s `OpenCodeClient`
+ * (allowing deterministic mock clients in unit tests).
+ */
+export interface OpenCodeClientLike {
+  readonly server?: {
+    info(requestOptions?: { readonly signal?: AbortSignal }): Promise<{ readonly version: string }>;
+  };
+  readonly session: {
+    create(input?: {
+      readonly id?: string;
+      readonly agent?: string;
+      readonly model?: OpenCodeModelRef;
+      readonly location?: { readonly directory: string };
+      readonly permissions?: ReadonlyArray<OpenCodePermissionRule>;
+    }): Promise<OpenCodeSessionInfoLike>;
+    get?(input: { readonly sessionID: string }): Promise<OpenCodeSessionInfoLike>;
+    switchModel?(input: {
+      readonly sessionID: string;
+      readonly model: OpenCodeModelRef;
+    }): Promise<void>;
+    prompt(input: {
+      readonly sessionID: string;
+      readonly text: string;
+    }): Promise<unknown>;
+    interrupt?(input: { readonly sessionID: string }): Promise<unknown>;
+  };
+  readonly event: {
+    subscribe(options?: { readonly signal?: AbortSignal }): AsyncIterable<OpenCodeEvent>;
+  };
+}
+
+/**
+ * Minimal structural host interface used by `OpenCodeHeadlessExecutor`
+ * (backed by `@opencode/client` connected to `opencode serve`, or a mock in tests).
  */
 export interface OpenCodeSdkHostLike {
   readonly sessions: {
@@ -71,27 +106,31 @@ export interface OpenCodeSdkHostLike {
 
 /**
  * Normalized configuration derived from `InteractiveLaunchSpec` and Spaces turn
- * options, consumed by `OpenCodeHostFactory` to construct an embedded OpenCode host.
+ * options, consumed by `OpenCodeHostFactory` to connect an `@opencode/client`
+ * instance to a managed `opencode serve` process or an external server URL.
  */
 export interface OpenCodeResolvedConfig {
+  binaryPath: string;
   cwd: string;
   sessionId?: string;
   agent?: string;
   model?: OpenCodeModelRef;
   permissions?: OpenCodePermissionRule[];
+  serverUrl?: string;
+  serverPassword?: string;
   env: Record<string, string | undefined>;
 }
 
 /**
- * Factory creating an embedded OpenCode SDK host (defaults to `OpenCode.create()`
- * from `@opencode/sdk`).
+ * Factory creating an OpenCode client host (defaults to spawning `opencode serve`
+ * with an ephemeral password and connecting via `OpenCode.make()` from `@opencode/client`).
  */
 export type OpenCodeHostFactory = (
   config: OpenCodeResolvedConfig,
 ) => OpenCodeSdkHostLike | Promise<OpenCodeSdkHostLike>;
 
 /**
- * Options for constructing `OpenCodeHeadlessExecutor` backed by `@opencode/sdk`.
+ * Options for constructing `OpenCodeHeadlessExecutor` backed by `@opencode/client`.
  */
 export interface OpenCodeHeadlessExecutorOptions {
   threadId: string;
@@ -100,6 +139,8 @@ export interface OpenCodeHeadlessExecutorOptions {
   accessLevel?: AccessLevel;
   model?: string;
   effort?: string;
+  serverUrl?: string;
+  serverPassword?: string;
   hostFactory?: OpenCodeHostFactory;
 }
 
@@ -118,7 +159,12 @@ export class OpenCodeHeadlessError extends Error {
   }
 }
 
-const OPENCODE_SDK_PACKAGE = "@opencode/sdk";
+const OPENCODE_CLIENT_PACKAGE = "@opencode/client";
+const OPENCODE_USERNAME = "opencode";
+const OPENCODE_SERVER_HOSTNAME = "127.0.0.1";
+const OPENCODE_SERVER_READY_TIMEOUT_MS = 15_000;
+const OPENCODE_SERVER_POLL_INTERVAL_MS = 100;
+const OPENCODE_SERVER_STOP_GRACE_MS = 3_000;
 const REPLY_PREVIEW_MAX_LEN = 240;
 
 const READ_ONLY_PERMISSIONS: readonly OpenCodePermissionRule[] = [
@@ -268,8 +314,61 @@ function parseLaunchArgvFlags(argv: readonly string[]): ParsedLaunchFlags {
 }
 
 /**
+ * Builds the UTF-8 HTTP Basic Authorization header OpenCode 2 requires
+ * (`opencode:<password>`).
+ */
+export function buildOpenCodeBasicAuthHeader(password: string): string {
+  return `Basic ${Buffer.from(`${OPENCODE_USERNAME}:${password}`, "utf8").toString("base64")}`;
+}
+
+/**
+ * Builds the child process environment for `opencode serve`, setting
+ * `OPENCODE_PASSWORD` and dropping any inherited 1.x `OPENCODE_SERVER_PASSWORD`.
+ */
+export function buildOpenCodeServerEnv(
+  env: Record<string, string | undefined>,
+  password: string,
+): Record<string, string | undefined> {
+  const { OPENCODE_SERVER_PASSWORD: _inherited, ...rest } = env;
+  return { ...rest, OPENCODE_PASSWORD: password };
+}
+
+/**
+ * Adapts an `@opencode/client` `OpenCodeClient` instance into `OpenCodeSdkHostLike`.
+ */
+export function createOpenCodeClientHost(
+  client: OpenCodeClientLike,
+  close: () => Promise<void> = async () => {},
+): OpenCodeSdkHostLike {
+  return {
+    sessions: {
+      create: (input) =>
+        client.session.create({
+          ...(input?.id ? { id: input.id } : {}),
+          ...(input?.agent ? { agent: input.agent } : {}),
+          ...(input?.model ? { model: input.model } : {}),
+          ...(input?.location ? { location: input.location } : {}),
+          ...(input?.permissions ? { permissions: input.permissions } : {}),
+        }),
+      ...(client.session.get ? { get: (input) => client.session.get!(input) } : {}),
+      ...(client.session.switchModel
+        ? { switchModel: (input) => client.session.switchModel!(input) }
+        : {}),
+      prompt: (input) => client.session.prompt(input),
+      ...(client.session.interrupt
+        ? { interrupt: (input) => client.session.interrupt!(input) }
+        : {}),
+    },
+    events: {
+      subscribe: (options) => client.event.subscribe(options),
+    },
+    close,
+  };
+}
+
+/**
  * Translates an `OpenCodePlugin` `InteractiveLaunchSpec` and Spaces turn options
- * into normalized OpenCode SDK host & session configuration.
+ * into normalized OpenCode client & server configuration.
  */
 export function buildOpenCodeSdkConfig(opts: {
   launch: InteractiveLaunchSpec;
@@ -277,11 +376,20 @@ export function buildOpenCodeSdkConfig(opts: {
   accessLevel?: AccessLevel;
   model?: string;
   effort?: string;
+  serverUrl?: string;
+  serverPassword?: string;
 }): OpenCodeResolvedConfig {
   const parsed = parseLaunchArgvFlags(opts.launch.argv);
   const env = buildSdkEnv(opts.launch);
+  const binaryPath = opts.launch.argv[0]?.trim() || "opencode";
   const modelRef = parseOpenCodeModelRef(opts.model?.trim() || parsed.model, opts.effort);
   const sessionId = opts.sessionId?.trim() || parsed.sessionId;
+  const serverUrl = opts.serverUrl?.trim() || env.OPENCODE_SERVER_URL?.trim() || undefined;
+  const serverPassword =
+    opts.serverPassword ??
+    env.OPENCODE_PASSWORD ??
+    env.OPENCODE_SERVER_PASSWORD ??
+    undefined;
 
   let permissions: OpenCodePermissionRule[] | undefined;
   switch (opts.accessLevel) {
@@ -305,25 +413,165 @@ export function buildOpenCodeSdkConfig(opts: {
   }
 
   return {
+    binaryPath,
     cwd: opts.launch.cwd,
     ...(sessionId ? { sessionId } : {}),
     ...(parsed.agent ? { agent: parsed.agent } : {}),
     ...(modelRef ? { model: modelRef } : {}),
     ...(permissions ? { permissions } : {}),
+    ...(serverUrl ? { serverUrl } : {}),
+    ...(serverPassword !== undefined ? { serverPassword } : {}),
     env,
   };
 }
 
-async function loadOpenCodeSdk(): Promise<typeof import("@opencode/sdk")> {
-  // Keep the module specifier opaque to Bun's AOT CJS bytecode bundler:
-  // `@opencode/sdk` pulls in server/native/ESM dependencies that break CJS
-  // bytecode compilation if statically inlined.
-  return (await import(OPENCODE_SDK_PACKAGE)) as typeof import("@opencode/sdk");
+async function loadOpenCodeClient(): Promise<typeof import("@opencode/client")> {
+  // Keep the module specifier opaque to Bun's AOT CJS bytecode bundler so
+  // `@opencode/client` is resolved at runtime rather than statically inlined.
+  return (await import(OPENCODE_CLIENT_PACKAGE)) as typeof import("@opencode/client");
 }
 
-async function createDefaultOpenCodeHost(): Promise<OpenCodeSdkHostLike> {
-  const { OpenCode } = await loadOpenCodeSdk();
-  return (await OpenCode.create()) as unknown as OpenCodeSdkHostLike;
+function findAvailablePort(hostname: string): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.once("error", reject);
+    srv.listen(0, hostname, () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((closeErr) => {
+        if (closeErr) {
+          reject(closeErr);
+        } else if (port > 0) {
+          resolve(port);
+        } else {
+          reject(new Error("Failed to allocate an ephemeral loopback port for opencode serve"));
+        }
+      });
+    });
+  });
+}
+
+async function stopChildProcess(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore already exited child.
+      }
+      resolve();
+    }, OPENCODE_SERVER_STOP_GRACE_MS);
+    timer.unref?.();
+
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
+async function waitForServerInfo(
+  client: OpenCodeClient,
+  child?: ChildProcess,
+  timeoutMs = OPENCODE_SERVER_READY_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+
+  while (Date.now() < deadline) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      throw new OpenCodeHeadlessError(
+        "server_exited",
+        `OpenCode server exited before becoming ready (code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"})`,
+        false,
+      );
+    }
+    try {
+      const controller = new AbortController();
+      const probeTimer = setTimeout(() => controller.abort(), 1_500);
+      probeTimer.unref?.();
+      try {
+        await client.server.info({ signal: controller.signal });
+        return;
+      } finally {
+        clearTimeout(probeTimer);
+      }
+    } catch (err) {
+      lastError = err;
+      await new Promise((r) => setTimeout(r, OPENCODE_SERVER_POLL_INTERVAL_MS));
+    }
+  }
+
+  const detail = lastError instanceof Error ? lastError.message : String(lastError ?? "timeout");
+  throw new OpenCodeHeadlessError(
+    "server_timeout",
+    `Timed out waiting for OpenCode server to become ready: ${detail}`,
+    true,
+  );
+}
+
+async function createDefaultOpenCodeHost(
+  config: OpenCodeResolvedConfig,
+): Promise<OpenCodeSdkHostLike> {
+  const { OpenCode } = await loadOpenCodeClient();
+
+  if (config.serverUrl) {
+    const headers: Record<string, string> = {};
+    if (config.serverPassword !== undefined && config.serverPassword.length > 0) {
+      headers.Authorization = buildOpenCodeBasicAuthHeader(config.serverPassword);
+    }
+    const client = OpenCode.make({
+      baseUrl: config.serverUrl,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    });
+    await waitForServerInfo(client);
+    return createOpenCodeClientHost(client as unknown as OpenCodeClientLike);
+  }
+
+  const port = await findAvailablePort(OPENCODE_SERVER_HOSTNAME);
+  const password = randomBytes(32).toString("base64url");
+  const baseUrl = `http://${OPENCODE_SERVER_HOSTNAME}:${port}`;
+  const child = spawn(
+    config.binaryPath,
+    ["serve", `--hostname=${OPENCODE_SERVER_HOSTNAME}`, `--port=${port}`],
+    {
+      cwd: config.cwd,
+      env: buildOpenCodeServerEnv(config.env, password),
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  // Drain stdout/stderr so the server never blocks on a full pipe buffer.
+  child.stdout?.resume();
+  child.stderr?.resume();
+
+  const client = OpenCode.make({
+    baseUrl,
+    headers: {
+      Authorization: buildOpenCodeBasicAuthHeader(password),
+    },
+  });
+
+  try {
+    await waitForServerInfo(client, child);
+  } catch (err) {
+    await stopChildProcess(child);
+    throw err;
+  }
+
+  return createOpenCodeClientHost(client as unknown as OpenCodeClientLike, () =>
+    stopChildProcess(child),
+  );
 }
 
 function extractUsageSnapshot(rawTokens: unknown, rawCost: unknown): TurnUsage | undefined {
@@ -454,6 +702,8 @@ export class OpenCodeHeadlessExecutor implements HeadlessSession {
       accessLevel: options.accessLevel,
       model: options.model,
       effort: options.effort,
+      serverUrl: options.serverUrl,
+      serverPassword: options.serverPassword,
     });
     this.sessionId = this.config.sessionId;
     this.hostFactory = options.hostFactory ?? createDefaultOpenCodeHost;
