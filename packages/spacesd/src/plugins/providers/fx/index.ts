@@ -4,19 +4,21 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
-} from "../helpers/launch";
-import { SHARED_SKILLS_DOTFILES_REL } from "../helpers/overlay";
+} from "../../helpers/launch";
+import { SHARED_SKILLS_DOTFILES_REL } from "../../helpers/overlay";
 import type {
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { FxHeadlessExecutor } from "./executor";
 
 export const FX_SPEC: HarnessPluginSpec = {
   id: "fx",
@@ -65,6 +67,10 @@ const FX_LAUNCH_CONFIG: StandardLaunchConfig = {
 export interface FxPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  /**
+   * Optional override for constructing a headless session (primarily for unit tests).
+   */
+  headlessFactory?: (req: HeadlessStartRequest, launch: InteractiveLaunchSpec) => HeadlessSession;
 }
 
 export class FxPlugin implements HarnessPlugin {
@@ -83,7 +89,29 @@ export class FxPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, FX_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(FX_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch({
+      cwd: req.cwd,
+      profile: req.profile,
+      accessLevel: req.accessLevel,
+      sessionId: req.sessionId,
+      model: req.model,
+      effort: req.effort,
+      extraArgs: req.extraArgs,
+      env: req.env,
+    });
+    if (this.defaults.headlessFactory) {
+      return this.defaults.headlessFactory(req, launch);
+    }
+    return new FxHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
@@ -93,3 +121,14 @@ export class FxPlugin implements HarnessPlugin {
     return createEmptyDelta(sessionId, cursor);
   }
 }
+
+export {
+  FxHeadlessError,
+  FxHeadlessExecutor,
+  buildFxAgentOptions,
+  type FxAgentFactory,
+  type FxHeadlessExecutorOptions,
+  type FxSdkAgentLike,
+  type FxSdkSessionLike,
+  type FxSdkTurnLike,
+} from "./executor";

@@ -29,7 +29,8 @@
     "@opencode/sdk": "^2.5.0",
     "@qoder-ai/qoder-agent-sdk": "^1.0.61",
     "@qwen-code/sdk": "^0.1.48",
-    "@spaces/types": "workspace:*"
+    "@spaces/types": "workspace:*",
+    "libfx": "^0.0.19"
   },
   "devDependencies": {
     "@types/bun": "^1.2.0",
