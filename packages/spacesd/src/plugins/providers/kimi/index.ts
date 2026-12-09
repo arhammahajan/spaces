@@ -1,21 +1,20 @@
 import * as path from "node:path";
-import type { VendorSessionLookup } from "../../resurrect/capture";
+import type { VendorSessionLookup } from "../../../resurrect/capture";
 import {
   listJsonStoreConversations,
   parseJsonOrJsonlLog,
   resolveJsonStoreVendorSession,
   type JsonStoreScanSpec,
-} from "../helpers/json-store";
+} from "../../helpers/json-store";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
-} from "../helpers/launch";
-import { SHARED_SKILLS_DOTFILES_REL } from "../helpers/overlay";
-import { realHomeDir } from "../profiles";
+} from "../../helpers/launch";
+import { SHARED_SKILLS_DOTFILES_REL } from "../../helpers/overlay";
+import { realHomeDir } from "../../profiles";
 import type {
   ConversationListOptions,
   ConversationRecord,
@@ -23,11 +22,14 @@ import type {
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   ParsedLogMessage,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { KimiHeadlessExecutor } from "./executor";
 
 export const KIMI_SPEC: HarnessPluginSpec = {
   id: "kimi",
@@ -84,6 +86,10 @@ const KIMI_SCAN_SPEC: JsonStoreScanSpec = {
 export interface KimiPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  /**
+   * Optional override for constructing a headless session (primarily for unit tests).
+   */
+  headlessFactory?: (req: HeadlessStartRequest, launch: InteractiveLaunchSpec) => HeadlessSession;
 }
 
 export class KimiPlugin implements HarnessPlugin {
@@ -119,7 +125,30 @@ export class KimiPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, KIMI_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(KIMI_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch({
+      cwd: req.cwd,
+      profile: req.profile,
+      accessLevel: req.accessLevel,
+      sessionId: req.sessionId,
+      model: req.model,
+      effort: req.effort,
+      extraArgs: req.extraArgs,
+      env: req.env,
+    });
+    if (this.defaults.headlessFactory) {
+      return this.defaults.headlessFactory(req, launch);
+    }
+    return new KimiHeadlessExecutor({
+      agent: this.spec.id,
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
@@ -129,3 +158,14 @@ export class KimiPlugin implements HarnessPlugin {
     return createEmptyDelta(sessionId, cursor);
   }
 }
+
+export {
+  KimiHeadlessError,
+  KimiHeadlessExecutor,
+  buildKimiSessionOptions,
+  type KimiApprovalHandler,
+  type KimiHeadlessExecutorOptions,
+  type KimiSdkSessionLike,
+  type KimiSdkTurnLike,
+  type KimiSessionFactory,
+} from "./executor";

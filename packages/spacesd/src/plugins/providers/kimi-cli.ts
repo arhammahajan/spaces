@@ -11,7 +11,6 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
 } from "../helpers/launch";
 import { SHARED_SKILLS_DOTFILES_REL } from "../helpers/overlay";
@@ -23,11 +22,14 @@ import type {
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   ParsedLogMessage,
   StopAndFlushOptions,
 } from "../types";
+import { KimiHeadlessExecutor } from "./kimi/executor";
 
 export const KIMI_CLI_SPEC: HarnessPluginSpec = {
   id: "kimi-cli",
@@ -88,6 +90,7 @@ const KIMI_CLI_SCAN_SPEC: JsonStoreScanSpec = {
 export interface KimiCliPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  headlessFactory?: (req: HeadlessStartRequest, launch: InteractiveLaunchSpec) => HeadlessSession;
 }
 
 export class KimiCliPlugin implements HarnessPlugin {
@@ -123,7 +126,30 @@ export class KimiCliPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, KIMI_CLI_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(KIMI_CLI_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch({
+      cwd: req.cwd,
+      profile: req.profile,
+      accessLevel: req.accessLevel,
+      sessionId: req.sessionId,
+      model: req.model,
+      effort: req.effort,
+      extraArgs: req.extraArgs,
+      env: req.env,
+    });
+    if (this.defaults.headlessFactory) {
+      return this.defaults.headlessFactory(req, launch);
+    }
+    return new KimiHeadlessExecutor({
+      agent: this.spec.id,
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);

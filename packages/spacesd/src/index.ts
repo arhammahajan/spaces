@@ -90,6 +90,7 @@ export * from "./plugins/providers/droid/executor";
 export * from "./plugins/providers/gemini/executor";
 export * from "./plugins/providers/grok/executor";
 export * from "./plugins/providers/kilo/executor";
+export * from "./plugins/providers/kimi/executor";
 export * from "./plugins/providers/letta/executor";
 export * from "./plugins/providers/muse/executor";
 export * from "./plugins/providers/omp/executor";
