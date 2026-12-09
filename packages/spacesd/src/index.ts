@@ -85,6 +85,7 @@ export * from "./plugins/providers/amp/executor";
 export * from "./plugins/providers/claude/executor";
 export * from "./plugins/providers/codex/executor";
 export * from "./plugins/providers/copilot/executor";
+export * from "./plugins/providers/droid/executor";
 export * from "./plugins/providers/gemini/executor";
 export * from "./plugins/providers/grok/executor";
 export * from "./plugins/providers/letta/executor";
