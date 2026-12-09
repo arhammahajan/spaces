@@ -27,6 +27,7 @@ import { MusePlugin } from "./muse";
 import { OmpPlugin } from "./omp";
 import { OpenCodePlugin } from "./opencode";
 import { PiPlugin } from "./pi";
+import { PiDurablePlugin } from "./pi-durable";
 import { QoderCliPlugin } from "./qodercli";
 import { QwenPlugin } from "./qwen";
 import { RooPlugin } from "./roo";
@@ -71,6 +72,7 @@ export function createDefaultPluginRegistry(
   registry.register(new GrokPlugin(baseOpts));
   registry.register(new McodePlugin(baseOpts));
   registry.register(new PiPlugin(baseOpts));
+  registry.register(new PiDurablePlugin(baseOpts));
   registry.register(new QwenPlugin(baseOpts));
   registry.register(new VibePlugin(baseOpts));
   registry.register(new CrushPlugin(baseOpts));
@@ -123,6 +125,7 @@ export {
   MusePlugin,
   OmpPlugin,
   OpenCodePlugin,
+  PiDurablePlugin,
   PiPlugin,
   QoderCliPlugin,
   QwenPlugin,
