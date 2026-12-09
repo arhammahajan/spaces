@@ -1,13 +1,12 @@
-import {
-  query,
-  type CanUseTool,
-  type EffortLevel,
-  type ModelUsage,
-  type Options as ClaudeSdkOptions,
-  type PermissionMode,
-  type SDKMessage,
-  type SDKResultError,
-  type SDKResultSuccess,
+import type {
+  CanUseTool,
+  EffortLevel,
+  ModelUsage,
+  Options as ClaudeSdkOptions,
+  PermissionMode,
+  SDKMessage,
+  SDKResultError,
+  SDKResultSuccess,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { TurnUsage } from "@spaces/types";
 import type {
@@ -34,7 +33,7 @@ export interface ClaudeSdkQueryLike extends AsyncIterable<SDKMessage> {
 export type ClaudeQueryFactory = (params: {
   prompt: string;
   options?: ClaudeSdkOptions;
-}) => ClaudeSdkQueryLike;
+}) => ClaudeSdkQueryLike | Promise<ClaudeSdkQueryLike>;
 
 /**
  * Options for constructing `ClaudeHeadlessExecutor` backed by `@anthropic-ai/claude-agent-sdk`.
@@ -447,7 +446,12 @@ export class ClaudeHeadlessExecutor implements HeadlessSession {
     this.effort = options.effort;
     this.canUseTool = options.canUseTool;
     this.permissionPromptsHost = options.permissionPromptsHost;
-    this.queryFactory = options.queryFactory ?? ((params) => query(params));
+    this.queryFactory =
+      options.queryFactory ??
+      (async (params) => {
+        const { query } = await import("@anthropic-ai/claude-agent-sdk");
+        return query(params);
+      });
   }
 
   getSessionId(): string | undefined {
@@ -582,7 +586,7 @@ export class ClaudeHeadlessExecutor implements HeadlessSession {
     let resultMessage: SDKResultSuccess | SDKResultError | undefined;
 
     try {
-      const sdkQuery = this.queryFactory({ prompt, options: sdkOptions });
+      const sdkQuery = await this.queryFactory({ prompt, options: sdkOptions });
       this.activeQuery = sdkQuery;
 
       for await (const msg of sdkQuery) {

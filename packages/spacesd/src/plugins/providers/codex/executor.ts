@@ -1,14 +1,13 @@
-import {
-  Codex,
-  type ApprovalMode,
-  type CodexOptions,
-  type ModelReasoningEffort,
-  type RunStreamedResult,
-  type SandboxMode,
-  type ThreadEvent,
-  type ThreadOptions,
-  type TurnOptions,
-  type Usage,
+import type {
+  ApprovalMode,
+  CodexOptions,
+  ModelReasoningEffort,
+  RunStreamedResult,
+  SandboxMode,
+  ThreadEvent,
+  ThreadOptions,
+  TurnOptions,
+  Usage,
 } from "@openai/codex-sdk";
 import type { TurnUsage } from "@spaces/types";
 import type {
@@ -40,7 +39,9 @@ export interface CodexSdkClientLike {
 /**
  * Factory creating a Codex SDK client (defaults to `new Codex(options)` from `@openai/codex-sdk`).
  */
-export type CodexClientFactory = (options: CodexOptions) => CodexSdkClientLike;
+export type CodexClientFactory = (
+  options: CodexOptions,
+) => CodexSdkClientLike | Promise<CodexSdkClientLike>;
 
 /**
  * Options for constructing `CodexHeadlessExecutor` backed by `@openai/codex-sdk`.
@@ -244,7 +245,12 @@ export class CodexHeadlessExecutor implements HeadlessSession {
       model: options.model,
       effort: options.effort,
     });
-    this.clientFactory = options.clientFactory ?? ((sdkOpts) => new Codex(sdkOpts));
+    this.clientFactory =
+      options.clientFactory ??
+      (async (sdkOpts) => {
+        const { Codex } = await import("@openai/codex-sdk");
+        return new Codex(sdkOpts);
+      });
   }
 
   getSessionId(): string | undefined {
@@ -299,9 +305,9 @@ export class CodexHeadlessExecutor implements HeadlessSession {
     };
   }
 
-  private ensureThread(): CodexSdkThreadLike {
+  private async ensureThread(): Promise<CodexSdkThreadLike> {
     if (!this.sdkClient) {
-      this.sdkClient = this.clientFactory(buildCodexSdkOptions(this.launch));
+      this.sdkClient = await this.clientFactory(buildCodexSdkOptions(this.launch));
     }
     if (!this.sdkThread) {
       this.sdkThread = this.sessionId
@@ -332,7 +338,7 @@ export class CodexHeadlessExecutor implements HeadlessSession {
     prompt: string,
     onEvent?: (event: HeadlessTurnEvent) => void,
   ): Promise<HeadlessTurnResult> {
-    const thread = this.ensureThread();
+    const thread = await this.ensureThread();
     const abortController = new AbortController();
     this.activeAbort = abortController;
     this.activeCancelReason = undefined;

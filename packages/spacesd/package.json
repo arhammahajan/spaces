@@ -7,8 +7,8 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "start": "bun run src/index.ts",
-    "build": "bun build --compile --minify --bytecode src/index.ts --outfile ../../target/release/spacesd",
+    "start": "bun run src/main.ts",
+    "build": "bun build --compile --minify --bytecode --define process.env.NODE_ENV='\"production\"' src/main.ts --outfile ../../target/release/spacesd",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test"
   },

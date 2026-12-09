@@ -6,7 +6,7 @@
   ],
   "scripts": {
     "build": "cargo build --release --workspace && bun run build:spacesd",
-    "build:spacesd": "bun build --compile --minify --bytecode packages/spacesd/src/index.ts --outfile target/release/spacesd",
+    "build:spacesd": "bun build --compile --minify --bytecode --define process.env.NODE_ENV='\"production\"' packages/spacesd/src/main.ts --outfile target/release/spacesd",
     "types:generate": "./scripts/generate-types.sh",
     "types:check": "./scripts/generate-types.sh --check",
     "typecheck": "bun --filter '*' typecheck",
