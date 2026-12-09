@@ -8,21 +8,22 @@ import {
   safeLimitFetch,
   scanJsonlFileIncremental,
   sha256Fingerprint,
-} from "../../telemetry/helpers";
+} from "../../../telemetry/helpers";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   expandTilde,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import type {
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   LimitUnavailableReason,
@@ -31,7 +32,8 @@ import type {
   StopAndFlushOptions,
   UsageRecordInput,
   UsageScanOptions,
-} from "../types";
+} from "../../types";
+import { GrokHeadlessExecutor } from "./executor";
 
 export const GROK_SPEC: HarnessPluginSpec = {
   id: "grok",
@@ -93,14 +95,20 @@ const GROK_LAUNCH_CONFIG: StandardLaunchConfig = {
 export interface GrokPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  headlessFactory?: (
+    req: HeadlessStartRequest,
+    launch: InteractiveLaunchSpec,
+  ) => HeadlessSession;
 }
 
 export class GrokPlugin implements HarnessPlugin {
   readonly spec: HarnessPluginSpec = GROK_SPEC;
   private readonly defaults: GrokPluginOptions;
+  private readonly headlessFactory?: GrokPluginOptions["headlessFactory"];
 
   constructor(opts: GrokPluginOptions = {}) {
     this.defaults = opts;
+    this.headlessFactory = opts.headlessFactory;
   }
 
   resumeArgs(sessionId: string): string[] {
@@ -111,7 +119,20 @@ export class GrokPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, GROK_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(GROK_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch(req);
+    if (this.headlessFactory) {
+      return this.headlessFactory(req, launch);
+    }
+    return new GrokHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
