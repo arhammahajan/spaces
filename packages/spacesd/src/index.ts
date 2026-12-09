@@ -81,6 +81,7 @@ export * from "./plugins/overlay";
 export * from "./plugins/registry";
 export * from "./plugins/providers/claude";
 export * from "./plugins/providers/index";
+export * from "./plugins/providers/amp/executor";
 export * from "./plugins/providers/claude/executor";
 export * from "./plugins/providers/codex/executor";
 export * from "./plugins/providers/copilot/executor";

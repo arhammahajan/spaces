@@ -3,17 +3,19 @@ import {
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import type {
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   StopAndFlushOptions,
-} from "../types";
+} from "../../types";
+import { AmpHeadlessExecutor } from "./executor";
 
 export const AMP_SPEC: HarnessPluginSpec = {
   id: "amp",
@@ -32,14 +34,20 @@ export const AMP_SPEC: HarnessPluginSpec = {
 export interface AmpPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  headlessFactory?: (
+    req: HeadlessStartRequest,
+    launch: InteractiveLaunchSpec,
+  ) => HeadlessSession;
 }
 
 export class AmpPlugin implements HarnessPlugin {
   readonly spec: HarnessPluginSpec = AMP_SPEC;
   private readonly defaults: AmpPluginOptions;
+  private readonly headlessFactory?: AmpPluginOptions["headlessFactory"];
 
   constructor(opts: AmpPluginOptions = {}) {
     this.defaults = opts;
+    this.headlessFactory = opts.headlessFactory;
   }
 
   resumeArgs(sessionId: string): string[] {
@@ -50,7 +58,20 @@ export class AmpPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, {}, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(AMP_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch(req);
+    if (this.headlessFactory) {
+      return this.headlessFactory(req, launch);
+    }
+    return new AmpHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);
