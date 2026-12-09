@@ -71,6 +71,80 @@ async fn is_daemon_healthy(spaces_dir: &Path) -> Option<DaemonPingResult> {
         .filter(|r| r.ok)
 }
 
+/// Locates a compiled `spacesd` AOT executable via `$SPACESD_BIN` or next to
+/// the current `spaces` binary (checking both raw and canonicalized exe paths).
+pub fn resolve_spacesd_bin() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("SPACESD_BIN") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dirs = Vec::new();
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        if let Ok(canon) = fs::canonicalize(&exe)
+            && let Some(parent) = canon.parent()
+            && !dirs.iter().any(|d| d == parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
+        let bin_name = if cfg!(windows) {
+            "spacesd.exe"
+        } else {
+            "spacesd"
+        };
+        for dir in dirs {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+enum SpacesdLaunch {
+    Binary(PathBuf),
+    BunEntry { bun: PathBuf, entry: PathBuf },
+}
+
+impl SpacesdLaunch {
+    fn command(&self) -> Command {
+        match self {
+            Self::Binary(bin) => Command::new(bin),
+            Self::BunEntry { bun, entry } => {
+                let mut cmd = Command::new(bun);
+                cmd.arg("run").arg(entry);
+                cmd
+            }
+        }
+    }
+}
+
+fn resolve_spacesd_launch() -> Result<SpacesdLaunch> {
+    let explicit_entry = std::env::var("SPACESD_ENTRY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    if !explicit_entry && let Some(bin) = resolve_spacesd_bin() {
+        return Ok(SpacesdLaunch::Binary(bin));
+    }
+
+    let bun = resolve_bun_bin()
+        .context("could not find `bun` binary on PATH or ~/.bun/bin/bun (set BUN_BIN)")?;
+    let entry = resolve_spacesd_entry()
+        .context("could not locate packages/spacesd/src/index.ts (set SPACESD_ENTRY)")?;
+    Ok(SpacesdLaunch::BunEntry { bun, entry })
+}
+
 /// Locates `packages/spacesd/src/index.ts` relative to `$SPACESD_ENTRY`, the
 /// current executable's ancestor repo root, or the current working directory.
 pub fn resolve_spacesd_entry() -> Option<PathBuf> {
@@ -153,10 +227,7 @@ async fn start_daemon(
         return Ok(());
     }
 
-    let bun = resolve_bun_bin()
-        .context("could not find `bun` binary on PATH or ~/.bun/bin/bun (set BUN_BIN)")?;
-    let entry = resolve_spacesd_entry()
-        .context("could not locate packages/spacesd/src/index.ts (set SPACESD_ENTRY)")?;
+    let launch = resolve_spacesd_launch()?;
 
     fs::create_dir_all(spaces_dir)
         .with_context(|| format!("failed to create {}", spaces_dir.display()))?;
@@ -175,8 +246,8 @@ async fn start_daemon(
     };
 
     if foreground {
-        let mut cmd = Command::new(&bun);
-        cmd.arg("run").arg(&entry).env("SPACES_DIR", spaces_dir);
+        let mut cmd = launch.command();
+        cmd.env("SPACES_DIR", spaces_dir);
         sanitize_daemon_term(&mut cmd);
         if let Some(ref exe) = self_bin {
             cmd.env("SPACES_BIN", exe);
@@ -198,10 +269,8 @@ async fn start_daemon(
         .with_context(|| format!("failed to open {}", log_path.display()))?;
     let log_err = log_out.try_clone()?;
 
-    let mut cmd = Command::new(&bun);
-    cmd.arg("run")
-        .arg(&entry)
-        .env("SPACES_DIR", spaces_dir)
+    let mut cmd = launch.command();
+    cmd.env("SPACES_DIR", spaces_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
