@@ -1,14 +1,13 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
-import { scanJsonlFileIncremental } from "../../telemetry/helpers";
+import { scanJsonlFileIncremental } from "../../../telemetry/helpers";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import type {
   ConversationListOptions,
   ConversationRecord,
@@ -16,13 +15,16 @@ import type {
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   ParsedLogMessage,
   StopAndFlushOptions,
   UsageRecordInput,
   UsageScanOptions,
-} from "../types";
+} from "../../types";
+import { PiHeadlessExecutor } from "./executor";
 
 export const PI_SPEC: HarnessPluginSpec = {
   id: "pi",
@@ -64,6 +66,10 @@ const PI_LAUNCH_CONFIG: StandardLaunchConfig = {
 export interface PiPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  headlessFactory?: (
+    req: HeadlessStartRequest,
+    launch: InteractiveLaunchSpec,
+  ) => HeadlessSession;
 }
 
 interface PiUsageScanState {
@@ -286,9 +292,11 @@ function walkJsonlFiles(dir: string, out: string[], signal?: AbortSignal, depth 
 export class PiPlugin implements HarnessPlugin {
   readonly spec: HarnessPluginSpec = PI_SPEC;
   private readonly defaults: PiPluginOptions;
+  private readonly headlessFactory?: PiPluginOptions["headlessFactory"];
 
   constructor(opts: PiPluginOptions = {}) {
     this.defaults = opts;
+    this.headlessFactory = opts.headlessFactory;
   }
 
   resumeArgs(sessionId: string): string[] {
@@ -395,7 +403,20 @@ export class PiPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, PI_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(PI_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch(req);
+    if (this.headlessFactory) {
+      return this.headlessFactory(req, launch);
+    }
+    return new PiHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);

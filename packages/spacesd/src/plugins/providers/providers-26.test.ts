@@ -376,17 +376,24 @@ describe("26 provider plugins", () => {
     expect(new AmpPlugin().resumeArgs("any")).toEqual([]);
   });
 
-  test("all 26 providers throw HeadlessUnsupportedError and implement stopAndFlush/readDelta", async () => {
+  test("headless-unsupported providers throw HeadlessUnsupportedError and all 26 implement stopAndFlush/readDelta", async () => {
     for (const plugin of createAll26Plugins()) {
-      expect(() =>
-        plugin.startHeadless({ threadId: "t-1", cwd: "/repo" }),
-      ).toThrow(HeadlessUnsupportedError);
+      if (plugin.spec.id === "pi") {
+        const session = plugin.startHeadless({ threadId: "t-1", cwd: "/repo" });
+        expect(session.agent).toBe("pi");
+        expect(session.threadId).toBe("t-1");
+        await session.stopAndFlush();
+      } else {
+        expect(() =>
+          plugin.startHeadless({ threadId: "t-1", cwd: "/repo" }),
+        ).toThrow(HeadlessUnsupportedError);
 
-      try {
-        plugin.startHeadless({ threadId: "t-1", cwd: "/repo" });
-      } catch (err) {
-        expect(err).toBeInstanceOf(HeadlessUnsupportedError);
-        expect((err as HeadlessUnsupportedError).agent).toBe(plugin.spec.id);
+        try {
+          plugin.startHeadless({ threadId: "t-1", cwd: "/repo" });
+        } catch (err) {
+          expect(err).toBeInstanceOf(HeadlessUnsupportedError);
+          expect((err as HeadlessUnsupportedError).agent).toBe(plugin.spec.id);
+        }
       }
 
       const empty = await plugin.stopAndFlush({ cwd: "/repo" });
