@@ -5,6 +5,7 @@ import { AntigravityPlugin } from "./antigravity";
 import { AuggiePlugin } from "./auggie";
 import { ClaudePlugin } from "./claude";
 import { ClinePlugin } from "./cline";
+import { CodebuffPlugin } from "./codebuff";
 import { CodexPlugin } from "./codex";
 import { CodexSecurityPlugin } from "./codex-security";
 import { CopilotPlugin } from "./copilot";
@@ -70,6 +71,7 @@ export function createDefaultPluginRegistry(
 
   // Harness-managed & OSC providers
   registry.register(new ClinePlugin(baseOpts));
+  registry.register(new CodebuffPlugin(baseOpts));
   registry.register(new CopilotPlugin(baseOpts));
   registry.register(new FxPlugin(baseOpts));
   registry.register(new GrokPlugin(baseOpts));
@@ -108,6 +110,7 @@ export {
   AuggiePlugin,
   ClaudePlugin,
   ClinePlugin,
+  CodebuffPlugin,
   CodexPlugin,
   CodexSecurityPlugin,
   CopilotPlugin,
