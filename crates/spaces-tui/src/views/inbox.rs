@@ -2445,6 +2445,10 @@ mod tests {
         state.set_spaces(vec![space]);
 
         let items = state.inbox_items();
-        assert_eq!(items.len(), 2, "both DONE outcome and new IDLE session should appear");
+        assert_eq!(
+            items.len(),
+            2,
+            "both DONE outcome and new IDLE session should appear"
+        );
     }
 }

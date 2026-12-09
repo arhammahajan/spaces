@@ -284,6 +284,12 @@ pub struct LimitAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reset_credits: Option<ResetCredits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recommended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "\"most_room\" | \"ready\"")]
+    pub headroom_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

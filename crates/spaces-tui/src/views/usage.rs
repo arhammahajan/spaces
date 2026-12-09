@@ -3387,6 +3387,8 @@ mod tests {
                     next_expires_at_ms: None,
                     next_credit_id: None,
                 }),
+                recommended: None,
+                headroom_hint: None,
             }],
             notices: vec![LimitNotice {
                 provider: "codex".into(),

@@ -563,7 +563,10 @@ mod tests {
             .lines()
             .find_map(|line| line.trim().strip_prefix("TERM="))
             .unwrap_or("");
-        assert!(!term_val.is_empty() && term_val != "<unset>" && !term_val.eq_ignore_ascii_case("dumb"), "output={output:?}");
+        assert!(
+            !term_val.is_empty() && term_val != "<unset>" && !term_val.eq_ignore_ascii_case("dumb"),
+            "output={output:?}"
+        );
         assert_eq!(child.wait_exit().expect("wait_exit"), (Some(0), None));
     }
 }

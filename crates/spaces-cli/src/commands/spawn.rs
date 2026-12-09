@@ -159,9 +159,7 @@ fn collect_caller_terminal_env() -> BTreeMap<String, String> {
     collect_terminal_env_from(|key| std::env::var(key).ok())
 }
 
-fn collect_terminal_env_from(
-    lookup: impl Fn(&str) -> Option<String>,
-) -> BTreeMap<String, String> {
+fn collect_terminal_env_from(lookup: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     if let Some(term) = lookup("TERM") {
         let trimmed = term.trim();
