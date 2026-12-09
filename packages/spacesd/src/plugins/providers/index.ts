@@ -2,6 +2,7 @@ import { HarnessPluginRegistry } from "../registry";
 import { AiderPlugin } from "./aider";
 import { AmpPlugin } from "./amp";
 import { AntigravityPlugin } from "./antigravity";
+import { AuggiePlugin } from "./auggie";
 import { ClaudePlugin } from "./claude";
 import { ClinePlugin } from "./cline";
 import { CodexPlugin } from "./codex";
@@ -82,6 +83,7 @@ export function createDefaultPluginRegistry(
 
   // Manifest-backed runtime providers
   registry.register(new AmpPlugin(baseOpts));
+  registry.register(new AuggiePlugin(baseOpts));
   registry.register(new DevinPlugin(baseOpts));
   registry.register(new DroidPlugin(baseOpts));
   registry.register(new HermesPlugin(baseOpts));
@@ -103,6 +105,7 @@ export {
   AiderPlugin,
   AmpPlugin,
   AntigravityPlugin,
+  AuggiePlugin,
   ClaudePlugin,
   ClinePlugin,
   CodexPlugin,
