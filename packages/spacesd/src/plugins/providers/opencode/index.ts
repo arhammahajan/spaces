@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { TokenUsage, UsageLimitWindow } from "@spaces/types";
-import type { VendorSessionLookup } from "../../resurrect/capture";
+import type { VendorSessionLookup } from "../../../resurrect/capture";
 import {
   isSafeRegularFile,
   resolveProfileEnv,
@@ -11,25 +11,24 @@ import {
   safeLimitFetch,
   sanitizeAndRedact,
   sha256Fingerprint,
-} from "../../telemetry/helpers";
+} from "../../../telemetry/helpers";
 import {
   listJsonStoreConversations,
   parseJsonOrJsonlLog,
   type JsonStoreScanSpec,
-} from "../helpers/json-store";
+} from "../../helpers/json-store";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import {
   normalizeEpochMs,
   sqliteTableExists,
   withReadOnlySqlite,
-} from "../helpers/sqlite-store";
-import { loadProfileConfig, realHomeDir } from "../profiles";
+} from "../../helpers/sqlite-store";
+import { loadProfileConfig, realHomeDir } from "../../profiles";
 import type {
   ConversationListOptions,
   ConversationRecord,
@@ -49,7 +48,8 @@ import type {
   StopAndFlushOptions,
   UsageRecordInput,
   UsageScanOptions,
-} from "../types";
+} from "../../types";
+import { OpenCodeHeadlessExecutor } from "./executor";
 
 const MAX_DERIVED_TITLE_LEN = 120;
 const TELEMETRY_MAX_HISTORY = 64;
@@ -81,6 +81,10 @@ const BOILERPLATE_USER_PREFIXES = [
 export interface OpenCodePluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  headlessFactory?: (
+    req: HeadlessStartRequest,
+    launch: InteractiveLaunchSpec,
+  ) => HeadlessSession;
 }
 
 interface SqliteSessionSummary {
@@ -667,8 +671,20 @@ export class OpenCodePlugin implements HarnessPlugin {
     );
   }
 
-  startHeadless: (req: HeadlessStartRequest) => HeadlessSession =
-    unsupportedHeadless("opencode");
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch(req);
+    if (this.opts.headlessFactory) {
+      return this.opts.headlessFactory(req, launch);
+    }
+    return new OpenCodeHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   readDelta(
     sessionId: string,

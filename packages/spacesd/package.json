@@ -16,6 +16,7 @@
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",
     "@earendil-works/pi-coding-agent": "^1.8.0",
     "@openai/codex-sdk": "^0.172.0",
+    "@opencode/sdk": "^2.5.0",
     "@spaces/types": "workspace:*"
   },
   "devDependencies": {
