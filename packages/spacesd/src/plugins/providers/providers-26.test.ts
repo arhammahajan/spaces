@@ -378,7 +378,7 @@ describe("26 provider plugins", () => {
 
   test("headless-unsupported providers throw HeadlessUnsupportedError and all 26 implement stopAndFlush/readDelta", async () => {
     for (const plugin of createAll26Plugins()) {
-      if (plugin.spec.id === "pi" || plugin.spec.id === "grok") {
+      if (plugin.spec.id === "pi" || plugin.spec.id === "grok" || plugin.spec.id === "copilot") {
         const session = plugin.startHeadless({ threadId: "t-1", cwd: "/repo" });
         expect(session.agent).toBe(plugin.spec.id);
         expect(session.threadId).toBe("t-1");

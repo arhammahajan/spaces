@@ -1,25 +1,27 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
-import { scanJsonlFileIncremental } from "../../telemetry/helpers";
+import { scanJsonlFileIncremental } from "../../../telemetry/helpers";
 import {
   buildStandardInteractiveLaunch,
   buildStandardResumeArgs,
   createEmptyDelta,
   runStandardStopAndFlush,
-  unsupportedHeadless,
   type StandardLaunchConfig,
-} from "../helpers/launch";
+} from "../../helpers/launch";
 import type {
   DeltaCursor,
   DeltaReadResult,
   HarnessPlugin,
   HarnessPluginSpec,
+  HeadlessSession,
+  HeadlessStartRequest,
   InteractiveLaunchRequest,
   InteractiveLaunchSpec,
   StopAndFlushOptions,
   UsageRecordInput,
   UsageScanOptions,
-} from "../types";
+} from "../../types";
+import { CopilotHeadlessExecutor } from "./executor";
 
 export const COPILOT_SPEC: HarnessPluginSpec = {
   id: "copilot",
@@ -81,6 +83,10 @@ const COPILOT_LAUNCH_CONFIG: StandardLaunchConfig = {
 export interface CopilotPluginOptions {
   homeDir?: string;
   spacesDir?: string;
+  headlessFactory?: (
+    req: HeadlessStartRequest,
+    launch: InteractiveLaunchSpec,
+  ) => HeadlessSession;
 }
 
 interface CopilotUsageScanState {
@@ -125,9 +131,11 @@ function isRecord(val: unknown): val is Record<string, unknown> {
 export class CopilotPlugin implements HarnessPlugin {
   readonly spec: HarnessPluginSpec = COPILOT_SPEC;
   private readonly defaults: CopilotPluginOptions;
+  private readonly headlessFactory?: CopilotPluginOptions["headlessFactory"];
 
   constructor(opts: CopilotPluginOptions = {}) {
     this.defaults = opts;
+    this.headlessFactory = opts.headlessFactory;
   }
 
   resumeArgs(sessionId: string): string[] {
@@ -138,7 +146,20 @@ export class CopilotPlugin implements HarnessPlugin {
     return buildStandardInteractiveLaunch(this.spec, req, COPILOT_LAUNCH_CONFIG, this.defaults);
   }
 
-  startHeadless = unsupportedHeadless(COPILOT_SPEC.id);
+  startHeadless(req: HeadlessStartRequest): HeadlessSession {
+    const launch = this.buildInteractiveLaunch(req);
+    if (this.headlessFactory) {
+      return this.headlessFactory(req, launch);
+    }
+    return new CopilotHeadlessExecutor({
+      threadId: req.threadId,
+      launch,
+      sessionId: req.sessionId,
+      accessLevel: req.accessLevel,
+      model: req.model,
+      effort: req.effort,
+    });
+  }
 
   stopAndFlush(opts: StopAndFlushOptions): Promise<DeltaReadResult | null> {
     return runStandardStopAndFlush(this, opts);

@@ -83,6 +83,7 @@ export * from "./plugins/providers/claude";
 export * from "./plugins/providers/index";
 export * from "./plugins/providers/claude/executor";
 export * from "./plugins/providers/codex/executor";
+export * from "./plugins/providers/copilot/executor";
 export * from "./plugins/providers/gemini/executor";
 export * from "./plugins/providers/grok/executor";
 export * from "./plugins/providers/muse/executor";
