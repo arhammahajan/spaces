@@ -18,12 +18,14 @@ import * as path from "node:path";
 import {
   CodexHeadlessError,
   CodexHeadlessExecutor,
-  buildCodexSdkOptions,
+  buildCodexAppServerLaunchConfig,
   buildCodexThreadOptions,
-  type CodexClientFactory,
-  type CodexSdkThreadLike,
+  type CodexAppServerClientFactory,
+  type CodexAppServerClientLike,
+  type CodexAppServerLaunchConfig,
+  type CodexJsonRpcNotification,
+  type CodexJsonRpcServerRequest,
 } from "./executor";
-import type { CodexOptions, ThreadEvent, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 import * as profilesModule from "../../profiles";
 import { HarnessPluginRegistry } from "../../registry";
 import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../../types";
@@ -900,20 +902,107 @@ describe("CodexPlugin rollout JSONL store (listConversations, resolveVendorSessi
   });
 });
 
-describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
-  test("buildCodexSdkOptions and buildCodexThreadOptions translate launch spec & access levels", () => {
-    const sdkOpts = buildCodexSdkOptions(
+describe("CodexHeadlessExecutor (codex app-server JSON-RPC)", () => {
+  interface MockRpcCall {
+    method: string;
+    params?: unknown;
+  }
+
+  function createMockAppServerClient(
+    onRequest: (
+      method: string,
+      params: unknown,
+      helpers: {
+        emitNotification: (notification: CodexJsonRpcNotification) => void;
+        emitServerRequest: (request: CodexJsonRpcServerRequest) => void;
+        emitClose: (error: Error) => void;
+      },
+    ) => Promise<unknown> | unknown,
+  ) {
+    const requests: MockRpcCall[] = [];
+    const notifications: MockRpcCall[] = [];
+    const responses: Array<{ id: number | string; result: unknown }> = [];
+    const errorResponses: Array<{ id: number | string; code: number; message: string }> = [];
+    let closed = false;
+
+    const notificationListeners = new Set<(notification: CodexJsonRpcNotification) => void>();
+    const serverRequestListeners = new Set<(request: CodexJsonRpcServerRequest) => void>();
+    const closeListeners = new Set<(error: Error) => void>();
+
+    const helpers = {
+      emitNotification(notification: CodexJsonRpcNotification) {
+        for (const listener of notificationListeners) listener(notification);
+      },
+      emitServerRequest(request: CodexJsonRpcServerRequest) {
+        for (const listener of serverRequestListeners) listener(request);
+      },
+      emitClose(error: Error) {
+        for (const listener of closeListeners) listener(error);
+      },
+    };
+
+    const client: CodexAppServerClientLike = {
+      async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+        requests.push({ method, params });
+        return (await onRequest(method, params, helpers)) as T;
+      },
+      notify(method: string, params?: unknown) {
+        notifications.push({ method, params });
+      },
+      respond(id: number | string, result: unknown) {
+        responses.push({ id, result });
+      },
+      respondError(id: number | string, code: number, message: string) {
+        errorResponses.push({ id, code, message });
+      },
+      onNotification(listener) {
+        notificationListeners.add(listener);
+        return () => notificationListeners.delete(listener);
+      },
+      onServerRequest(listener) {
+        serverRequestListeners.add(listener);
+        return () => serverRequestListeners.delete(listener);
+      },
+      onClose(listener) {
+        closeListeners.add(listener);
+        return () => closeListeners.delete(listener);
+      },
+      async close() {
+        closed = true;
+      },
+    };
+
+    return {
+      client,
+      requests,
+      notifications,
+      responses,
+      errorResponses,
+      isClosed: () => closed,
+      ...helpers,
+    };
+  }
+
+  test("buildCodexAppServerLaunchConfig and buildCodexThreadOptions translate launch spec & access levels", () => {
+    const config = buildCodexAppServerLaunchConfig(
       baseLaunch({
-        argv: ["/usr/local/bin/codex", "-c", 'model="gpt-6-luna"', "-c", "service_tier=\"default\""],
-        env: { CODEX_HOME: "/tmp/codex-shadow", MODEL_ROUTER_API_KEY: "tok-1" },
+        argv: ["/usr/local/bin/codex", "-c", 'model="gpt-6-luna"', "-c", 'service_tier="default"'],
+        env: { CODEX_HOME: "~/codex-shadow", MODEL_ROUTER_API_KEY: "tok-1" },
         unsetEnv: ["OPENAI_API_KEY"],
       }),
     );
-    expect(sdkOpts.codexPathOverride).toBe("/usr/local/bin/codex");
-    expect(sdkOpts.configOverrides).toEqual(['model="gpt-6-luna"', 'service_tier="default"']);
-    expect(sdkOpts.env?.CODEX_HOME).toBe("/tmp/codex-shadow");
-    expect(sdkOpts.env?.MODEL_ROUTER_API_KEY).toBe("tok-1");
-    expect(sdkOpts.env?.OPENAI_API_KEY).toBeUndefined();
+    expect(config.binaryPath).toBe("/usr/local/bin/codex");
+    expect(config.configOverrides).toEqual(['model="gpt-6-luna"', 'service_tier="default"']);
+    expect(config.args).toEqual([
+      "-c",
+      'model="gpt-6-luna"',
+      "-c",
+      'service_tier="default"',
+      "app-server",
+    ]);
+    expect(config.env.CODEX_HOME).toBe(path.join(os.homedir(), "codex-shadow"));
+    expect(config.env.MODEL_ROUTER_API_KEY).toBe("tok-1");
+    expect(config.env.OPENAI_API_KEY).toBeUndefined();
 
     expect(
       buildCodexThreadOptions({
@@ -923,12 +1012,12 @@ describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
         effort: "high",
       }),
     ).toEqual({
-      workingDirectory: "/repo/app",
-      skipGitRepoCheck: true,
+      cwd: "/repo/app",
       model: "gpt-5-codex",
-      sandboxMode: "read-only",
+      effort: "high",
+      sandbox: "read-only",
+      sandboxPolicy: { type: "readOnly" },
       approvalPolicy: "on-request",
-      modelReasoningEffort: "high",
     });
 
     expect(
@@ -937,98 +1026,149 @@ describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
         accessLevel: "full",
       }),
     ).toEqual({
-      workingDirectory: "/repo/app",
-      skipGitRepoCheck: true,
-      sandboxMode: "danger-full-access",
+      cwd: "/repo/app",
+      sandbox: "danger-full-access",
+      sandboxPolicy: { type: "dangerFullAccess" },
       approvalPolicy: "never",
     });
   });
 
-  test("streams thread.started, agent_message, command_execution, and turn.completed via SDK and serializes turns", async () => {
-    let seenCodexOpts: CodexOptions | undefined;
-    let seenThreadOpts: ThreadOptions | undefined;
+  test("performs initialize/thread/start/turn/start JSON-RPC handshake, streams events, and serializes turns", async () => {
+    let seenLaunchConfig: CodexAppServerLaunchConfig | undefined;
     const promptsSeen: string[] = [];
-    let currentThreadId: string | null = null;
+    let turnCounter = 0;
 
-    const fakeThread: CodexSdkThreadLike = {
-      get id() {
-        return currentThreadId;
-      },
-      async runStreamed(input: string, _turnOptions?: TurnOptions) {
-        promptsSeen.push(input);
-        const turnIdx = promptsSeen.length;
-        async function* gen(): AsyncGenerator<ThreadEvent> {
-          if (turnIdx === 1) {
-            currentThreadId = "thread-sdk-123";
-            yield { type: "thread.started", thread_id: "thread-sdk-123" };
-            yield {
-              type: "item.started",
-              item: {
-                id: "cmd_1",
-                type: "command_execution",
-                command: "bun test",
-                aggregated_output: "",
-                status: "in_progress",
+    const mock = createMockAppServerClient((method, params, { emitNotification }) => {
+      if (method === "initialize") {
+        return { userAgent: "codex-app-server/test" };
+      }
+      if (method === "thread/start") {
+        return { thread: { id: "thread-rpc-123" } };
+      }
+      if (method === "turn/start") {
+        turnCounter += 1;
+        const idx = turnCounter;
+        const p = params as { threadId: string; input: Array<{ type: string; text: string }> };
+        promptsSeen.push(p.input[0]?.text ?? "");
+        const turnId = `turn-${idx}`;
+
+        queueMicrotask(() => {
+          emitNotification({
+            method: "turn/started",
+            params: { threadId: p.threadId, turn: { id: turnId } },
+          });
+          if (idx === 1) {
+            emitNotification({
+              method: "item/started",
+              params: {
+                threadId: p.threadId,
+                item: {
+                  id: "cmd_1",
+                  type: "commandExecution",
+                  command: "bun test",
+                  status: "inProgress",
+                },
               },
-            };
-            yield {
-              type: "item.completed",
-              item: {
-                id: "cmd_1",
-                type: "command_execution",
-                command: "bun test",
-                aggregated_output: "all passed",
-                exit_code: 0,
-                status: "completed",
+            });
+            emitNotification({
+              method: "item/completed",
+              params: {
+                threadId: p.threadId,
+                item: {
+                  id: "cmd_1",
+                  type: "commandExecution",
+                  command: "bun test",
+                  aggregatedOutput: "all passed",
+                  exitCode: 0,
+                  status: "completed",
+                },
               },
-            };
-            yield {
-              type: "item.completed",
-              item: { id: "item_1", type: "agent_message", text: "First SDK reply." },
-            };
-            yield {
-              type: "turn.completed",
-              usage: {
-                input_tokens: 100,
-                cached_input_tokens: 25,
-                cache_write_input_tokens: 0,
-                output_tokens: 30,
-                reasoning_output_tokens: 0,
+            });
+            emitNotification({
+              method: "item/agentMessage/delta",
+              params: {
+                threadId: p.threadId,
+                itemId: "msg_1",
+                delta: "First ",
               },
-            };
+            });
+            emitNotification({
+              method: "item/agentMessage/delta",
+              params: {
+                threadId: p.threadId,
+                itemId: "msg_1",
+                delta: "RPC reply.",
+              },
+            });
+            emitNotification({
+              method: "item/completed",
+              params: {
+                threadId: p.threadId,
+                item: {
+                  id: "msg_1",
+                  type: "agentMessage",
+                  text: "First RPC reply.",
+                },
+              },
+            });
+            emitNotification({
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: p.threadId,
+                tokenUsage: {
+                  last: {
+                    inputTokens: 100,
+                    cachedInputTokens: 25,
+                    outputTokens: 30,
+                    reasoningOutputTokens: 0,
+                  },
+                },
+              },
+            });
           } else {
-            yield {
-              type: "item.completed",
-              item: { id: "item_2", type: "agent_message", text: "Second SDK reply." },
-            };
-            yield {
-              type: "turn.completed",
-              usage: {
-                input_tokens: 50,
-                cached_input_tokens: 15,
-                cache_write_input_tokens: 0,
-                output_tokens: 20,
-                reasoning_output_tokens: 0,
+            emitNotification({
+              method: "item/completed",
+              params: {
+                threadId: p.threadId,
+                item: {
+                  id: "msg_2",
+                  type: "agentMessage",
+                  text: "Second RPC reply.",
+                },
               },
-            };
+            });
+            emitNotification({
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: p.threadId,
+                tokenUsage: {
+                  last: {
+                    inputTokens: 50,
+                    cachedInputTokens: 15,
+                    outputTokens: 20,
+                    reasoningOutputTokens: 0,
+                  },
+                },
+              },
+            });
           }
-        }
-        return { events: gen() };
-      },
-    };
+          emitNotification({
+            method: "turn/completed",
+            params: {
+              threadId: p.threadId,
+              turn: { id: turnId, status: "completed" },
+            },
+          });
+        });
 
-    const clientFactory: CodexClientFactory = (opts) => {
-      seenCodexOpts = opts;
-      return {
-        startThread(tOpts) {
-          seenThreadOpts = tOpts;
-          return fakeThread;
-        },
-        resumeThread(_id, tOpts) {
-          seenThreadOpts = tOpts;
-          return fakeThread;
-        },
-      };
+        return { turn: { id: turnId } };
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    });
+
+    const clientFactory: CodexAppServerClientFactory = (config) => {
+      seenLaunchConfig = config;
+      return mock.client;
     };
 
     const exec = new CodexHeadlessExecutor({
@@ -1046,11 +1186,22 @@ describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
       exec.sendTurn("Prompt two", (ev) => events2.push(ev)),
     ]);
 
-    expect(seenCodexOpts?.codexPathOverride).toBe("/bin/codex");
-    expect(seenThreadOpts?.sandboxMode).toBe("workspace-write");
+    expect(seenLaunchConfig?.binaryPath).toBe("/bin/codex");
+    expect(seenLaunchConfig?.args).toEqual(["app-server"]);
+    expect(mock.requests.map((r) => r.method)).toEqual([
+      "initialize",
+      "thread/start",
+      "turn/start",
+      "turn/start",
+    ]);
+    expect(mock.notifications).toEqual([{ method: "initialized", params: undefined }]);
+    expect(mock.requests[1]?.params).toMatchObject({
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+    });
     expect(promptsSeen).toEqual(["Prompt one", "Prompt two"]);
-    expect(exec.getSessionId()).toBe("thread-sdk-123");
-    expect(res1.replyPreview).toBe("First SDK reply.");
+    expect(exec.getSessionId()).toBe("thread-rpc-123");
+    expect(res1.replyPreview).toBe("First RPC reply.");
     expect(res1.usage).toEqual({
       input_tokens: 100,
       output_tokens: 30,
@@ -1065,13 +1216,15 @@ describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
       "tool_use",
       "tool_result",
       "text_delta",
+      "text_delta",
       "completed",
     ]);
-    expect(res2.replyPreview).toBe("Second SDK reply.");
+    expect(res2.replyPreview).toBe("Second RPC reply.");
 
     const flushed = await exec.stopAndFlush();
+    expect(mock.isClosed()).toBe(true);
     expect(flushed).toEqual({
-      sessionId: "thread-sdk-123",
+      sessionId: "thread-rpc-123",
       usage: {
         input_tokens: 150,
         output_tokens: 50,
@@ -1089,106 +1242,138 @@ describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
     });
   });
 
-  test("uses resumeThread when sessionId is provided and maps turn.failed / error events", async () => {
-    let resumedId: string | undefined;
-    let call = 0;
+  test("uses thread/resume when sessionId is provided, handles approval requests, and maps failed turns", async () => {
+    let resumedThreadId: string | undefined;
+    let turnIdx = 0;
 
-    const clientFactory: CodexClientFactory = () => ({
-      startThread() {
-        throw new Error("should have called resumeThread");
-      },
-      resumeThread(id) {
-        resumedId = id;
-        return {
-          id,
-          async runStreamed() {
-            call += 1;
-            const idx = call;
-            async function* gen(): AsyncGenerator<ThreadEvent> {
-              if (idx === 1) {
-                yield {
-                  type: "turn.failed",
-                  error: { message: "Rate limit exceeded (429)" },
-                };
-              } else {
-                yield {
-                  type: "error",
-                  message: "Authentication failed",
-                };
-              }
+    const mock = createMockAppServerClient(
+      (method, params, { emitNotification, emitServerRequest }) => {
+        if (method === "initialize") return {};
+        if (method === "thread/start") {
+          throw new Error("should have called thread/resume");
+        }
+        if (method === "thread/resume") {
+          resumedThreadId = (params as { threadId: string }).threadId;
+          return { thread: { id: resumedThreadId } };
+        }
+        if (method === "turn/start") {
+          turnIdx += 1;
+          const idx = turnIdx;
+          const threadId = (params as { threadId: string }).threadId;
+          const turnId = `turn-fail-${idx}`;
+          queueMicrotask(() => {
+            if (idx === 1) {
+              emitServerRequest({
+                id: 99,
+                method: "item/commandExecution/requestApproval",
+                params: { threadId, itemId: "cmd_approval", command: "rm -rf /tmp/foo" },
+              });
+              emitNotification({
+                method: "turn/completed",
+                params: {
+                  threadId,
+                  turn: {
+                    id: turnId,
+                    status: "failed",
+                    error: {
+                      message: "Rate limit exceeded (429)",
+                      codexErrorInfo: "usageLimitExceeded",
+                    },
+                  },
+                },
+              });
+            } else {
+              emitNotification({
+                method: "turn/completed",
+                params: {
+                  threadId,
+                  turn: {
+                    id: turnId,
+                    status: "failed",
+                    error: { message: "Authentication failed" },
+                  },
+                },
+              });
             }
-            return { events: gen() };
-          },
-        };
+          });
+          return { turn: { id: turnId } };
+        }
+        throw new Error(`Unexpected RPC method: ${method}`);
       },
-    });
+    );
 
     const exec = new CodexHeadlessExecutor({
       threadId: "t-fail",
       launch: baseLaunch(),
       sessionId: "existing-codex-thread",
-      clientFactory,
+      clientFactory: () => mock.client,
     });
 
     const events: HeadlessTurnEvent[] = [];
     await expect(exec.sendTurn("Fail 1", (e) => events.push(e))).rejects.toThrow(
       CodexHeadlessError,
     );
-    expect(resumedId).toBe("existing-codex-thread");
+    expect(resumedThreadId).toBe("existing-codex-thread");
+    expect(mock.responses).toEqual([{ id: 99, result: { decision: "decline" } }]);
     expect(events).toEqual([
       {
+        type: "session_init",
+        sessionId: "existing-codex-thread",
+      },
+      {
+        type: "permission_request",
+        id: "99",
+        tool: "command_execution",
+        description: "rm -rf /tmp/foo",
+      },
+      {
         type: "failed",
-        code: "turn_failed",
+        code: "usageLimitExceeded",
         message: "Rate limit exceeded (429)",
         retryable: true,
       },
     ]);
 
     await expect(exec.sendTurn("Fail 2")).rejects.toMatchObject({
-      code: "codex_error",
+      code: "turn_failed",
       message: "Authentication failed",
       retryable: false,
     });
   });
 
-  test("cancel aborts in-flight SDK turn via AbortSignal and rejects queued turns", async () => {
-    let seenSignal: AbortSignal | undefined;
+  test("cancel sends turn/interrupt for active turn and rejects both active and queued turns", async () => {
+    const interruptCalls: Array<{ threadId: string; turnId: string }> = [];
 
-    const clientFactory: CodexClientFactory = () => ({
-      startThread() {
-        return {
-          id: "thread-cancel",
-          async runStreamed(_input, turnOptions) {
-            seenSignal = turnOptions?.signal;
-            async function* gen(): AsyncGenerator<ThreadEvent> {
-              await new Promise<void>((resolve) => {
-                if (turnOptions?.signal?.aborted) {
-                  resolve();
-                  return;
-                }
-                turnOptions?.signal?.addEventListener("abort", () => resolve(), { once: true });
-              });
-              yield { type: "turn.started" };
-            }
-            return { events: gen() };
-          },
-        };
-      },
-      resumeThread() {
-        throw new Error("unexpected resume");
-      },
+    const mock = createMockAppServerClient((method, params, { emitNotification }) => {
+      if (method === "initialize") return {};
+      if (method === "thread/start") return { thread: { id: "thread-cancel" } };
+      if (method === "turn/start") {
+        queueMicrotask(() => {
+          emitNotification({
+            method: "turn/started",
+            params: { threadId: "thread-cancel", turn: { id: "turn-active-1" } },
+          });
+        });
+        return { turn: { id: "turn-active-1" } };
+      }
+      if (method === "turn/interrupt") {
+        const p = params as { threadId: string; turnId: string };
+        interruptCalls.push(p);
+        return {};
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
     });
 
     const exec = new CodexHeadlessExecutor({
       threadId: "t-cancel",
       launch: baseLaunch(),
-      clientFactory,
+      clientFactory: () => mock.client,
     });
 
     const p1 = exec.sendTurn("Long running turn").catch((e: unknown) => e);
     const p2 = exec.sendTurn("Queued turn").catch((e: unknown) => e);
 
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 15));
     expect(exec.isRunning()).toBe(true);
 
     await exec.cancel("user requested");
@@ -1202,7 +1387,7 @@ describe("CodexHeadlessExecutor (@openai/codex-sdk)", () => {
       code: "cancelled",
       message: "Turn cancelled: user requested",
     });
-    expect(seenSignal?.aborted).toBe(true);
+    expect(interruptCalls).toEqual([{ threadId: "thread-cancel", turnId: "turn-active-1" }]);
     expect(exec.isRunning()).toBe(false);
   });
 });
