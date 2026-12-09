@@ -382,7 +382,8 @@ describe("26 provider plugins", () => {
         plugin.spec.id === "pi" ||
         plugin.spec.id === "grok" ||
         plugin.spec.id === "copilot" ||
-        plugin.spec.id === "amp"
+        plugin.spec.id === "amp" ||
+        plugin.spec.id === "letta"
       ) {
         const session = plugin.startHeadless({ threadId: "t-1", cwd: "/repo" });
         expect(session.agent).toBe(plugin.spec.id);
