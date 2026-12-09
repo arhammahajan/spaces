@@ -389,7 +389,8 @@ describe("26 provider plugins", () => {
         plugin.spec.id === "cline" ||
         plugin.spec.id === "omp" ||
         plugin.spec.id === "kimi" ||
-        plugin.spec.id === "kimi-cli"
+        plugin.spec.id === "kimi-cli" ||
+        plugin.spec.id === "qodercli"
       ) {
         const session = plugin.startHeadless({ threadId: "t-1", cwd: "/repo" });
         expect(session.agent).toBe(plugin.spec.id);
