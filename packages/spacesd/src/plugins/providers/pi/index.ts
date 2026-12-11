@@ -61,6 +61,11 @@ export const PI_SPEC: HarnessPluginSpec = {
 
 const PI_LAUNCH_CONFIG: StandardLaunchConfig = {
   shadowVar: "PI_CODING_AGENT_DIR",
+  // Spaces hosts pi inside its own PTY and nothing answers pi-tui's OSC 7501
+  // feature-detection query, so pi would stay silent about its program
+  // status. Force reporting on; the Spaces PTY host scans PTY output for
+  // OSC 7501 directly (working/done/blocked drive pane attention state).
+  env: { PI_PROGRAM_STATUS: "1" },
 };
 
 export interface PiPluginOptions {

@@ -48,6 +48,11 @@ export interface StandardLaunchConfig {
   routerArgs?: (router: RouterConfig, req: InteractiveLaunchRequest) => string[];
   /** Env vars to unset when `--no-router` is set. */
   noRouterUnsets?: string[];
+  /**
+   * Plugin-default env vars for every interactive launch. Applied before
+   * `profile.env`, so a profile (or anything set later) may override them.
+   */
+  env?: Record<string, string>;
   /** Optional post-hook to transform the built spec. */
   customize?: (spec: InteractiveLaunchSpec, req: InteractiveLaunchRequest, routerEnabled: boolean) => InteractiveLaunchSpec;
 }
@@ -170,6 +175,12 @@ export function buildStandardInteractiveLaunch(
     argv.push(...req.extraArgs);
   } else if (!req.sessionId && cfg.defaultArgs?.length) {
     argv.push(...cfg.defaultArgs);
+  }
+
+  if (cfg.env) {
+    for (const [k, v] of Object.entries(cfg.env)) {
+      env[k] = v;
+    }
   }
 
   if (profile?.env) {
