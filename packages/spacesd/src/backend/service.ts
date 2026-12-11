@@ -360,6 +360,12 @@ export class BackendService {
   private cachedTitles = new Map<string, string>();
   private cachedTitleQueries = new Map<string, ConversationTitleQuery>();
   private cachedTitleSignatures = new Map<string, string>();
+  /**
+   * Titles applied from the CWD-only session-store fallback, per pane. OSC
+   * assigned titles may supersede these preliminary fallbacks (but never
+   * exact-session store titles or hook titles).
+   */
+  private cwdFallbackTitles = new Map<string, string>();
   private recordedLiveProfiles = new Map<string, string>();
   private gitRefreshInFlight = false;
 
@@ -450,9 +456,11 @@ export class BackendService {
     if (paneId) {
       this.cachedTitles.delete(paneId);
       this.cachedTitleQueries.delete(paneId);
+      this.cwdFallbackTitles.delete(paneId);
     } else {
       this.cachedTitles.clear();
       this.cachedTitleQueries.clear();
+      this.cwdFallbackTitles.clear();
     }
     this.lastTitlesAtMs = 0;
   }
@@ -1034,17 +1042,19 @@ export class BackendService {
         if (!plugin?.extractAssignedOscTitle) {
           continue;
         }
-        const assigned = plugin.extractAssignedOscTitle(pane.title).trim();
+        const assigned = plugin.extractAssignedOscTitle(pane.title, pane.cwd).trim();
         if (!assigned) {
           continue;
         }
         const current = norm(pane.conversation_title);
         const screenPrompt = norm(pane.screen_title);
         const hookTitle = norm(pane.hook?.title);
+        const cwdFallback = norm(this.cwdFallbackTitles.get(pane.id));
         const isPreliminaryPrompt =
           current === "" ||
           (screenPrompt !== "" && current === screenPrompt) ||
-          (hookTitle !== "" && current === hookTitle);
+          (hookTitle !== "" && current === hookTitle) ||
+          (cwdFallback !== "" && current === cwdFallback);
         if (isPreliminaryPrompt) {
           pane.conversation_title = assigned;
         }
@@ -1285,6 +1295,7 @@ export class BackendService {
       this.cachedTitles.delete(id);
       this.cachedTitleQueries.delete(id);
       this.cachedTitleSignatures.delete(id);
+      this.cwdFallbackTitles.delete(id);
     }
 
     if (queries.length === 0) {
@@ -1344,6 +1355,11 @@ export class BackendService {
         const title = (this.cachedTitles.get(pane.id) ?? "").trim();
         if (title && (exactSidPanes.has(pane.id) || pane.conversation_title.trim() === "")) {
           pane.conversation_title = title;
+          if (exactSidPanes.has(pane.id)) {
+            this.cwdFallbackTitles.delete(pane.id);
+          } else {
+            this.cwdFallbackTitles.set(pane.id, title);
+          }
         }
       }
     }

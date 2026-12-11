@@ -417,9 +417,10 @@ export interface HarnessPlugin {
   /**
    * Optional provider-specific OSC pane title extractor returning a non-empty
    * title only when the harness has emitted an assigned conversation title
-   * (never generic app self-names or shell/host titles).
+   * (never generic app self-names or shell/host titles). `cwd` helps parsers
+   * whose default title embeds the working-directory basename.
    */
-  extractAssignedOscTitle?(oscTitle: string): string;
+  extractAssignedOscTitle?(oscTitle: string, cwd?: string): string;
   /**
    * Optional predicate reporting whether a visibly-idle viewport represents a
    * brand-new or cleared welcome screen with no submitted prompt yet, preventing

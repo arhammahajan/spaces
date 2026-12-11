@@ -1215,8 +1215,12 @@ fn strip_title_decorations(raw: &str) -> String {
         "opencode | ",
         "Claude Code - ",
         "Claude Code: ",
+        // pi's default terminal title: `π - <cwd>` or `π - <name> - <cwd>`.
+        "π - ",
     ] {
-        if t.len() > prefix.len() && t[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if t.len() > prefix.len()
+            && t.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             t = t[prefix.len()..].trim();
         }
     }
@@ -2348,6 +2352,34 @@ mod tests {
             ..Pane::default()
         };
         assert_eq!(pane_display_title(&p6), "kilo");
+
+        // pi's default OSC title `π - <cwd basename>` must fall back to the
+        // harness name, while an assigned `/name` conversation title wins.
+        let p7 = Pane {
+            app: "pi".into(),
+            title: "π - spaces".into(),
+            cwd: "/home/arhammahajan/dev/spaces".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p7), "pi");
+
+        let p8 = Pane {
+            app: "pi".into(),
+            title: "π - fix inbox titles - spaces".into(),
+            conversation_title: "fix inbox titles".into(),
+            cwd: "/home/arhammahajan/dev/spaces".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p8), "fix inbox titles");
+
+        let p9 = Pane {
+            app: "pi".into(),
+            title: "π - fix inbox titles - spaces".into(),
+            screen_title: "investigate the pi title progression".into(),
+            cwd: "/home/arhammahajan/dev/spaces".into(),
+            ..Pane::default()
+        };
+        assert_eq!(pane_display_title(&p9), "investigate the pi title progression");
 
         // Bare local hostname (tmux's default pane_title when a harness doesn't emit OSC titles)
         // and wrapper names must be ignored so title falls back to harness name.

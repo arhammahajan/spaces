@@ -1,5 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
+import { isHorizontalRule } from "../../../detection/regions";
+import { cleanViewportTitle, splitLines } from "../../../detection/titles";
 import { scanJsonlFileIncremental } from "../../../telemetry/helpers";
 import {
   buildStandardInteractiveLaunch,
@@ -274,6 +276,115 @@ function parsePiSessionFile(filePath: string): ParsedPiSessionFile | null {
   };
 }
 
+/**
+ * pi's prompt editor renders as a box pinned to the bottom of the viewport:
+ *
+ * ```
+ * ───────────────────────────   top border
+ * <typed prompt text>           editor content (zero or more lines)
+ * ───────────────────────────   bottom border
+ * /path/to/cwd                  editor footer (cwd line, `· <name>` when named)
+ * 12.3%/131k (auto)  Model • low  editor footer (status line)
+ * ```
+ *
+ * While a turn runs the editor is replaced by a working indicator
+ * (`── ⠹ Working ───…───`), which also reads as a border line, so an empty
+ * or working editor yields no title.
+ */
+function isPiEditorBorder(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed === "") {
+    return false;
+  }
+  if (isHorizontalRule(trimmed)) {
+    return true;
+  }
+  // Working indicator: a border carrying an embedded status label.
+  if (!trimmed.startsWith("─") || !trimmed.endsWith("─")) {
+    return false;
+  }
+  return trimmed.replace(/[─\s]/gu, "") !== "";
+}
+
+/**
+ * Extracts the pi editor prompt (the text the user is typing) as the pane's
+ * screen title. Returns "" for an empty editor, while a turn is running, or
+ * when the viewport does not match the expected editor layout.
+ */
+export function extractPiViewportTitle(viewport: string): string {
+  const lines = splitLines(viewport);
+  const skipBlankUp = (idx: number): number => {
+    let i = idx;
+    while (i >= 0 && lines[i]!.trim() === "") {
+      i -= 1;
+    }
+    return i;
+  };
+
+  // Walk up from the bottom: status line, cwd line, bottom editor border.
+  let i = skipBlankUp(lines.length - 1);
+  if (i < 2) {
+    return "";
+  }
+  i = skipBlankUp(i - 1);
+  if (i < 1) {
+    return "";
+  }
+  i = skipBlankUp(i - 1);
+  if (i < 0 || !isPiEditorBorder(lines[i]!)) {
+    return "";
+  }
+  const bottomBorder = i;
+
+  // Collect editor content up to the top border (bounded scan).
+  i = skipBlankUp(bottomBorder - 1);
+  if (i < 0 || isPiEditorBorder(lines[i]!)) {
+    return "";
+  }
+  const parts: string[] = [];
+  const floor = Math.max(0, lines.length - 24);
+  while (i >= floor && !isPiEditorBorder(lines[i]!)) {
+    const text = lines[i]!.trim();
+    if (text !== "") {
+      parts.push(text);
+    }
+    i -= 1;
+  }
+  if (parts.length === 0) {
+    return "";
+  }
+  parts.reverse();
+  return cleanViewportTitle(parts.join(" "));
+}
+
+const PI_OSC_TITLE_PREFIX = "π - ";
+
+/**
+ * pi writes its terminal title as `π - <cwd basename>`, and once the session
+ * has been named via `/name` as `π - <session name> - <cwd basename>`.
+ * Returns the assigned session name, or "" when the title carries none
+ * (default title, foreign title, or an unverifiable cwd).
+ */
+export function extractPiAssignedOscTitle(oscTitle: string, cwd = ""): string {
+  const trimmed = oscTitle.trim();
+  if (!trimmed.startsWith(PI_OSC_TITLE_PREFIX)) {
+    return "";
+  }
+  const rest = trimmed.slice(PI_OSC_TITLE_PREFIX.length).trim();
+  const base = cwd.trim().replace(/\/+$/, "").split("/").pop()?.trim() ?? "";
+  if (rest === "" || base === "") {
+    return "";
+  }
+  if (rest === base) {
+    return "";
+  }
+  const suffix = ` - ${base}`;
+  if (!rest.endsWith(suffix)) {
+    return "";
+  }
+  return rest.slice(0, rest.length - suffix.length).trim();
+}
+
 function walkJsonlFiles(dir: string, out: string[], signal?: AbortSignal, depth = 0): void {
   if (depth > 8 || signal?.aborted) return;
   let entries;
@@ -306,6 +417,14 @@ export class PiPlugin implements HarnessPlugin {
 
   resumeArgs(sessionId: string): string[] {
     return buildStandardResumeArgs(this.spec, sessionId);
+  }
+
+  extractViewportTitle(viewport: string): string {
+    return extractPiViewportTitle(viewport);
+  }
+
+  extractAssignedOscTitle(oscTitle: string, cwd?: string): string {
+    return extractPiAssignedOscTitle(oscTitle, cwd ?? "");
   }
 
   storePaths(homeDir: string): string[] {

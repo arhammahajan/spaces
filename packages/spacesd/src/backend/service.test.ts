@@ -1090,6 +1090,105 @@ describe("BackendService", () => {
     expect(sRenamed[0]!.panes[0]!.conversation_title).toBe("Renamed Session Title");
   });
 
+  test("pi title progression: harness default OSC title -> typed prompt -> first message -> assigned /name title", async () => {
+    const us = "\x1f";
+    const rule = "─".repeat(60);
+    let oscState = "";
+    let oscTitle = "π - spaces";
+    let viewport = [
+      rule,
+      "",
+      rule,
+      "/home/arhammahajan/dev/spaces",
+      "0.0%/131k (auto)                    Qwen4-35B-A3B • low",
+    ].join("\n");
+
+    const buildRow = () =>
+      [
+        "0", "@3", "1", "pi", "%5", oscTitle, "pi", "/home/arhammahajan/dev/spaces", "9101",
+        "1", "1", "0", "0", "0", "0",
+        oscState, "pi", "", "", "0",
+        "0", "", "", "osc7501", "", "120", "40", "0", "0", "pi", "0", "",
+      ].join(us);
+
+    const runner = new RecordingTmuxRunner((args) => {
+      if (args[0] === "list-sessions") return { stdout: `$0${us}0${us}1${us}1700000000${us}1${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "list-windows") return { stdout: `0${us}@3${us}1${us}pi${us}1${us}0${us}0${us}0${us}${us}0${us}0${us}120${us}40${us}0${us}${us}${us}${us}0\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "list-panes") return { stdout: `${buildRow()}\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "display-message") return { stdout: `0${us}%5\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "capture-pane") return { stdout: viewport, stderr: "", exitCode: 0 };
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const driver = new TmuxDriver({ runner, env: {} });
+    const store = new SpacesStore(":memory:");
+    const firstMessage = "investigate the pi title progression";
+    const service = new BackendService(driver, store, {
+      plugins: createDefaultPluginRegistry(),
+      enableScreenDetection: true,
+      screenCaptureIntervalMs: 0,
+      procIsLive: () => true,
+      detectDescendantAgent: () => "",
+      detectDescendantProfile: () => "",
+      inspectPaneProcess: () => ({ foregroundCmd: "pi", childProcessCount: 0 }),
+      resolveTitles: async (queries) => {
+        const out: Record<string, string> = {};
+        for (const q of queries) {
+          if (!q.session_id) {
+            out[q.key] = firstMessage;
+          }
+        }
+        return out;
+      },
+      now: () => 1_700_000_300_000,
+    });
+
+    // 1. Fresh idle pi: OSC carries only the default `π - <cwd>` title, which
+    //    must not become a conversation title (the TUI falls back to `pi`).
+    const sStartup = await service.loadSpaces();
+    expect(sStartup[0]!.panes[0]!.status).toBe("idle");
+    expect(sStartup[0]!.panes[0]!.title).toBe("π - spaces");
+    expect(sStartup[0]!.panes[0]!.conversation_title).toBe("");
+    expect(sStartup[0]!.panes[0]!.screen_title).toBe("");
+
+    // 2. User types a prompt (still idle): the editor prompt becomes the screen title.
+    viewport = [
+      rule,
+      firstMessage,
+      rule,
+      "/home/arhammahajan/dev/spaces",
+      "0.0%/131k (auto)                    Qwen4-35B-A3B • low",
+    ].join("\n");
+    const sTyped = await service.loadSpaces();
+    expect(sTyped[0]!.panes[0]!.status).toBe("idle");
+    expect(sTyped[0]!.panes[0]!.screen_title).toBe(firstMessage);
+    expect(sTyped[0]!.panes[0]!.conversation_title).toBe("");
+
+    // 3. Prompt submitted (OSC working): the editor empties and the session
+    //    store's first-message fallback becomes the conversation title.
+    oscState = "working";
+    viewport = [
+      rule,
+      `── ⠹ Working ${"─".repeat(20)}`,
+      "",
+      rule,
+      "/home/arhammahajan/dev/spaces",
+      "12.0%/131k (auto)                   Qwen4-35B-A3B • high",
+    ].join("\n");
+    const sWorking = await service.loadSpaces();
+    expect(sWorking[0]!.panes[0]!.status).toBe("working");
+    expect(sWorking[0]!.panes[0]!.screen_title).toBe("");
+    expect(sWorking[0]!.panes[0]!.conversation_title).toBe(firstMessage);
+
+    // 4. `/name` assigns a session title -> pi's OSC title carries it, and the
+    //    assigned title supersedes the preliminary first-message fallback even
+    //    while the pane is still working.
+    oscTitle = "π - pi title progression - spaces";
+    const sAssigned = await service.loadSpaces();
+    expect(sAssigned[0]!.panes[0]!.status).toBe("working");
+    expect(sAssigned[0]!.panes[0]!.conversation_title).toBe("pi title progression");
+  });
+
   test("loadHarnesses delegates profile discovery to injected profileStore", () => {
     const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-profile-store-home-"));
     tempDirs.push(fakeHome);
