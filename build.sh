@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build the tmux-spaces binary: run the tests, then compile ./tmux-spaces.
+# Build the unified Spaces Rust CLI/TUI binary and symlink it at ./spaces.
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
-go test ./...
-go build -o tmux-spaces ./cmd/tmux-spaces
+cargo build --release -p spaces-cli
+ln -sf target/release/spaces ./spaces
 
-echo "built ./tmux-spaces"
+echo "built ./target/release/spaces (linked at ./spaces)"

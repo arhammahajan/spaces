@@ -1,6 +1,6 @@
 # Feature tracker
 
-Tracks shipped and planned work for `spaces` (`tmux-spaces`). Check the code for current behavior.
+Tracks shipped and planned work for `spaces`. Check the code for current behavior.
 
 | Status | Meaning |
 | --- | --- |
@@ -13,13 +13,12 @@ Herdr informed the socket API, status resolution, and managed agent starts. T3 C
 informed composer workflows (follow-up queues, steering, attachments, capability
 negotiation, and offline drafts), task controls, schedule edits, and run recovery. Orca
 informed worktree tasks, scheduled CLI agent runs, and the hybrid mobile chat-over-CLI
-architecture (native transcript tailing, ordered input delivery, and terminal WebView
+design (native transcript tailing, ordered input delivery, and terminal WebView
 fallback). The pane-watch design draws on zellij-agent-tools. workmux informed the
-git/PR/CI badges and automatic worktree lifecycle, tracking, monitoring, and management.
-TUIOS informed Inbox triage, pane status, prompt delivery, event replay, worktree review,
-and config provenance. `diffs-rs`, `leaf`, and T3 Code informed the custom Go diffing
-engine, turn-level checkpoint diffs, and agent review loop, and Rex's command palette
-informed the quick-access dmenu launcher.
+git, PR, and CI badges and automatic worktree lifecycle management. TUIOS informed Inbox
+triage, pane status, prompt delivery, event replay, worktree review, and config
+provenance. `diffs-rs`, `leaf`, and T3 Code informed the diff engine, turn-level
+checkpoint diffs, and agent review loop, and Rex informed the fuzzy command palette.
 [Herdr](https://herdr.dev) · [T3 Code](https://github.com/pingdotgg/t3code) ·
 [Orca](https://orca.dev) · [workmux](https://github.com/raine/workmux) ·
 [zellij-agent-tools](https://github.com/thisisryanswift/zellij-agent-tools) ·
@@ -32,29 +31,34 @@ informed the quick-access dmenu launcher.
 
 | Area | Path or section |
 | --- | --- |
-| Agent plugin architecture | `internal/agent`, `internal/agent/plugins`, [agent-plugins.md](agent-plugins.md) |
-| Hook store, listener, and spool (`spacecore`) | `internal/hooks/core` |
-| Hook client & tmux `@spaces_*` options | `internal/hooks/client` |
-| OSC 7501 emitter, wrapper, and parser | `internal/osc` |
-| Unified conversation store & transcript parsers | `internal/model/convstore.go`, `internal/agent/plugins/{store_parsers,sqlite_stores}.go`, §3 |
-| Git worktrees & PR/git telemetry | `internal/worktree`, `internal/gitinfo`, §2.6 |
-| Navigator, Inbox, Tabs, Conversations, Shared & Worktrees TUI | `internal/tui`, `internal/cli`, `cmd/tmux-spaces` |
-| Proposed Docker sandboxes | `internal/harness/sandbox`, §13 |
+| Unified architecture and migration guide | [architecture.md](architecture.md) |
+| Shared types and RPC protocol | `crates/spaces-types`, `packages/types` |
+| Supervised PTY host and OSC 7501 / 7577 scanner | `crates/spaces-pty` |
+| CLI binary and tmux entrypoint | `crates/spaces-cli`, `tmux-spaces.tmux` |
+| Ratatui views and 7-panel monitor | `crates/spaces-tui` |
+| Daemon, SQLite WAL store, actors, and lease FSM | `packages/spacesd/src/server`, `packages/spacesd/src/store`, `packages/spacesd/src/core` |
+| Coding agent plugins (33 providers) | `packages/spacesd/src/plugins`, [agent-plugins.md](agent-plugins.md) |
+| Detection, screen rules, and hooks | `packages/spacesd/src/detection`, `packages/spacesd/src/hooks` |
+| Conversation store and FTS5 index | `packages/spacesd/src/conversations`, §3 |
+| Git, worktrees, and forge status | `packages/spacesd/src/git`, `packages/spacesd/src/worktree`, `packages/spacesd/src/forge`, §2.6 |
+| Telemetry, LiteLLM pricing, and quota limits | `packages/spacesd/src/telemetry` |
+| Multiplexer driver and resurrect engine | `packages/spacesd/src/drivers`, `packages/spacesd/src/resurrect` |
+| Proposed Docker sandboxes | §13 |
 | Proposed harness companion plugins | `plugins/<agent>-spaces`, §14 |
-| Proposed `~/dev/router` live telemetry bridge | `internal/harness/routerctl`, `internal/hooks/core`, §15 |
-| Proposed custom Go diff engine & popup | `internal/diff`, `internal/tui`, `internal/hooks/core`, §16 |
-| Proposed Rex-style command palette (dmenu) | `internal/tui`, `internal/cli`, §17 |
+| Proposed `~/dev/router` live telemetry bridge | §15 |
+| Proposed diff engine and popup | §16 |
+| Proposed command palette (dmenu) | §17 |
 | Feature plans | §1 through §17 |
 
 ## Tracker
 
 | ID | Area | Item | Status | Section |
 | --- | --- | --- | --- | --- |
-| SPC-1 | spaces | Navigator popup, agent picker, Tabs inspector, Shared MCP & Skills, status-bar badge | Shipped | §0 |
-| SPC-2 | spaces | `next`, `prompt`, `read`, `wait`, `agent`, `doctor`, `inbox`, `worktrees`, and `resurrect` | Shipped | §0 |
-| SPC-3 | attention | Hook store (`internal/hooks/core`), `@spaces_*` pane options, OSC 7501 (`internal/osc`), screen fallback | Shipped | §0 |
+| SPC-1 | spaces | Ratatui navigator, agents, tabs inspector with 7-panel monitor, shared MCP and skills, usage and limits, status-bar badge | Shipped | §0 |
+| SPC-2 | spaces | `spawn`, `attach`, `handoff`, `ls`, `search`, `space`, `panes`, `next`, `prompt`, `read`, `wait`, `doctor`, `daemon`, `resurrect`, `shell-init` | Shipped | §0 |
+| SPC-3 | attention | `spacesd` SQLite WAL store and hook ingestor, `@spaces_*` pane options, OSC 7501 and OSC 7577, manifest screen fallback | Shipped | §0 |
 | SPC-4 | attention | Attention Inbox popup | Shipped | §0 |
-| CONV-1 | navigation | Unified Conversation Store (per-agent `ConversationStore` & `LogParser` plugins, SQLite/JSONL full-message search, disk snapshot cache, overlay metadata, `prefix + y` popup) | Shipped | §3 |
+| CONV-1 | navigation | Unified SQLite FTS5 conversation index, per-agent `HarnessPlugin` readers, `spaces search`, and `prefix + y` popup | Shipped | §3 |
 | ATT-1 | attention | One owner for resolved pane status, with Inbox acknowledgment and snooze | Partial | §1.1 |
 | ATT-2 | attention | Named agents that survive pane moves and layout restores | Proposed | §1.2 |
 | ATT-3 | attention | Prompt queue, steering, and stall detection | Proposed | §1.2 |
@@ -67,21 +71,21 @@ informed the quick-access dmenu launcher.
 | ATT-10 | diagnostics | Evidence behind a pane's status | Proposed | §1.9 |
 | ATT-11 | navigation | Numbered pane shortcuts and notification jumps | Proposed | §1.10 |
 | ATT-12 | attention | Answer the current approval from the Inbox | Proposed | §1.11 |
-| NAV-1 | navigation | Search across panes, conversations, and worktrees | Proposed | §1.12 |
+| NAV-1 | navigation | Search across panes, conversations, and worktrees | Partial | §1.12 |
 | DET-1 | attention | Explainable harness screen rules | Proposed | §1.13 |
 | TSK-1 | tasks | Worktree-backed tasks (New task flow) | Proposed | §2.1 |
-| TSK-2 | tasks | Usage and quota by agent, profile, task | Proposed | §2.2 |
+| TSK-2 | tasks | Usage and quota by agent, profile, and task | Shipped | §2.2 |
 | TSK-3 | review | Open a task diff from the Inbox, then add review feedback | Proposed | §2.3 |
 | HOF-1 | handoffs | Portable handoffs and checkpoints | Deferred | §2.4 |
 | SSH-1 | remote | Agent navigator across SSH hosts | Deferred | §2.5 |
 | WT-1 | worktrees | Automatic worktree handling, tracking, monitoring, and management | Partial | §2.6 |
-| API-1 | events | Local event API shared by inbox, scripts, notifications, and waits | Proposed | §4 |
+| API-1 | events | Local event API shared by inbox, scripts, notifications, and waits | Partial | §4 |
 | API-2 | CLI | Common pane targets and resolved JSON status | Partial | §4.1 |
 | OPS-1 | diagnostics | End-to-end status checks and an isolated demo | Partial | §6 |
 | AUTO-1 | automations | Popup for system-level cron and heartbeat schedules | Proposed | §7.1 |
 | AUTO-2 | automations | Profiled CLI agent runs, history, and Inbox outcomes | Proposed | §7.2 |
 | AUTO-3 | automations | Worktree runs, session reuse, and additional triggers | Deferred | §7.3 |
-| MOB-1 | mobile | Structured transcript tailing and live pane-to-transcript binding in `convstore` | Proposed | §8.2 |
+| MOB-1 | mobile | Structured transcript tailing and live pane-to-transcript binding | Proposed | §8.2 |
 | MOB-2 | mobile | State-gated tmux input floor, follow-up queue, attachments, and approval cards | Proposed | §8.3 |
 | MOB-3 | mobile | Remote WebSocket gateway, capability negotiation, and live terminal escape hatch | Proposed | §8.4 |
 | MOB-4 | mobile | Mobile-first PWA prototype and shared client runtime over Tailscale | Proposed | §8.5 |
@@ -92,8 +96,8 @@ informed the quick-access dmenu launcher.
 | TERM-4 | terminal | WezTerm Lua plugin with focus watcher, InputSelector palettes, tab formatting, and toast alerts | Proposed | §9.5 |
 | TERM-5 | terminal | iTerm2 Python plugin and escape-sequence baseline for Ghostty and Foot | Deferred | §9.6 |
 | TEL-1 | telemetry | Model router session-correlated turn and usage telemetry | Proposed | §10.2 |
-| TEL-2 | telemetry | Local OpenTelemetry OTLP receiver in `spacecore` | Proposed | §10.3 |
-| TEL-3 | telemetry | Agent-native daemon and SSE event watchers (OpenCode plugin SSE watcher shipped) | Partial | §10.4 |
+| TEL-2 | telemetry | Local OpenTelemetry OTLP receiver in `spacesd` | Proposed | §10.3 |
+| TEL-3 | telemetry | Agent-native daemon and SSE event watchers (OpenCode SSE watcher shipped) | Partial | §10.4 |
 | TEL-4 | telemetry | Unified passive telemetry envelope and source precedence | Proposed | §10.1 |
 | MUX-1 | integration | Router-backed profiles with native status in TUIOS | Proposed | §12 |
 | LOG-1 | logstore | Shared operational log event schema, SQLite store (`logs.db`), and incremental cursor sync | Proposed | §11.1 |
@@ -103,32 +107,35 @@ informed the quick-access dmenu launcher.
 | SBX-2 | sandbox | Host binary mounting and bundle delivery for agent CLIs | Proposed | §13.3 |
 | SBX-3 | sandbox | Profile credential projection and Unix socket router bridge | Proposed | §13.4 |
 | SBX-4 | sandbox | Base image builder, doctor checks, and attention supervision | Proposed | §13.5 |
-| SBX-5 | sandbox | `tmux-spaces` status/hook relay and interactive sandbox management | Proposed | §13.6 |
+| SBX-5 | sandbox | `spaces` status and hook relay and interactive sandbox management | Proposed | §13.6 |
 | PLUG-1 | telemetry | Versioned companion plugin telemetry push contract, tiered fallback, and subagent isolation | Proposed | §14.1 |
 | PLUG-2 | telemetry | OpenCode JS/TS companion plugin for native bus events, context/token telemetry, and permissions | Proposed | §14.2 |
 | PLUG-3 | telemetry | Pi TypeScript companion extension for turn/tool lifecycle and live context usage | Proposed | §14.3 |
 | PLUG-4 | telemetry | Claude Code distributable companion plugin (`plugin.json`, hooks, and `statusLine`/OTel bridge) | Proposed | §14.4 |
-| PLUG-5 | telemetry | Codex companion bridge and `tmux-spaces doctor` companion plugin diagnostics | Proposed | §14.5 |
+| PLUG-5 | telemetry | Codex companion bridge and `spaces doctor` companion plugin diagnostics | Proposed | §14.5 |
 | RTR-1 | telemetry | Live turn, prompt, tool execution, and routing extraction from `~/dev/router` (`routerd`) | Proposed | §15 |
-| DIFF-1 | review | Custom Go diff engine & popup filterable by last turn, repo, harness, and model | Proposed | §16 |
-| CMD-1 | navigation | Rex-style fuzzy command palette (dmenu) for quick access to spaces actions and popups | Proposed | §17 |
+| DIFF-1 | review | Diff engine and popup filterable by last turn, repo, agent, and model | Proposed | §16 |
+| CMD-1 | navigation | Fuzzy command palette (dmenu) for quick access to spaces actions and popups | Proposed | §17 |
 
 ## 0. Shipped baseline
 
-- The Bubble Tea navigator runs in a tmux popup (`prefix + s`), alongside the Attention
-  Inbox (`prefix + i`), Conversations (`prefix + y`), Shared MCP & Skills (`prefix + u`),
-  Tabs inspector (`prefix + T`), Agents selector (`prefix + a`), and Worktrees manager
-  (`prefix + W`).
-- `internal/hooks/core` (`spacecore`) stores hook records, background task trees, and
-  recent outcomes; `internal/hooks/client` writes per-pane `@spaces_*` options;
-  `internal/osc` handles OSC 7501 emission, wrapping, and `pipe-pane` watching; and
-  `internal/screen` provides Herdr-derived screen detection.
-- `internal/agent` and `internal/agent/plugins` encapsulate per-agent identity, screen
-  reading, title extraction, hook arbitration, conversation stores, transcript log
-  parsers, session resolution, launch metadata, and MCP configs behind one plugin
-  interface.
-- `internal/resurrect` captures and restores layouts with native conversation resume, and
-  `internal/worktree` manages git worktree-backed spaces and tabs.
+- The Ratatui TUI (`crates/spaces-tui`) runs in tmux popups for Spaces (`prefix + s`),
+  Attention Inbox (`prefix + i`), Conversations (`prefix + y`), Shared MCP and Skills
+  (`prefix + U`), Usage and Plan limits (`prefix + u`), Tabs inspector with the 7-panel
+  monitor (`prefix + T`), Agents (`prefix + a`), and Worktrees (`prefix + W`).
+- `crates/spaces-pty` runs the supervised `__pty-host` with `setsid`/PGID isolation, a
+  1 MiB output replay ring, and OSC 7501 and OSC 7577 scanning.
+- `packages/spacesd` runs the Bun TypeScript daemon over an authenticated Unix domain
+  socket (`~/.spaces/daemon.sock`) using NDJSON-RPC 2.0 with `ts-rs` bindings from
+  `crates/spaces-types`. It owns the SQLite WAL store (`~/.spaces/spaces.db`), per-thread
+  actors, lease FSM, event bus, hook ingestor, 3-layer detection arbitrator, OpenCode SSE
+  watcher, FTS5 conversation index, git/worktree/forge collectors, LiteLLM usage pricing,
+  per-profile quota limits, and resurrect capture and restore.
+- All 33 coding agent plugins live under `packages/spacesd/src/plugins/providers/` behind
+  the `HarnessPlugin` interface, with colocated headless executors for Claude (via
+  `@anthropic-ai/claude-agent-sdk`), Codex, and Gemini. See
+  [architecture.md](architecture.md) for the full architecture and Go-to-Rust migration
+  summary.
 
 ## 1. Attention & state
 
@@ -197,20 +204,16 @@ If the exact ID is unavailable, offer the conversation picker as a separate acti
 
 **Shipped.**
 
-`spacecore` classifies background work from `Stop`/`SubagentStop` payloads (`background_tasks`,
+`spacesd` classifies background work from `Stop`/`SubagentStop` payloads (`background_tasks`,
 `session_crons`), `SubagentStart`/`SubagentStop`, `TaskCreated`/`TaskCompleted`, and background tool
 calls (`Bash` with `run_in_background`, `Monitor`, `CronCreate`/`ScheduleWakeup`,
-`TaskStop`/`KillShell`) into **finite** work (subagents, tests, builds, scripts) versus long-running
-**services**, **watchers**, and **scheduled wakeups**. When `Stop` (or an `idle_prompt` notification)
-arrives while finite work is still running, `spacecore.ResolvePaneEvent` and `MergeEvent` keep the
-pane `working` and report what it is waiting for (`waiting_on`), suppressing premature `done`
-outcomes. When only services, watchers, or scheduled wakeups remain—or when a later `Stop` reports
-no finite work—the turn finishes as `done` while preserving the long-running background details.
-`spaceresume.HookClient` resolves the event through `ResolvePaneEvent` before emitting OSC 7501 and
-`@spaces_*` tmux options so the hook store and tmux status always make the same decision.
-[background classification & resolution](../internal/hooks/core/background.go) ·
-[hook event merge](../internal/hooks/core/events.go) ·
-[hook client](../internal/hooks/client/commands.go) ·
+`TaskStop`/`KillShell`) into finite work (subagents, tests, builds, scripts) versus long-running
+services, watchers, and scheduled wakeups. When `Stop` (or an `idle_prompt` notification)
+arrives while finite work is still running, the hook ingestor keeps the
+pane `working` and reports what it is waiting for (`waiting_on`), suppressing premature `done`
+outcomes. When only services, watchers, or scheduled wakeups remain, or when a later `Stop` reports
+no finite work, the turn finishes as `done` while preserving the long-running background details.
+[hook ingestor](../packages/spacesd/src/hooks/ingest.ts) ·
 [Falcode's `Stop` hook](https://github.com/victor-falcon/falcode-zellij/blob/972df9c2b7c3741c9cea88dbae50b4547b344ca2/claude-extension/falcode-hook.sh#L145-L166)
 ·
 [zj-radar's background task rules](https://github.com/marktoda/zj-radar/blob/65b52cc165c4df93c4b2f497facac257088e6d44/crates/cli/src/agents/claude/background.rs#L49-L96)
@@ -231,20 +234,18 @@ contents.
 
 **Shipped.**
 
-`spacecore` records a bounded, 24-hour history of completions (`done`) and failures
-(`failed`) across spaces in `hooks.store.json` (from hook transitions, supervised
-`harness`/`__shim` exits, OSC 7501 terminal states, and screen-reader turn completions,
-deduplicated per conversation with workspace, agent, profile, outcome, title/summary,
-conversation ID, CWD, and timestamp) and exposes them through `__space-hooks`. Entries
-stay in the Attention Inbox's existing `DONE` and `FAILED` sections after a pane closes.
-Clicking or pressing `Enter` on a closed entry reopens that exact agent conversation
-under its original `harness` profile in a new tmux tab (dropping to an interactive shell
+`spacesd` records a bounded 24-hour history of completions (`done`) and failures
+(`failed`) across spaces in SQLite (`~/.spaces/spaces.db`), deduplicated per conversation
+with workspace, agent, profile, outcome, title, conversation ID, CWD, and timestamp.
+Entries stay in the Attention Inbox's `DONE` and `FAILED` sections after a pane closes.
+Clicking or pressing `Enter` on a closed entry reopens that agent conversation
+under its original profile in a new tmux tab (dropping to an interactive shell
 when closed so the tab stays open), moves it to `IDLE` while open (following the normal
-`WORKING` → `DONE`/`FAILED` cycle), and returns it to `DONE`—or `FAILED` if it had
-previously failed without a subsequent completion—when closed again without duplicating
+`WORKING` to `DONE` or `FAILED` cycle), and returns it to `DONE` (or `FAILED` if it
+previously failed without a later completion) when closed again without duplicating
 entries.
-[hook store outcomes](../internal/hooks/core/store.go) ·
-[Inbox recent outcomes](../internal/tui/inbox.go) ·
+[SQLite store](../packages/spacesd/src/store/db.ts) ·
+[Inbox view](../crates/spaces-tui/src/views/inbox.rs) ·
 [zj-radar's completion history](https://github.com/marktoda/zj-radar/blob/65b52cc165c4df93c4b2f497facac257088e6d44/docs/using.md)
 
 ### 1.7 Conversation titles and Git branches (ATT-8)
@@ -436,59 +437,44 @@ worktree setup, tracking, or teardown:
   persistent sidebar) listing all worktrees across active repositories with branch,
   committed and uncommitted diff stats, ahead/behind counts, merge-conflict/rebase
   indicators, PR and CI check badges, and active agent status rollup.
-- **Management & cleanup:** Provide CLI commands and popup actions to `merge`
-  (configurable merge/rebase/squash strategy, runs `pre_merge` hooks, `--keep` to retain
+- **Management and cleanup.** Provide CLI commands and popup actions to `merge`
+  (configurable merge, rebase, or squash strategy, runs `pre_merge` hooks, `--keep` to retain
   the worktree), `rebase` onto the base branch, and `remove` finished or abandoned
-  worktrees—closing the linked tmux window, deleting the worktree, and pruning the local
+  worktrees by closing the linked tmux window, deleting the worktree, and pruning the local
   branch only when merged or confirmed.
 [workmux](https://github.com/raine/workmux) ·
 [workmux workflows](https://github.com/raine/workmux/tree/main/src/workflow)
 
 
-## 3. Unified Conversation Store (CONV-1)
+## 3. Unified conversation store (CONV-1)
 
-**Shipped.** Implemented natively in `spaces` behind the `agent.Plugin` `ConversationStore` and `LogParser` interfaces:
+**Shipped.** Implemented in `packages/spacesd/src/conversations/` behind the `HarnessPlugin` interface:
 
-- **Per-agent store & transcript parsers:** Native JSONL/JSON parsers (`internal/agent/plugins/store_parsers.go`) and SQLite full-message parsers (`internal/agent/plugins/sqlite_stores.go`) for Claude, Codex, Antigravity, OpenCode, Kilo, Cursor, DeepSeek, Kimi, and Muse across default and isolated profile homes.
-- **Fast popup loading & search:** Disk snapshot cache (`conversations-cache.json`), overlay metadata (`conversations-overlay.json`), bounded head/tail scans for listing, and full-message search (`internal/model/convstore.go`).
-- **UI & CLI:** `prefix + y` conversation picker popup and `spaces` conversation commands.
+- **Per-agent store and transcript parsers.** Native JSONL, JSON, and SQLite conversation readers live under `packages/spacesd/src/plugins/providers/` with shared helpers in `packages/spacesd/src/plugins/helpers/` for Claude, Codex, Antigravity, Gemini, Pi, OpenCode, Kilo, Cursor, DeepSeek, Kimi, and Muse across default and isolated profile homes.
+- **Persistent FTS5 index.** `spacesd` maintains a SQLite FTS5 conversation index in `~/.spaces/spaces.db` with live title resolution and incremental reindexing.
+- **UI and CLI.** The `prefix + y` Conversations popup and `spaces search` query the same daemon index.
 
-[Conversation store](../internal/model/convstore.go) ·
-[Agent plugin interfaces](../internal/agent/plugin.go) ·
-[Store parsers](../internal/agent/plugins/store_parsers.go) ·
-[SQLite stores](../internal/agent/plugins/sqlite_stores.go)
+[Conversation service](../packages/spacesd/src/conversations/service.ts) ·
+[Conversation FTS5 index](../packages/spacesd/src/conversations/index-store.ts) ·
+[Plugin contract](../packages/spacesd/src/plugins/types.ts)
 
 ## 4. Local event API (API-1)
 
-**Proposed.**
+**Partial.** `spacesd` exposes an authenticated Unix domain socket (`~/.spaces/daemon.sock`) speaking NDJSON-RPC 2.0 with a `boot_id`, monotonic sequence numbers, and an in-memory event bus (`packages/spacesd/src/core/event-bus.ts`).
 
-Expose a snapshot and subscription from the hook service after it owns resolved
-pane status (ATT-1). Publish pane, attention, and prompt delivery transitions.
-Give snapshots and events a boot ID and sequence number so a client can load a
-snapshot, subscribe from its cursor, and receive changes made between those calls.
+Remaining work:
 
-Keep a bounded replay buffer and bounded subscriber queues. Send a gap marker
-when the cursor predates retained events, the service restarted, or the subscriber
-queue overflowed. A client that receives a gap reloads the snapshot. Keep pane
-output and transcript data out of the replay buffer.
-
-Use the feed for the Inbox, notifications, scripts, and waits. `tmux-spaces wait`
-currently polls every 500 ms. Check the snapshot first, then wait on matching
-events until the condition holds or the timeout expires. The orchestration
-methods in §3.4 can use the same cursor contract for task transitions.
+- Publish resolved pane status, attention, and prompt delivery transitions on the same cursor stream so clients load a snapshot, subscribe from `after_seq`, and reload on a gap marker.
+- Replace the 500 ms polling loop in `spaces wait` with event subscription.
 [TUIOS event replay](https://github.com/Gaurav-Gosain/tuios/blob/main/docs/protocol.md#resuming-a-stream) ·
-[Spaces wait](../internal/cli/wait.go) ·
+[Event bus](../packages/spacesd/src/core/event-bus.ts) ·
 [Herdr event subscriptions](https://herdr.dev/tui/docs/socket-api/#event-subscriptions)
 
 ### 4.1 Common pane targets and resolved JSON status (API-2)
 
-**Partial.** `read` , `prompt` , and `wait` accept tmux targets.
-`tmux-spaces panes --json` lists panes across spaces.
+**Partial.** `spaces read`, `spaces prompt`, and `spaces wait` accept tmux targets, and `--json` works across CLI subcommands including `spaces panes --session`.
 
-Include a pane address that all three commands accept. Unfiltered `panes` already
-uses the shared resolver. Route `panes --session` through the same snapshot and
-filter by session after resolution. Include the winning source and its age in the
-JSON output.
+Remaining work: define one canonical pane address format shared by all targeting commands and include the winning detection source and its age in resolved JSON output.
 [zaag's pane addressing](https://github.com/IsmailHatim/zaag/blob/c37ee056d1c7dc91c0e306b5122938db29f72b73/bin/zaag#L664)
 ·
 [zj-radar's state command](https://github.com/marktoda/zj-radar/blob/65b52cc165c4df93c4b2f497facac257088e6d44/docs/using.md#scripting-zj-radar-state)
@@ -509,6 +495,10 @@ JSON output.
 | Mobile, native | Receive push alerts for Attention Inbox blockers and completions, dictate follow-ups, attach photos and files offline, and review worktree diffs in a native mobile app. |
 | Terminal plugins, Kitty | Receive clickable OSC 99 alerts that focus the exact Kitty window and tmux pane, clear unread items only on real OS focus, and launch harness profiles or pick models from Kitty overlays. |
 | Terminal plugins, multi | Install the WezTerm Lua plugin against the same spacecore presence and OSC 1337 contract, with native InputSelector pickers and tab status badges. |
+| Dedicated ACP subsystem | Run a dedicated `packages/spacesd/src/acp/` protocol engine wired into `HarnessPlugin.startHeadless()` across ACP-capable coding agents. |
+| MCP orchestration server | Expose daemon-hosted MCP tools (`spawn`, `handoff`, `search`, `read`, `wait`, `status`) and a filtered event stream for coordinator agents. |
+| Additional mux drivers | Implement `KittyDriver` and `ZellijDriver` behind `MultiplexerDriver` with thin wrappers launching the shared Rust Ratatui TUI. |
+| Remote companion surface | Run an OAuth proxy, two-origin browser companion, and remote web or agent TUI over the unified `spacesd` protocol. |
 
 ## 6. Status diagnostics and an isolated demo (OPS-1)
 
@@ -689,15 +679,15 @@ history are the reference for that work.
 [T3 Code webhook automations](https://github.com/pingdotgg/t3code/blob/main/docs/user/project-settings.md#webhook-automations)
 
 
-## 8. Remote mobile interface & chat composer over tmux
+## 8. Remote mobile interface and chat composer over tmux
 
 **Proposed (long-term goal).** Not scheduled for immediate implementation; builds on
-`API-1` (§4), `ATT-1` through `ATT-3` (§1.1–1.2), `ATT-12` (§1.11), `convstore`, and
-`spacecore`. The implementation phases are in §8.7.
+`API-1` (§4), `ATT-1` through `ATT-3` (§1.1 and §1.2), `ATT-12` (§1.11), and `spacesd`.
+The implementation phases are in §8.7.
 
 Provide a mobile companion interface that remotely monitors and drives coding agents
-running in tmux while presenting a structured chat timeline and rich composer over the
-CLI—similar to Orca's native chat over PTYs and T3 Code's composer—without giving up
+running in tmux while presenting a structured chat timeline and composer over the
+CLI, modeled after Orca's native chat over PTYs and T3 Code's composer, without giving up
 interactive desktop tmux sessions.
 
 ### 8.1 Architectural model and boundaries
@@ -738,10 +728,9 @@ Phone (PWA v0 / Expo RN)                Host Daemon (Go: spacesd / orchd gateway
 
 Never scrape `tmux capture-pane` ANSI output to synthesize chat bubbles; spinners,
 narrow-width line wrapping, alt-screen redraws, and collapsed tool output make terminal
-scraping brittle. Instead, extend `internal/model/convstore.go` and the `internal/agent/plugins` adapters—which already discover
-native session stores across default and isolated profile shadow homes and maintains
-incremental `MsgByteOffset` / `MsgPrefixHash` watermarks—to serve live structured chat
-timelines:
+scraping brittle. Instead, extend `packages/spacesd/src/conversations/` and the
+`HarnessPlugin` providers, which already discover native session stores across default
+and isolated profile homes, to serve live structured chat timelines:
 
 - **Structured timeline blocks.** Add a `StructuredTimeline` extraction path to core
   adapters first (`claude`, `codex`, `antigravity`, `opencode`), emitting normalized
@@ -812,15 +801,15 @@ buffer, and gap-reload markers) over the network:
   (`structuredChat`, `steer`, `attachments`, `terminalStream`, `diffReview`, plus
   `protocolVersion` / `minClientVersion`) so independently upgraded mobile clients and
   host daemons degrade gracefully rather than failing silently.
-- **Unified `ThreadDriver` surface.** Expose one RPC contract (`threads.list`,
+- **Unified `ThreadDriver` contract.** Expose one RPC contract (`threads.list`,
   `thread.subscribe`, `thread.send`, `thread.queue.*`, `thread.respond`, `thread.diff`,
   `terminal.subscribe`, `terminal.send`) backed by either `tmux-hybrid` or the future
   `ACPDriver` (`ORC-3`), letting capability flags control which UI affordances light up.
 - **Live terminal escape hatch.** Always offer a 1-tap raw terminal view (`xterm.js`
   WebView with a soft-key accessory bar for `Esc`, `Tab`, `Ctrl-C`, arrows, and `Enter`)
   for OAuth logins, interactive TUIs, `vim`, raw shells, or agents without a structured
-  transcript decoder yet. Stream terminal output via **`tmux -C` (control mode)** or
-  per-pane `pipe-pane` into a bounded host ring/VT snapshot—never by polling
+  transcript decoder yet. Stream terminal output via `tmux -C` (control mode) or
+  per-pane `pipe-pane` into a bounded host ring or VT snapshot, never by polling
   `capture-pane`.
 - **Avoiding desktop resize conflicts.** Do not attach mobile clients in a way that
   shrinks an active 220-column desktop tmux window down to phone width. Default to
@@ -842,13 +831,13 @@ Validate the remote experience before taking on native app-store build overhead:
   (`after_seq`), optimistic sends, offline draft/queue persistence, and state reducers in
   a platform-neutral TypeScript package so a mobile-first web/PWA client and a later
   native app share identical protocol logic.
-- **Navigation mapped to `tmux-spaces`.** Mirror the existing tmux mental model on small
+- **Navigation mapped to `spaces`.** Mirror the existing tmux mental model on small
   screens:
-  1. **Inbox** — hottest blockers, active working agents, and recent outcomes (`prefix + i`).
-  2. **Spaces** — sessions, windows, panes, git branch, and diff stats (`prefix + s`).
-  3. **Conversations** — `convstore` FTS5 search with tap-to-resume on host (`prefix + y`).
-  4. **Thread** — Chat timeline + composer (with `/` commands, `@` file mentions,
-     Queue/Steer toggle, Interrupt), plus swipe/tab toggles to **Terminal** and **Diff**
+  1. **Inbox.** Hottest blockers, active working agents, and recent outcomes (`prefix + i`).
+  2. **Spaces.** Sessions, windows, panes, git branch, and diff stats (`prefix + s`).
+  3. **Conversations.** FTS5 search with tap-to-resume on host (`prefix + y`).
+  4. **Thread.** Chat timeline and composer (with `/` commands, `@` file mentions,
+     Queue/Steer toggle, Interrupt), plus swipe or tab toggles to Terminal and Diff
      (reusing `TSK-3` base-ref diffs).
 - **Mobile-first PWA prototype.** Ship the first client as a responsive PWA over Tailscale
   to test transcript decoding, bracketed-paste reliability, approval cards, and `xterm.js`
@@ -878,19 +867,19 @@ mobile client (Expo / React Native):
 
 Phases (sequenced so early milestones also improve the desktop workflow):
 
-1. **Phase 1 — Host event & input foundations.** Ship `API-1`, `ATT-1`, `ATT-2`, `ATT-3`,
+1. **Phase 1: Host event and input foundations.** Ship `API-1`, `ATT-1`, `ATT-2`, `ATT-3`,
    and `ATT-12` over the local Unix socket: single status owner, `after_seq` replay,
    bracketed-paste input floor, host follow-up queue, and epoch-guarded approvals.
-2. **Phase 2 — Live structured transcripts.** Add structured block decoding and `fsnotify`
-   tailing to `convstore` for `claude`, `codex`, `antigravity`, and `opencode`, with
+2. **Phase 2: Live structured transcripts.** Add structured block decoding and file-watcher
+   tailing for `claude`, `codex`, `antigravity`, and `opencode`, with
    verified pane-to-transcript binding.
-3. **Phase 3 — Remote gateway + PWA prototype.** Expose the daemon over Tailscale
-   WebSocket with capability negotiation, `pipe-pane`/`tmux -C` terminal streaming,
+3. **Phase 3: Remote gateway and PWA prototype.** Expose `spacesd` over a Tailscale
+   WebSocket with capability negotiation, `pipe-pane` or `tmux -C` terminal streaming,
    attachment uploads, and a mobile-first PWA built on a shared TS `client-runtime`.
-4. **Phase 4 — Native mobile app & push alerts.** Wrap `client-runtime` in Expo RN with
+4. **Phase 4: Native mobile app and push alerts.** Wrap `client-runtime` in Expo RN with
    Attention Inbox push notifications, voice dictation, share-sheet uploads, and offline
-   draft/queue persistence.
-5. **Phase 5 — Diff review & multi-engine convergence.** Add worktree diff review
+   draft and queue persistence.
+5. **Phase 5: Diff review and multi-engine convergence.** Add worktree diff review
    (`TSK-3`) and plug `ACPDriver` (`ORC-3`) behind the same `ThreadDriver` interface.
 
 Testing bar:
@@ -1336,7 +1325,7 @@ Persist normalized operational events in a dedicated SQLite WAL database (`logs.
 Mirror the modular plugin/adapter architecture so adding or updating an agent stays isolated to one adapter file:
 
 - **Adapter interface.** Define `Agent() string`, `Discover(ctx, env) ([]DiscoveredSource, error)`, and `ParseEvents(ctx, src, prev) (*EventsResult, error)` returning normalized events plus the updated `ByteOffset` and `PrefixHash`.
-- **Shared profile discovery.** Reuse profile discovery helpers so every adapter finds default homes, `profiles.json` shadow homes, and on-disk profile directories under `~/.harness/profiles/<agent>/*/home` without double-counting symlinked paths.
+- **Shared profile discovery.** Reuse profile discovery helpers so every adapter finds default homes, `profiles.json` shadow homes, and on-disk profile directories under `~/.spaces/profiles/<agent>/*/home` without double-counting symlinked paths.
 - **Transcript vs. runtime logs.** Some signals, such as token usage, tool call failures, and compactions, live inside the same transcript files `agent.LogParser` already scans, while others, such as CLI debug logs, MCP stderr logs, and OAuth refresh failures, live in separate log files. Validate with the first three adapters (`claude`, `codex`, and `antigravity`) whether transcript-embedded events should share a scan pass with `agent.LogParser` or remain decoupled inside `logstore`.
 
 ### 11.3 Rollups, diagnostics, and stall signals (LOG-3)
@@ -1454,7 +1443,7 @@ spaces sandbox image build [--tag harness-sandbox:base]
 ```
 
 `spaces sandbox run` creates a container, attaches the terminal to the agent, and
-removes both the container and `$HOME/.harness/sandboxes/<id>/` when the agent
+removes both the container and `$HOME/.spaces/sandboxes/<id>/` when the agent
 exits. Passing `--keep` retains the container for later inspection or reuse.
 
 `spaces sandbox create` starts a long-lived container running `sleep infinity` so
@@ -1473,7 +1462,7 @@ delivery strategies per agent:
 - **Host binary.** Applies to standalone static and portable ELF CLIs: `claude`, `codex`,
   `antigravity`, `opencode`, `copilot`, `kimi`, `grok`, `kilo`, and `fx`. Resolve the
   configured host binary with `filepath.EvalSymlinks`, copy it into
-  `$HOME/.harness/sandbox-cache/bins/` keyed by path, size, and mtime, and mount the
+  `$HOME/.spaces/sandbox-cache/bins/` keyed by path, size, and mtime, and mount the
   cached file read-only at `/opt/harness/bin/<agent>`. Set `DISABLE_AUTOUPDATER=1` where
   supported so the agent does not try to update a read-only binary.
 - **Host directory.** Applies to relocatable shell and Node packages: `pi`, `mcode`,
@@ -1494,7 +1483,7 @@ Resolve profiles through `profiles.Resolve` and handle credentials in two paths 
   the host. Because `model-router` binds to `127.0.0.1:4000` and host firewalls such as
   Fedora `firewalld` block container traffic to `docker0`, `spaces` avoids exposing the
   router over TCP. Instead, `spaces` runs a host-side Unix socket forwarder at
-  `$HOME/.harness/sandboxes/<id>/router.sock` that connects to the host router
+  `$HOME/.spaces/sandboxes/<id>/router.sock` that connects to the host router
   address and mounts it at `/run/harness/router.sock`. A mounted shim subcommand,
   `spaces __sandbox-exec`, starts a local listener on container `127.0.0.1:4000` that
   forwards to `/run/harness/router.sock`, then executes the agent. This works with any
@@ -1502,7 +1491,7 @@ Resolve profiles through `profiles.Resolve` and handle credentials in two paths 
 - **Direct and OAuth profiles.** When `Profile.Router` is false, `spaces` reads
   `AuthFiles`, `ShadowSubdir`, and `AuthFileOnly` from `profiles.OverlayLayout` and
   copies only real auth files from the host profile's `ShadowHome` into
-  `$HOME/.harness/sandboxes/<id>/profile/` with mode `0700`. `spaces` skips host
+  `$HOME/.spaces/sandboxes/<id>/profile/` with mode `0700`. `spaces` skips host
   symlinks in `ShadowHome` because their host targets do not exist inside the container.
   Mounting the staged directory rather than individual files lets OAuth token refreshes
   call `rename` without failing with `EBUSY`. Refreshed tokens stay inside the sandbox
@@ -1540,9 +1529,9 @@ observability and lifecycle controls as host-native panes:
   socket, and inject container-scoped hook metadata (`TMUX_PANE`, `SPACES_SESSION`,
   `HARNESS_SANDBOX_ID`, `HARNESS_SANDBOX_NAME`, `HARNESS_SANDBOX_IMAGE`,
   `HARNESS_PROFILE`) into `spaces __sandbox-exec`. Inside the container, agent hook
-  callbacks and OSC 7501 sequences pass through to the host pane so `tmux-spaces` receives
+  callbacks and OSC 7501 sequences pass through to the host pane so `spacesd` receives
   live `working`, `blocked` (`permission`/`question`/`auth`), `done`, `failed`, tool
-  activity, subagent trees, and turn timings—never relying solely on outer container exit
+  activity, subagent trees, and turn timings without relying solely on outer container exit
   codes.
 - **Pane metadata & badges.** When `spaces sandbox run` or `exec` launches inside tmux,
   set per-pane `@spaces_sandbox` / `@spaces_sandbox_image` options (cleared on exit) so
@@ -1569,7 +1558,7 @@ Keep the sandbox subsystem in the root module with no new `go.mod` dependencies.
 ```text
 internal/harness/sandbox/
   docker.go      DockerRunner interface and exec implementation
-  store.go       Staged state under $HOME/.harness/sandboxes/<name>/
+  store.go       Staged state under $HOME/.spaces/sandboxes/<name>/
   binary.go      Host binary, host directory, and image delivery strategies
   credproj.go    One-way profile auth copy from OverlayLayout and ShadowEnvMap
   resolve.go     Container-scoped translation over agents.Resolve
@@ -1628,10 +1617,10 @@ scrapers as a zero-config fallback.
 
 What companion plugins unlock:
 
-- **Exact `(tmux_pane <-> session_id)` binding.** Because the plugin runs inside the
-  harness process, it inherits `$TMUX_PANE` and knows the exact `session_id`—eliminating
-  `/proc` FD scanning and "most recent SQLite/JSONL row in CWD" collisions when multiple
-  panes run the same agent in the same repository.
+- **Exact `(tmux_pane, session_id)` binding.** Because the plugin runs inside the
+  agent process, it inherits `$TMUX_PANE` and knows the exact `session_id`. That removes
+  `/proc` FD scanning and CWD timestamp collisions when multiple panes run the same
+  agent in the same repository.
 - **Real-time context, token, and cost telemetry.** Plugins push `model`, `effort`,
   `context_tokens`, `context_window`, `usage`, `compaction_count`, `cost_usd`, and
   `turn_count` directly on every turn or step instead of polling and tailing multi-megabyte
@@ -1660,17 +1649,17 @@ contract:
     `background_tasks`, `subagents`.
   - **Metrics:** `model`, `effort`, `usage` (input, output, cache read/write, cost USD),
     `context_tokens`, `context_window`, `compaction_count`, `turn_count`.
-- **Tiered source precedence and fallback.** Do not delete the existing scrapers; layer
-  sources by authority and attribute every field for `ATT-10`:
-  1. **Companion plugin push (`plugin`)** — highest authority; while fresh for a pane,
-     `internal/model/telemetry.go` and `internal/model/arbitrate.go` skip JSONL/SQLite
-     scraping and screen-inferred `working`/`idle` transitions for that pane.
-  2. **Basic hooks / daemon SSE (`hook`, `daemon_sse`)** — existing structured feeds.
-  3. **External scrapers (`jsonl`, `sqlite`, `screen`)** — zero-config fallback for
-     uninstrumented harnesses or users who have not installed a companion plugin.
+- **Tiered source precedence and fallback.** Keep the existing scrapers, layer
+  sources by authority, and attribute every field for `ATT-10`:
+  1. **Companion plugin push (`plugin`).** Highest authority. While fresh for a pane,
+     `spacesd` skips JSONL or SQLite scraping and screen-inferred `working` or `idle`
+     transitions for that pane.
+  2. **Basic hooks and daemon SSE (`hook`, `daemon_sse`).** Existing structured feeds.
+  3. **External scrapers (`jsonl`, `sqlite`, `screen`).** Zero-config fallback for
+     uninstrumented agents or users who have not installed a companion plugin.
 - **Fail-open, non-blocking dispatch.** Companion plugins must never block a tool call or
-  crash a harness when `spacecore` is stopped or slow: use async fire-and-forget dispatch
-  with a short socket timeout (50–100 ms) and silently no-op when `$TMUX_PANE` is unset.
+  crash an agent when `spacesd` is stopped or slow. Use async fire-and-forget dispatch
+  with a 50 to 100 ms socket timeout and silently no-op when `$TMUX_PANE` is unset.
 - **Subagent isolation.** Tag child/subagent events with `parent_session_id` and
   `is_subagent: true` so a spawned subagent running in the same pane cannot overwrite the
   main session's `session_id`, `model`, or `context_tokens`.
@@ -1789,11 +1778,11 @@ Testing bar:
 project (`~/dev/router`).
 
 While `TEL-1` (§10.2) covers basic per-turn token and model accounting, `~/dev/router`
-(`routerd`) sits directly in the request/response path for every routed harness profile
+(`routerd`) sits directly in the request and response path for every routed agent profile
 across all four supported API dialects (OpenAI Chat, OpenAI Responses, Anthropic Messages,
-and Gemini). Communicating directly with `~/dev/router` unlocks rich, real-time execution
-state for routed panes—including harnesses that lack native companion plugins or rich hook
-APIs—without scraping terminal viewports or tailing multi-megabyte transcripts.
+and Gemini). Querying `~/dev/router` gives live execution state for routed panes,
+including agents that lack native companion plugins or rich hook APIs, without scraping
+terminal viewports or tailing multi-megabyte transcripts.
 
 ### 15.1 What `spaces` extracts from `~/dev/router`
 
@@ -1865,45 +1854,42 @@ Testing bar:
   without clearing an active hook or screen `blocked` (`permission`/`question`) state.
 
 
-## 16. Custom diff engine & popup (DIFF-1)
+## 16. Diff engine and popup (DIFF-1)
 
 **Proposed.**
 
-Add a dedicated diff viewer popup (`tmux-spaces diff`) powered by a custom pure-Go
-diffing engine built specifically for `tmux-spaces`, inspired by
-[diffs-rs](https://github.com/plannotator/diffs-rs) for the diff rendering/navigation
-architecture, [leaf](https://github.com/DeepanshuMishraa/leaf) for the coding-agent
-review loop, and [T3 Code](https://github.com/pingdotgg/t3code) for turn-scoped
-checkpoint diffs and source-control review workflows.
+Add a dedicated diff viewer popup (`spaces diff`) backed by `packages/spacesd/src/git/`
+and rendered in `crates/spaces-tui`, modeled after
+[diffs-rs](https://github.com/plannotator/diffs-rs) for diff rendering and navigation,
+[leaf](https://github.com/DeepanshuMishraa/leaf) for the coding-agent review loop, and
+[T3 Code](https://github.com/pingdotgg/t3code) for turn-scoped checkpoint diffs and
+source-control review workflows.
 
-### 16.1 Architecture & pure-Go diff engine
+### 16.1 Architecture and diff engine
 
-- **Native `git` CLI backend:** Keep `tmux-spaces` a single pure-Go binary with no CGo,
-  `libgit2`, or `go-git` dependency. Generate diffs and read blobs through `git`
-  (`git diff`, `git show`, `git write-tree`) so partial clones, LFS, `fsmonitor`, linked
-  worktrees, `includeIf`, rename detection, and `.gitattributes` work identically to the
-  user's environment.
-- **Interactive viewer (inspired by `diffs-rs`):** Collapsible changed-file directory tree
-  sidebar with `+/-` counters, split and unified layout toggle, line numbers, soft-wrap
-  with ANSI-aware row alignment (`charmbracelet/x/ansi`), lazy whole-file syntax
-  highlighting cached by blob SHA (`chroma/v2`), inline word-level change emphasis,
-  expandable unchanged context gaps loaded on demand, literal search (`/`), and mouse
-  support—all sharing `internal/tui/theme.go`.
-- **Agent review feedback loop (inspired by `leaf`):** Support inline line and range
+- **Native `git` CLI backend.** Generate diffs and read blobs through `git` (`git diff`,
+  `git show`, `git write-tree`) via `packages/spacesd/src/git/driver.ts` and
+  `diff-parser.ts` so partial clones, LFS, `fsmonitor`, linked worktrees, `includeIf`,
+  rename detection, and `.gitattributes` match the user's environment.
+- **Interactive Ratatui viewer (modeled after `diffs-rs`).** Collapsible changed-file
+  directory tree sidebar with `+/-` counters, split and unified layout toggle, line
+  numbers, soft-wrap, lazy whole-file syntax highlighting cached by blob SHA, inline
+  word-level change emphasis, expandable unchanged context gaps loaded on demand, literal
+  search (`/`), and mouse support, sharing `crates/spaces-tui/src/theme.rs`.
+- **Agent review feedback loop (modeled after `leaf`).** Support inline line and range
   comments that batch into a structured review payload and send back to the active coding
   agent pane as its next message (building on §2.3 / `TSK-3`).
 
-### 16.2 Turn, repo, harness, and model filtering
+### 16.2 Turn, repo, agent, and model filtering
 
-- **Filter bar in the popup:** Switch live between **Whole repo** (unstaged, staged, or
-  branch vs. base ref), **Last turn**, **By coding harness** (Claude Code, Codex,
-  OpenCode, Antigravity, Pi, etc.), **By model**, and **By pane/space** without leaving
-  the popup.
-- **Turn-boundary tree snapshots:** Capture lightweight unreferenced git tree snapshots on
-  turn start and turn end in `internal/hooks/core` using a temporary `GIT_INDEX_FILE` +
-  `git write-tree` (never mutating the working tree or real index), tagged in SQLite with
-  `(repo, session, pane, turn_id, harness, model, start_tree, end_tree, timestamp)`. Any
-  filter resolves cleanly to a `git diff <treeA> <treeB>` fed into the Go diff engine.
+- **Filter bar in the popup.** Switch live between whole repo (unstaged, staged, or
+  branch versus base ref), last turn, coding agent (Claude Code, Codex, OpenCode,
+  Antigravity, Pi), model, and pane or space without leaving the popup.
+- **Turn-boundary tree snapshots.** Capture lightweight unreferenced git tree snapshots on
+  turn start and turn end in `spacesd` using a temporary `GIT_INDEX_FILE` and
+  `git write-tree` without mutating the working tree or real index. Tag each snapshot in
+  SQLite with `(repo, session, pane, turn_id, agent, model, start_tree, end_tree, timestamp)`
+  so any filter resolves to `git diff <treeA> <treeB>`.
 [diffs-rs](https://github.com/plannotator/diffs-rs) ·
 [leaf](https://github.com/DeepanshuMishraa/leaf) ·
 [T3 Code source control](https://github.com/pingdotgg/t3code/blob/main/docs/user/source-control.md) ·
@@ -1911,24 +1897,23 @@ checkpoint diffs and source-control review workflows.
 [Task diff review (§2.3)](#23-diff-review-and-feedback-tsk-3)
 
 
-## 17. Rex-style command palette / dmenu (CMD-1)
+## 17. Command palette (CMD-1)
 
 **Proposed.**
 
-Add a fast, superlogical Rex-style command palette (`tmux-spaces palette`)—a single-key
-fuzzy dmenu overlay modeled after Rex's `Cmd+Shift+P` launcher—for immediate access to
-every `tmux-spaces` view and contextual action without memorizing separate prefix
-bindings.
+Add a fuzzy command palette (`spaces palette`) modeled after Rex's `Cmd+Shift+P` launcher
+so users can reach any `spaces` view or contextual action from one keybinding without
+memorizing separate prefix keys.
 
-- **Clean dmenu layout:** Single top fuzzy search input with right-aligned shortcut badge,
+- **Clean dmenu layout.** One top fuzzy search input with a right-aligned shortcut badge,
   followed by a ranked list of actions showing the command title on the left and a muted
-  description or keybinding hint on the right (e.g., `Spaces: Review Last Turn Diff`,
-  `Spaces: Review This Branch`, `Spaces: Open Attention Inbox`, `Spaces: Choose Agent…`,
+  description or keybinding hint on the right (such as `Spaces: Review Last Turn Diff`,
+  `Spaces: Review This Branch`, `Spaces: Open Attention Inbox`, `Spaces: Choose Agent`,
   `Spaces: Switch / Create Worktree`, `Spaces: Conversations`, `Spaces: Usage & Limits`,
-  `Spaces: Shared MCP & Skills`, `Spaces: Tabs Inspector`).
-- **Context-aware ranking & quick actions:** Prioritize actions relevant to the current
-  space, pane, git branch, and active harness (such as jumping to a blocked agent,
-  opening the last turn's diff, launching a profiled agent, or running a worktree action),
-  with recency/frecency sorting and instant `Enter` execution inside the popup.
+  `Spaces: Shared MCP & Skills`, and `Spaces: Tabs Inspector`).
+- **Context-aware ranking and quick actions.** Prioritize actions relevant to the current
+  space, pane, git branch, and active agent (such as jumping to a blocked agent, opening
+  the last turn's diff, launching a profiled agent, or running a worktree action), with
+  frecency sorting and immediate `Enter` execution inside the popup.
 [leaf Rex command palette](https://github.com/DeepanshuMishraa/leaf#rex) ·
 [Unified search (§1.12)](#112-search-across-panes-conversations-and-worktrees-nav-1)
