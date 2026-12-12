@@ -64,6 +64,10 @@ export interface MaterializeProfileOverlayOptions {
   enforcePermissions?: boolean;
   /** Optional explicit dotfiles root override; otherwise uses `resolveDotfilesRoots`. */
   dotfilesRoots?: readonly string[];
+  /** Canonical agent ID used to look up per-agent keys in `extraOverlaySources`. */
+  agent?: string;
+  /** Optional extra overlay source overrides keyed by `<agent>/<shadowRel>` or `<shadowRel>`. */
+  extraOverlaySources?: Record<string, string>;
 }
 
 export interface MaterializeProfileOverlayResult {
@@ -276,13 +280,64 @@ function walkAndPruneDangling(
   }
 }
 
+function resolveExtraOverlaySource(
+  shadowRel: string,
+  realHome: string,
+  agent?: string,
+  extraOverlaySources?: Record<string, string>,
+): string | undefined {
+  if (!extraOverlaySources) {
+    return undefined;
+  }
+  const normShadowRel = normalizeRelPath(shadowRel);
+  const normAgent = agent?.trim().toLowerCase();
+  const lookupKeys: string[] = [];
+  if (normAgent) {
+    if (normShadowRel) {
+      lookupKeys.push(`${normAgent}/${normShadowRel}`);
+    }
+    lookupKeys.push(`${normAgent}/${shadowRel}`);
+  }
+  if (normShadowRel) {
+    lookupKeys.push(normShadowRel);
+  }
+  lookupKeys.push(shadowRel);
+
+  for (const key of lookupKeys) {
+    const raw = extraOverlaySources[key];
+    if (typeof raw !== "string") {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const expanded = expandHomePath(trimmed, realHome);
+    return path.isAbsolute(expanded) || !realHome
+      ? path.resolve(expanded)
+      : path.resolve(realHome, expanded);
+  }
+  return undefined;
+}
+
 function resolveSharedTarget(
   link: SharedConfigLink,
   realHome: string,
   dotfilesRoots: readonly string[],
   destPath: string,
+  agent?: string,
+  extraOverlaySources?: Record<string, string>,
 ): { target: string; isDir: boolean } | null {
   const candidates: string[] = [];
+  const extraSource = resolveExtraOverlaySource(
+    link.shadowRel,
+    realHome,
+    agent,
+    extraOverlaySources,
+  );
+  if (extraSource) {
+    candidates.push(extraSource);
+  }
   if (link.homeRel && realHome) {
     candidates.push(path.join(realHome, link.homeRel));
   }
@@ -385,7 +440,14 @@ export function materializeProfileOverlay(
       continue;
     }
 
-    const resolved = resolveSharedTarget(link, realHome, dotfilesRoots, dest);
+    const resolved = resolveSharedTarget(
+      link,
+      realHome,
+      dotfilesRoots,
+      dest,
+      opts.agent,
+      opts.extraOverlaySources,
+    );
     if (!resolved) {
       continue;
     }

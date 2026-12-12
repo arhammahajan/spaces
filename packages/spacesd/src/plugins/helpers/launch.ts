@@ -86,9 +86,17 @@ export function buildStandardInteractiveLaunch(
   const spacesDir =
     req.spacesDir ?? pluginDefaults?.spacesDir ?? defaultSpacesDir(baseHome, reqEnv);
 
+  const userConfig = loadSpacesConfig({
+    homeDir: baseHome,
+    spacesDir,
+    env: reqEnv,
+  });
+  const defaultRouter = userConfig.profiles.defaultRouter ?? true;
+
   const { profile } = loadEffectiveProfileConfig(spec.id, req.profile, {
     homeDir: baseHome,
     spacesDir,
+    defaultRouter,
   });
   if (profile && !profile.enabled) {
     throw new Error(`profile disabled for ${spec.id}: ${req.profile || "default"}`);
@@ -129,12 +137,6 @@ export function buildStandardInteractiveLaunch(
       : shadowHome;
   }
 
-  const userConfig = loadSpacesConfig({
-    homeDir: baseHome,
-    spacesDir,
-    env: reqEnv,
-  });
-  const defaultRouter = userConfig.profiles.defaultRouter ?? true;
   const routerEnabled =
     req.noRouter === true ? false : (profile ? profile.router : defaultRouter);
   if (routerEnabled) {
@@ -148,6 +150,9 @@ export function buildStandardInteractiveLaunch(
     const router = loadRouterConfig({
       env: routerEnvInput,
       xdgConfigHome,
+      ...(userConfig.profiles.routerEnvFile
+        ? { routerEnvFile: userConfig.profiles.routerEnvFile }
+        : {}),
     });
     if (cfg.routerEnv) {
       Object.assign(env, cfg.routerEnv(router, baseHome, reqEnv, spacesDir));
@@ -197,6 +202,7 @@ export function buildStandardInteractiveLaunch(
     cwd: req.cwd,
     ...(shadowHome ? { shadowHome } : {}),
     ...(profile?.overlay !== undefined ? { overlay: profile.overlay } : {}),
+    ...(profile?.isolationMode ? { isolationMode: profile.isolationMode } : {}),
   };
 
   return cfg.customize ? cfg.customize(out, req, routerEnabled) : out;
@@ -228,6 +234,10 @@ export function prepareStandardProfileHome(
       env: ctx.env,
       overlay: ctx.launch.overlay,
       dotfilesRoots,
+      agent: spec.id,
+      ...(userConfig.profiles.extraOverlaySources
+        ? { extraOverlaySources: userConfig.profiles.extraOverlaySources }
+        : {}),
       ...(spec.profileLayout?.privateFiles
         ? { privateFiles: spec.profileLayout.privateFiles }
         : {}),

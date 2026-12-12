@@ -544,4 +544,72 @@ describe("FsProfileStore", () => {
     });
     expect(storeResolver.validate({ agent: "mystery" })).toEqual([]);
   });
+
+  test("validate checks plugin-specific privateFiles and custom shadow_home_path / home_path directories", () => {
+    const home = makeTempDir("profile-store-custom-home-");
+    const spacesDir = path.join(home, ".spaces");
+    const customShadow = path.join(home, "custom-codex-shadow");
+    const customHome = path.join(home, "custom-codex-home");
+    mkdirSync(customShadow, { recursive: true, mode: 0o700 });
+    mkdirSync(customHome, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      chmodSync(customShadow, 0o755);
+    }
+
+    const profDir = path.join(spacesDir, "profiles", "codex", "custom");
+    writeFile(
+      path.join(profDir, "profile.json"),
+      JSON.stringify({
+        agent: "codex",
+        shadow_home_path: customShadow,
+        home_path: customHome,
+      }),
+    );
+    if (process.platform !== "win32") {
+      chmodSync(profDir, 0o700);
+    }
+
+    const sharedModelsCache = path.join(home, "shared-models-cache.json");
+    writeFile(sharedModelsCache, "{}");
+    symlinkSync(sharedModelsCache, path.join(customShadow, "models_cache.json"));
+    symlinkSync(path.join(home, "missing-target"), path.join(customHome, "dangling-link"));
+
+    const store = createProfileStore({
+      homeDir: home,
+      spacesDir,
+      privateFilesForAgent: (agent) =>
+        agent === "codex" ? ["models_cache.json"] : undefined,
+    });
+
+    const diags = store.validate({ agent: "codex", name: "custom" });
+    expect(diags).toContainEqual(
+      expect.objectContaining({
+        agent: "codex",
+        name: "custom",
+        path: path.join(customShadow, "models_cache.json"),
+        severity: "error",
+        code: "symlinked_auth_file",
+      }),
+    );
+    expect(diags).toContainEqual(
+      expect.objectContaining({
+        agent: "codex",
+        name: "custom",
+        path: path.join(customHome, "dangling-link"),
+        severity: "warning",
+        code: "dangling_symlink",
+      }),
+    );
+    if (process.platform !== "win32") {
+      expect(diags).toContainEqual(
+        expect.objectContaining({
+          agent: "codex",
+          name: "custom",
+          path: customShadow,
+          severity: "warning",
+          code: "insecure_permissions",
+        }),
+      );
+    }
+  });
 });

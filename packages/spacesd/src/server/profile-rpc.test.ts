@@ -421,6 +421,80 @@ describe("profile-rpc", () => {
       expect(overridden.profile.router).toBe(false);
     });
 
+    test("preserves existing optional fields, env, and prepend_args on partial updates", () => {
+      const { store } = makeMockStore({
+        initial: [
+          {
+            agent: "claude",
+            name: "work",
+            displayName: "Work",
+            enabled: false,
+            kind: "api_key",
+            isolationMode: "credential_only",
+            router: true,
+            overlay: false,
+            binaryPath: "/opt/bin/claude",
+            homePath: "/tmp/custom-home",
+            shadowHomePath: "/tmp/custom-shadow",
+            env: { ANTHROPIC_API_KEY: "sk-keep", CUSTOM: "yes" },
+            prependArgs: ["--model", "sonnet"],
+          },
+        ],
+      });
+
+      const updated = handleProfileRpc(
+        "profile.upsert",
+        { agent: "claude", name: "work", display_name: "Renamed Work" },
+        store,
+      );
+      expect(updated).toEqual({
+        profile: {
+          agent: "claude",
+          name: "work",
+          display_name: "Renamed Work",
+          enabled: false,
+          kind: "api_key",
+          isolation_mode: "credential_only",
+          router: true,
+          overlay: false,
+          binary_path: "/opt/bin/claude",
+          home_path: "/tmp/custom-home",
+          shadow_home_path: "/tmp/custom-shadow",
+          env: { ANTHROPIC_API_KEY: "sk-keep", CUSTOM: "yes" },
+          prepend_args: ["--model", "sonnet"],
+        },
+      });
+
+      const replacedEnvAndArgs = handleProfileRpc(
+        "profile.upsert",
+        {
+          agent: "claude",
+          name: "work",
+          enabled: true,
+          env: { ONLY_THIS: "1" },
+          prepend_args: [],
+        },
+        store,
+      );
+      expect(replacedEnvAndArgs).toEqual({
+        profile: {
+          agent: "claude",
+          name: "work",
+          display_name: "Renamed Work",
+          enabled: true,
+          kind: "api_key",
+          isolation_mode: "credential_only",
+          router: true,
+          overlay: false,
+          binary_path: "/opt/bin/claude",
+          home_path: "/tmp/custom-home",
+          shadow_home_path: "/tmp/custom-shadow",
+          env: { ONLY_THIS: "1" },
+          prepend_args: [],
+        },
+      });
+    });
+
     test("falls back to saved record if store.get returns null after upsert", () => {
       const { store } = makeMockStore({ skipStoreAfterUpsert: true });
       const res = handleProfileRpc(

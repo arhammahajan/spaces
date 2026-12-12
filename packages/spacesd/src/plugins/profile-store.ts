@@ -18,6 +18,7 @@ import { SPACES_CONFIG_DIR_NAME } from "@spaces/types";
 import {
   defaultSpacesDir,
   isRecord,
+  isSharedDefaultHomePath,
   nonEmptyString,
   normalizeProfileObject,
   parseQualifiedProfileRef,
@@ -43,6 +44,7 @@ export interface ProfileStoreOptions {
   spacesDir?: string;
   env?: Record<string, string | undefined>;
   knownAgents?: KnownAgentsMatcher;
+  privateFilesForAgent?: (agent: string) => readonly string[] | undefined;
 }
 
 export interface ListProfilesOptions {
@@ -199,10 +201,21 @@ function validateJsonFields(
   return diagnostics;
 }
 
+function normalizePrivateEntry(raw: string): string {
+  const trimmed = raw.trim().replaceAll("\\", "/");
+  if (!trimmed) {
+    return "";
+  }
+  const normalized = path.posix.normalize(trimmed).replace(/^\/+/, "").replace(/\/+$/, "");
+  return normalized === "." ? "" : normalized;
+}
+
 function scanHomeSymlinks(
   dir: string,
+  rootHome: string,
   agent: string,
   name: string,
+  privateFiles: ReadonlySet<string>,
   diagnostics: ProfileDiagnostic[],
 ): void {
   let entries: Dirent[];
@@ -217,7 +230,8 @@ function scanHomeSymlinks(
   for (const entry of entries) {
     const entryPath = path.join(dir, entry.name);
     if (entry.isSymbolicLink()) {
-      if (AUTH_FILE_NAMES.has(entry.name)) {
+      const relPosix = normalizePrivateEntry(path.relative(rootHome, entryPath));
+      if ((relPosix && privateFiles.has(relPosix)) || privateFiles.has(entry.name)) {
         diagnostics.push({
           agent,
           name,
@@ -243,8 +257,69 @@ function scanHomeSymlinks(
     }
 
     if (entry.isDirectory()) {
-      scanHomeSymlinks(entryPath, agent, name, diagnostics);
+      scanHomeSymlinks(entryPath, rootHome, agent, name, privateFiles, diagnostics);
     }
+  }
+}
+
+function inspectProfileHomeDir(
+  targetHome: string,
+  agent: string,
+  name: string,
+  privateFiles: ReadonlySet<string>,
+  diagnostics: ProfileDiagnostic[],
+  inspectedHomes: Set<string>,
+): void {
+  const resolved = path.resolve(targetHome);
+  if (inspectedHomes.has(resolved)) {
+    return;
+  }
+  inspectedHomes.add(resolved);
+
+  if (!lstatExists(targetHome)) {
+    return;
+  }
+
+  if (process.platform !== "win32") {
+    try {
+      const homeLstat = lstatSync(targetHome);
+      if (!homeLstat.isSymbolicLink() && homeLstat.isDirectory()) {
+        if ((homeLstat.mode & 0o077) !== 0) {
+          diagnostics.push({
+            agent,
+            name,
+            path: targetHome,
+            severity: "warning",
+            code: "insecure_permissions",
+            message: `Profile home directory has overly permissive mode (${(homeLstat.mode & 0o777).toString(8)})`,
+          });
+        }
+      }
+    } catch {
+      // Ignore stat errors.
+    }
+  }
+
+  try {
+    const homeLstat = lstatSync(targetHome);
+    if (homeLstat.isSymbolicLink()) {
+      try {
+        statSync(targetHome);
+      } catch {
+        diagnostics.push({
+          agent,
+          name,
+          path: targetHome,
+          severity: "warning",
+          code: "dangling_symlink",
+          message: "Dangling symlink for profile home directory",
+        });
+      }
+    } else if (homeLstat.isDirectory()) {
+      scanHomeSymlinks(targetHome, targetHome, agent, name, privateFiles, diagnostics);
+    }
+  } catch {
+    // Ignore lstat errors.
   }
 }
 
@@ -270,6 +345,7 @@ export class FsProfileStore implements ProfileStore {
   readonly realHome: string;
   readonly spacesDir: string;
   private readonly knownAgents?: KnownAgentsMatcher;
+  private readonly privateFilesForAgent?: (agent: string) => readonly string[] | undefined;
 
   constructor(opts?: ProfileStoreOptions) {
     const env = opts?.env ?? process.env;
@@ -283,6 +359,21 @@ export class FsProfileStore implements ProfileStore {
         ? path.join(this.realHome, SPACES_CONFIG_DIR_NAME)
         : defaultSpacesDir(this.realHome, env));
     this.knownAgents = opts?.knownAgents;
+    this.privateFilesForAgent = opts?.privateFilesForAgent;
+  }
+
+  private buildPrivateFileSet(agent: string): ReadonlySet<string> {
+    const set = new Set<string>(AUTH_FILE_NAMES);
+    const pluginFiles = this.privateFilesForAgent?.(agent);
+    if (pluginFiles) {
+      for (const file of pluginFiles) {
+        const normalized = normalizePrivateEntry(file);
+        if (normalized) {
+          set.add(normalized);
+        }
+      }
+    }
+    return set;
   }
 
   private profilesRoot(): string {
@@ -579,9 +670,6 @@ export class FsProfileStore implements ProfileStore {
           }
         }
 
-        const homeDir = path.join(profileDir, "home");
-        const homeExists = lstatExists(homeDir);
-
         if (process.platform !== "win32") {
           try {
             const dirStat = statSync(profileDir);
@@ -598,49 +686,50 @@ export class FsProfileStore implements ProfileStore {
           } catch {
             // Ignore stat errors on transient paths.
           }
-
-          if (homeExists) {
-            try {
-              const homeLstat = lstatSync(homeDir);
-              if (!homeLstat.isSymbolicLink() && homeLstat.isDirectory()) {
-                if ((homeLstat.mode & 0o077) !== 0) {
-                  diagnostics.push({
-                    agent: normAgent,
-                    name: profileName,
-                    path: homeDir,
-                    severity: "warning",
-                    code: "insecure_permissions",
-                    message: `Profile home directory has overly permissive mode (${(homeLstat.mode & 0o777).toString(8)})`,
-                  });
-                }
-              }
-            } catch {
-              // Ignore stat errors.
-            }
-          }
         }
 
-        if (homeExists) {
-          try {
-            const homeLstat = lstatSync(homeDir);
-            if (homeLstat.isSymbolicLink()) {
-              try {
-                statSync(homeDir);
-              } catch {
-                diagnostics.push({
-                  agent: normAgent,
-                  name: profileName,
-                  path: homeDir,
-                  severity: "warning",
-                  code: "dangling_symlink",
-                  message: "Dangling symlink for profile home directory",
-                });
-              }
-            } else if (homeLstat.isDirectory()) {
-              scanHomeSymlinks(homeDir, normAgent, profileName, diagnostics);
-            }
-          } catch {
-            // Ignore lstat errors.
+        const privateFiles = this.buildPrivateFileSet(normAgent);
+        const inspectedHomes = new Set<string>([path.resolve(profileDir)]);
+        const homeDir = path.join(profileDir, "home");
+        inspectProfileHomeDir(
+          homeDir,
+          normAgent,
+          profileName,
+          privateFiles,
+          diagnostics,
+          inspectedHomes,
+        );
+
+        if (parsedDoc) {
+          const normalized = normalizeProfileObject(
+            parsedDoc,
+            normAgent,
+            profileName,
+            this.realHome,
+            this.spacesDir,
+          );
+          if (normalized.shadowHomePath) {
+            inspectProfileHomeDir(
+              normalized.shadowHomePath,
+              normAgent,
+              profileName,
+              privateFiles,
+              diagnostics,
+              inspectedHomes,
+            );
+          }
+          if (
+            normalized.homePath &&
+            !isSharedDefaultHomePath(normAgent, normalized.homePath, this.realHome)
+          ) {
+            inspectProfileHomeDir(
+              normalized.homePath,
+              normAgent,
+              profileName,
+              privateFiles,
+              diagnostics,
+              inspectedHomes,
+            );
           }
         }
       }

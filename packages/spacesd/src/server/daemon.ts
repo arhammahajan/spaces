@@ -1802,6 +1802,8 @@ export class SpacesDaemon {
         const profileStore = createProfileStore({
           spacesDir: this.spacesDir,
           knownAgents: (agent) => this.plugins.get(agent)?.spec.id,
+          privateFilesForAgent: (agent) =>
+            this.plugins.get(agent)?.spec.profileLayout?.privateFiles,
         });
         try {
           return handleProfileRpc(method, params, profileStore, {
@@ -1819,6 +1821,7 @@ export class SpacesDaemon {
           thread_id?: string;
           target_profile?: string;
           overwrite?: boolean;
+          force?: boolean;
         }>(params, "profile.transfer_session params required");
         const threadId = requireNonEmptyString(
           p.thread_id,
@@ -1829,7 +1832,14 @@ export class SpacesDaemon {
           "profile.transfer_session requires target_profile",
         );
         const overwrite = Boolean(p.overwrite);
+        const force = Boolean(p.force);
         const thread = this.requireThread(threadId);
+        if (thread.pty_id && this.activePtys.has(thread.pty_id) && !force) {
+          throw new RpcFailure(
+            RPC_INVALID_PARAMS,
+            `thread ${threadId} has a live running session; stop it before transferring profiles or pass force=true`,
+          );
+        }
         const plugin = this.plugins.get(thread.agent);
         if (!plugin || !plugin.transferSession) {
           throw new RpcFailure(

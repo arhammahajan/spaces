@@ -653,6 +653,66 @@ describe("AntigravityPlugin", () => {
     expect(direct.argv).not.toContain("--settings");
   });
 
+  test("honors config.json defaultRouter=false and routerEnvFile in buildInteractiveLaunch", () => {
+    const customRouterEnv = path.join(homeDir, "custom-agy-router.env");
+    mkdirSync(path.dirname(customRouterEnv), { recursive: true });
+    writeFileSync(
+      customRouterEnv,
+      [
+        "MODEL_ROUTER_URL=http://127.0.0.1:4777",
+        "MODEL_ROUTER_API_KEY=custom-agy-key",
+      ].join("\n"),
+    );
+    mkdirSync(spacesDir, { recursive: true });
+    writeFileSync(
+      path.join(spacesDir, "config.json"),
+      JSON.stringify({
+        profiles: {
+          defaultRouter: false,
+          routerEnvFile: "~/custom-agy-router.env",
+        },
+      }),
+    );
+    const omittedDir = path.join(spacesDir, "profiles", "antigravity", "omitted");
+    mkdirSync(omittedDir, { recursive: true });
+    writeFileSync(
+      path.join(omittedDir, "profile.json"),
+      JSON.stringify({ agent: "antigravity" }),
+    );
+    const routedDir = path.join(spacesDir, "profiles", "antigravity", "routed");
+    mkdirSync(routedDir, { recursive: true });
+    writeFileSync(
+      path.join(routedDir, "profile.json"),
+      JSON.stringify({ agent: "antigravity", router: true }),
+    );
+
+    const plugin = new AntigravityPlugin({ homeDir, spacesDir });
+    const bareLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      env: { HOME: homeDir },
+    });
+    expect(bareLaunch.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+    expect(bareLaunch.shadowHome).toBeUndefined();
+
+    const omittedLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      profile: "omitted",
+      env: { HOME: homeDir },
+    });
+    expect(omittedLaunch.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+    expect(omittedLaunch.shadowHome).toBe(
+      path.join(spacesDir, "profiles", "antigravity", "omitted", "home"),
+    );
+
+    const routedLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      profile: "routed",
+      env: { HOME: homeDir },
+    });
+    expect(routedLaunch.env.GOOGLE_GEMINI_BASE_URL).toBe("http://127.0.0.1:4777");
+    expect(routedLaunch.env.GEMINI_API_KEY).toBe("custom-agy-key");
+  });
+
   test("SQLite conversation_summaries.db listing and resolveVendorSession", () => {
     const plugin = new AntigravityPlugin({ homeDir, spacesDir });
     const dbPath = antigravitySummaryDbPath(homeDir);

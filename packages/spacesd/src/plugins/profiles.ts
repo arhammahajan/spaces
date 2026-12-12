@@ -33,12 +33,14 @@ export interface RouterConfig {
 export interface LoadRouterConfigOptions {
   env?: Record<string, string | undefined>;
   xdgConfigHome?: string;
+  routerEnvFile?: string;
 }
 
 export interface LoadProfileConfigOptions {
   homeDir?: string;
   spacesDir?: string;
   env?: Record<string, string | undefined>;
+  defaultRouter?: boolean;
 }
 
 export const VALID_PROFILE_KINDS: ReadonlySet<ProfileKind> = new Set([
@@ -262,8 +264,10 @@ function resolveXdgConfigHome(
 export function loadRouterConfig(opts?: LoadRouterConfigOptions): RouterConfig {
   const env = opts?.env ?? process.env;
   const realHome = realHomeDir(env.HOME, env);
-  const configHome = resolveXdgConfigHome(opts, env, realHome);
-  const envFilePath = path.join(configHome, "ai", "model-router.env");
+  const explicitEnvFile = (opts?.routerEnvFile ?? "").trim();
+  const envFilePath = explicitEnvFile
+    ? expandHomePath(explicitEnvFile, realHome)
+    : path.join(resolveXdgConfigHome(opts, env, realHome), "ai", "model-router.env");
 
   let fileEnv: Record<string, string> = {};
   if (existsSync(envFilePath)) {
@@ -321,6 +325,7 @@ export function normalizeProfileObject(
   name: string,
   realHome: string,
   defaultShadowBase: string,
+  defaultRouter = true,
 ): HarnessProfileConfig {
   const resolvedAgent = nonEmptyString(raw.agent)?.toLowerCase() ?? agent;
   const resolvedName = nonEmptyString(raw.name) ?? name;
@@ -353,7 +358,7 @@ export function normalizeProfileObject(
 
   const env = normalizeStringMap(raw.env);
   const prependArgs = normalizeStringArray(raw.prepend_args);
-  const router = typeof raw.router === "boolean" ? raw.router : true;
+  const router = typeof raw.router === "boolean" ? raw.router : defaultRouter;
   const overlay = typeof raw.overlay === "boolean" ? raw.overlay : undefined;
 
   const rawKind = nonEmptyString(raw.kind);
@@ -460,7 +465,14 @@ export function loadProfileConfig(
   if (!spacesDoc) {
     return null;
   }
-  return normalizeProfileObject(spacesDoc, ref.agent, ref.name, realHome, spacesDir);
+  return normalizeProfileObject(
+    spacesDoc,
+    ref.agent,
+    ref.name,
+    realHome,
+    spacesDir,
+    opts?.defaultRouter ?? true,
+  );
 }
 
 const DEFAULT_SHARED_HOME_RELS: Record<string, { base: "home" | "data"; rel: string }> = {
@@ -492,6 +504,7 @@ export function isDotfilesPath(
   candidatePath: string,
   realHome: string,
   env: Record<string, string | undefined> = process.env,
+  extraRoots?: readonly string[],
 ): boolean {
   const trimmed = candidatePath.trim();
   if (!trimmed || !realHome) {
@@ -507,6 +520,14 @@ export function isDotfilesPath(
   const envDots = (env.DOTFILES_DIR ?? "").trim();
   if (envDots) {
     dotsRoots.add(path.resolve(expandHomePath(envDots, realHome)));
+  }
+  if (extraRoots) {
+    for (const root of extraRoots) {
+      const trimmedRoot = root.trim();
+      if (trimmedRoot) {
+        dotsRoots.add(path.resolve(expandHomePath(trimmedRoot, realHome)));
+      }
+    }
   }
   for (const root of dotsRoots) {
     const normRoot = path.resolve(root);

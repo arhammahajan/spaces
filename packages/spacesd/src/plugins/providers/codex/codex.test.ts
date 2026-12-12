@@ -311,6 +311,56 @@ describe("CodexPlugin buildInteractiveLaunch", () => {
       spy.mockRestore();
     }
   });
+
+  test("honors config.json defaultRouter=false and routerEnvFile in buildInteractiveLaunch", () => {
+    const home = makeTempDir("codex-config-json-");
+    const spacesDir = path.join(home, ".spaces");
+    writeFile(
+      path.join(home, "custom-codex-router.env"),
+      [
+        "MODEL_ROUTER_URL=http://127.0.0.1:4888",
+        "MODEL_ROUTER_API_KEY=custom-codex-key",
+      ].join("\n"),
+    );
+    writeFile(
+      path.join(spacesDir, "config.json"),
+      JSON.stringify({
+        profiles: {
+          defaultRouter: false,
+          routerEnvFile: "~/custom-codex-router.env",
+        },
+      }),
+    );
+    writeFile(
+      path.join(spacesDir, "profiles", "codex", "omitted", "profile.json"),
+      JSON.stringify({ agent: "codex" }),
+    );
+    writeFile(
+      path.join(spacesDir, "profiles", "codex", "routed", "profile.json"),
+      JSON.stringify({ agent: "codex", router: true }),
+    );
+
+    const plugin = new CodexPlugin({ homeDir: home, spacesDir });
+    const bareLaunch = plugin.buildInteractiveLaunch({ cwd: "/repo", env: {} });
+    expect(bareLaunch.env.MODEL_ROUTER_API_KEY).toBeUndefined();
+    expect(bareLaunch.unsetEnv).toContain("OPENAI_API_KEY");
+
+    const omittedLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "omitted",
+      env: {},
+    });
+    expect(omittedLaunch.env.MODEL_ROUTER_API_KEY).toBeUndefined();
+    expect(omittedLaunch.argv).not.toContain('model_provider="model_router"');
+
+    const routedLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "routed",
+      env: {},
+    });
+    expect(routedLaunch.env.MODEL_ROUTER_API_KEY).toBe("custom-codex-key");
+    expect(routedLaunch.argv).toContain('model_providers.model_router.base_url="http://127.0.0.1:4888/v1"');
+  });
 });
 
 describe("prepareCodexAuthOverlay", () => {

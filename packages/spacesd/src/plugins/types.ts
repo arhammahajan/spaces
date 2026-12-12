@@ -72,6 +72,7 @@ export interface InteractiveLaunchSpec {
   shadowHome?: string;
   configDir?: string;
   overlay?: boolean;
+  isolationMode?: ProfileIsolationMode;
 }
 
 export interface SharedHomeRel {

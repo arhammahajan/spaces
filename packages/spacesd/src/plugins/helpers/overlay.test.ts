@@ -399,4 +399,37 @@ describe("helpers/overlay", () => {
     expect(result.linked).toEqual([]);
     expect(() => lstatSync(outsidePath)).toThrow();
   });
+
+  test("prefers extraOverlaySources (<agent>/<shadowRel> then <shadowRel>) over homeRel and dotfilesRel", () => {
+    const homeFile = path.join(realHome, ".claude", "settings.json");
+    const agentOverride = path.join(tmpRoot, "overrides", "claude-settings.json");
+    const genericOverride = path.join(tmpRoot, "overrides", "generic-mcp.json");
+    writeFile(homeFile, '{"source":"home"}');
+    writeFile(agentOverride, '{"source":"agent-override"}');
+    writeFile(genericOverride, '{"source":"generic-override"}');
+
+    const links: SharedConfigLink[] = [
+      { shadowRel: path.join(".claude", "settings.json"), homeRel: path.join(".claude", "settings.json") },
+      { shadowRel: path.join(".claude", "mcp.json"), dotfilesRel: path.join("claude", ".claude", "mcp.json") },
+    ];
+
+    const result = materializeProfileOverlay({
+      shadowHome,
+      realHome,
+      links,
+      agent: "claude",
+      extraOverlaySources: {
+        "claude/.claude/settings.json": agentOverride,
+        ".claude/settings.json": genericOverride,
+        ".claude/mcp.json": genericOverride,
+      },
+      env: {},
+    });
+
+    const settingsDest = path.join(shadowHome, ".claude", "settings.json");
+    const mcpDest = path.join(shadowHome, ".claude", "mcp.json");
+    expect(result.linked).toEqual([settingsDest, mcpDest]);
+    expect(readlinkSync(settingsDest)).toBe(realpathSync(agentOverride));
+    expect(readlinkSync(mcpDest)).toBe(realpathSync(genericOverride));
+  });
 });

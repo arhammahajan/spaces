@@ -1,5 +1,4 @@
 import {
-  chmodSync,
   closeSync,
   existsSync,
   lstatSync,
@@ -7,13 +6,8 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
   readSync,
-  realpathSync,
-  rmdirSync,
   statSync,
-  symlinkSync,
-  unlinkSync,
 } from "node:fs";
 import * as path from "node:path";
 import {
@@ -36,7 +30,9 @@ import {
   scanJsonlFileIncremental,
   sha256Fingerprint,
 } from "../../../telemetry/helpers";
+import { loadSpacesConfig, resolveConfiguredDotfilesRoots } from "../../config";
 import { prepareStandardProfileHome } from "../../helpers/launch";
+import { materializeProfileOverlay, type SharedConfigLink } from "../../helpers/overlay";
 import { transferCodexSession } from "../../helpers/transfer";
 import {
   defaultSpacesDir,
@@ -700,15 +696,6 @@ const CODEX_SHARED_DIRS = [
 ] as const;
 const CODEX_SHARED_FILES = ["config.toml", "hooks.json"] as const;
 const CODEX_PRIVATE_FILES = ["auth.json", "auth.lock", "models_cache.json"] as const;
-const CODEX_PRIVATE_FILE_SET = new Set<string>(CODEX_PRIVATE_FILES);
-
-function isEmptyDir(dirPath: string): boolean {
-  try {
-    return readdirSync(dirPath).length === 0;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Prepares an auth-isolated Codex shadow home (`0o700`) by symlinking shared
@@ -718,6 +705,9 @@ function isEmptyDir(dirPath: string): boolean {
 export function prepareCodexAuthOverlay(opts: {
   shadowHome: string;
   realHome: string;
+  env?: Record<string, string | undefined>;
+  dotfilesRoots?: readonly string[];
+  extraOverlaySources?: Record<string, string>;
 }): { linked: string[]; skippedPrivate: string[] } {
   const shadowHome = opts.shadowHome.trim();
   const realHome = opts.realHome.trim();
@@ -725,111 +715,56 @@ export function prepareCodexAuthOverlay(opts: {
     return { linked: [], skippedPrivate: [] };
   }
 
-  mkdirSync(shadowHome, { recursive: true, mode: 0o700 });
-  chmodSync(shadowHome, 0o700);
-
-  if (!realHome) {
-    return { linked: [], skippedPrivate: [] };
-  }
-
-  const realCodexDir = path.join(realHome, ".codex");
-  if (!isDirectory(realCodexDir)) {
+  const realCodexDir = realHome ? path.join(realHome, ".codex") : "";
+  if (!realHome || !isDirectory(realCodexDir)) {
+    materializeProfileOverlay({
+      shadowHome,
+      realHome,
+      links: [],
+      privateFiles: CODEX_PRIVATE_FILES,
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.dotfilesRoots ? { dotfilesRoots: opts.dotfilesRoots } : {}),
+    });
     return { linked: [], skippedPrivate: [] };
   }
 
   const skippedPrivate: string[] = [];
   for (const priv of CODEX_PRIVATE_FILES) {
-    const privPath = path.join(realCodexDir, priv);
     try {
-      lstatSync(privPath);
+      lstatSync(path.join(realCodexDir, priv));
       skippedPrivate.push(priv);
     } catch {
       // Not present in real ~/.codex.
     }
   }
 
-  const linked: string[] = [];
-  const items: Array<{ name: string; isDir: boolean }> = [
-    ...CODEX_SHARED_DIRS.map((name) => ({ name, isDir: true })),
-    ...CODEX_SHARED_FILES.map((name) => ({ name, isDir: false })),
+  const links: SharedConfigLink[] = [
+    ...CODEX_SHARED_DIRS.map((name) => ({
+      shadowRel: name,
+      homeRel: path.join(".codex", name),
+      dirOnly: true,
+    })),
+    ...CODEX_SHARED_FILES.map((name) => ({
+      shadowRel: name,
+      homeRel: path.join(".codex", name),
+    })),
   ];
 
-  for (const { name, isDir } of items) {
-    if (CODEX_PRIVATE_FILE_SET.has(name)) {
-      skippedPrivate.push(name);
-      continue;
-    }
+  const result = materializeProfileOverlay({
+    shadowHome,
+    realHome,
+    links,
+    privateFiles: CODEX_PRIVATE_FILES,
+    agent: "codex",
+    ...(opts.env ? { env: opts.env } : {}),
+    ...(opts.dotfilesRoots ? { dotfilesRoots: opts.dotfilesRoots } : {}),
+    ...(opts.extraOverlaySources ? { extraOverlaySources: opts.extraOverlaySources } : {}),
+  });
 
-    const src = path.join(realCodexDir, name);
-    if (!existsSync(src)) {
-      continue;
-    }
-
-    let st;
-    try {
-      st = statSync(src);
-    } catch {
-      continue;
-    }
-    if (isDir && !st.isDirectory()) {
-      continue;
-    }
-    if (!isDir && !st.isFile()) {
-      continue;
-    }
-
-    let target = path.resolve(src);
-    try {
-      target = realpathSync(src);
-    } catch {
-      // Fall back to path.resolve(src) if realpath fails.
-    }
-
-    const dest = path.join(shadowHome, name);
-    if (target === path.resolve(dest)) {
-      continue;
-    }
-
-    let existingStat;
-    try {
-      existingStat = lstatSync(dest);
-    } catch {
-      existingStat = null;
-    }
-
-    if (existingStat) {
-      if (existingStat.isSymbolicLink()) {
-        let matches = false;
-        try {
-          const rawLink = readlinkSync(dest);
-          const curTarget = path.isAbsolute(rawLink)
-            ? path.resolve(rawLink)
-            : path.resolve(path.dirname(dest), rawLink);
-          if (curTarget === target) {
-            matches = true;
-          }
-        } catch {
-          // Replace unreadable symlink below.
-        }
-        if (matches) {
-          linked.push(name);
-          continue;
-        }
-        unlinkSync(dest);
-      } else if (isDir && existingStat.isDirectory() && isEmptyDir(dest)) {
-        rmdirSync(dest);
-      } else if (!isDir && existingStat.isFile() && existingStat.size === 0) {
-        unlinkSync(dest);
-      } else {
-        continue;
-      }
-    }
-
-    symlinkSync(target, dest);
-    linked.push(name);
-  }
-
-  return { linked, skippedPrivate };
+  return {
+    linked: result.linked.map((dest) => path.relative(shadowHome, dest)),
+    skippedPrivate,
+  };
 }
 
 /**
@@ -851,6 +786,7 @@ export class CodexPlugin implements HarnessPlugin {
     mcpTargets: [".codex/config.toml"],
     profileLayout: {
       sharedHomeRel: { base: "home", rel: ".codex" },
+      privateFiles: CODEX_PRIVATE_FILES,
       overlayLinks: [
         {
           shadowRel: "hooks.json",
@@ -900,9 +836,17 @@ export class CodexPlugin implements HarnessPlugin {
       baseEnv,
     );
 
+    const userConfig = loadSpacesConfig({
+      homeDir: realHome,
+      spacesDir,
+      env: baseEnv,
+    });
+    const defaultRouter = userConfig.profiles.defaultRouter ?? true;
+
     const { profile, isExplicit } = loadEffectiveProfileConfig("codex", req.profile, {
       homeDir: realHome,
       spacesDir,
+      defaultRouter,
     });
     if (profile && !profile.enabled) {
       throw new Error(`profile disabled: codex/${profile.name}`);
@@ -916,7 +860,7 @@ export class CodexPlugin implements HarnessPlugin {
       baseEnv,
       this.spec.profileLayout?.sharedHomeRel,
     );
-    const routerEnabled = !req.noRouter && (profile ? profile.router : true);
+    const routerEnabled = !req.noRouter && (profile ? profile.router : defaultRouter);
 
     const env: Record<string, string> = {};
     const routerArgs: string[] = [];
@@ -931,6 +875,9 @@ export class CodexPlugin implements HarnessPlugin {
       const router = loadRouterConfig({
         env: routerEnvInput,
         xdgConfigHome,
+        ...(userConfig.profiles.routerEnvFile
+          ? { routerEnvFile: userConfig.profiles.routerEnvFile }
+          : {}),
       });
       const baseUrl = `${router.url}/v1`;
       routerArgs.push(
@@ -1019,6 +966,7 @@ export class CodexPlugin implements HarnessPlugin {
       ...(shadowHome ? { shadowHome } : {}),
       configDir,
       ...(profile?.overlay !== undefined ? { overlay: profile.overlay } : {}),
+      ...(profile?.isolationMode ? { isolationMode: profile.isolationMode } : {}),
     };
   }
 
@@ -1027,16 +975,38 @@ export class CodexPlugin implements HarnessPlugin {
     if (!shadowHome) {
       return;
     }
-    const profileName = ctx.profileName?.trim() || ctx.launch.env.HARNESS_PROFILE?.trim();
-    if (profileName) {
-      const cfg = loadProfileConfig("codex", profileName, {
+    let isAuthOverlay = ctx.launch.isolationMode === "auth_overlay";
+    if (ctx.launch.isolationMode === undefined) {
+      const profileName = ctx.profileName?.trim() || ctx.launch.env.HARNESS_PROFILE?.trim();
+      if (profileName) {
+        const cfg = loadProfileConfig("codex", profileName, {
+          homeDir: ctx.realHome,
+          spacesDir: ctx.spacesDir,
+        });
+        isAuthOverlay = cfg?.isolationMode === "auth_overlay";
+      }
+    }
+    if (isAuthOverlay) {
+      const userConfig = loadSpacesConfig({
         homeDir: ctx.realHome,
         spacesDir: ctx.spacesDir,
+        env: ctx.env,
       });
-      if (cfg?.isolationMode === "auth_overlay") {
-        prepareCodexAuthOverlay({ shadowHome, realHome: ctx.realHome });
-        return;
-      }
+      const dotfilesRoots = resolveConfiguredDotfilesRoots(
+        ctx.realHome,
+        ctx.env,
+        userConfig,
+      );
+      prepareCodexAuthOverlay({
+        shadowHome,
+        realHome: ctx.realHome,
+        env: ctx.env,
+        dotfilesRoots,
+        ...(userConfig.profiles.extraOverlaySources
+          ? { extraOverlaySources: userConfig.profiles.extraOverlaySources }
+          : {}),
+      });
+      return;
     }
     prepareStandardProfileHome(this.spec, ctx);
   }

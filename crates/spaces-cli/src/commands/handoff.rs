@@ -98,9 +98,14 @@ struct ProfileTransferResult {
 /// its transcript to another profile when `--profile` is specified.
 pub async fn run(client: RpcClient, args: HandoffArgs, json: bool) -> Result<()> {
     if let Some(target_profile) = args.profile.as_deref() {
-        let res =
-            execute_profile_transfer(&client, &args.thread_id, target_profile, args.overwrite)
-                .await?;
+        let res = execute_profile_transfer(
+            &client,
+            &args.thread_id,
+            target_profile,
+            args.overwrite,
+            args.force,
+        )
+        .await?;
         println!("{}", format_profile_transfer(&res, json)?);
         return Ok(());
     }
@@ -131,6 +136,7 @@ async fn execute_profile_transfer(
     thread_id: &str,
     target_profile: &str,
     overwrite: bool,
+    force: bool,
 ) -> Result<ProfileTransferResult> {
     client
         .call(
@@ -139,6 +145,7 @@ async fn execute_profile_transfer(
                 "thread_id": thread_id,
                 "target_profile": target_profile,
                 "overwrite": overwrite,
+                "force": force,
             }),
         )
         .await
@@ -416,8 +423,9 @@ mod tests {
             "--profile",
             "work",
             "--overwrite",
+            "--force",
         ])
-        .expect("parse handoff --profile --overwrite");
+        .expect("parse handoff --profile --overwrite --force");
 
         let dir = crate::commands::test_temp_dir("hoff-prof");
         let sock_path: PathBuf = dir.join("daemon.sock");
@@ -445,6 +453,7 @@ mod tests {
                         assert_eq!(params["thread_id"], "thr_42");
                         assert_eq!(params["target_profile"], "work");
                         assert_eq!(params["overwrite"], true);
+                        assert_eq!(params["force"], true);
                         serde_json::to_value(ProfileTransferResult {
                             thread_id: "thr_42".to_owned(),
                             agent: "codex".to_owned(),
@@ -489,6 +498,7 @@ mod tests {
             &parsed.args.thread_id,
             parsed.args.profile.as_deref().unwrap(),
             parsed.args.overwrite,
+            parsed.args.force,
         )
         .await
         .unwrap();

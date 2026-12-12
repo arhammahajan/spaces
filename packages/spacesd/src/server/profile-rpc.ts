@@ -364,21 +364,47 @@ export function handleProfileRpc(
       const p = requireParamsObject(params, method);
       const agent = requireAgent(p.agent, method, normalizeAgent);
       const name = requireNonEmptyString(p.name, "name", method);
+      const existing = store.get(agent, name);
 
-      const kind = optionalProfileKind(p.kind, method);
-      const isolationMode = optionalIsolationMode(p.isolation_mode, method);
-      const enabled = optionalBoolean(p.enabled, "enabled", method) ?? true;
+      const kind =
+        p.kind !== undefined ? optionalProfileKind(p.kind, method) : existing?.kind;
+      const isolationMode =
+        p.isolation_mode !== undefined
+          ? optionalIsolationMode(p.isolation_mode, method)
+          : existing?.isolationMode;
+      const enabled =
+        optionalBoolean(p.enabled, "enabled", method) ?? existing?.enabled ?? true;
       const explicitRouter = optionalBoolean(p.router, "router", method);
-      const overlay = optionalBoolean(p.overlay, "overlay", method);
-      const displayName = optionalStringField(p.display_name, "display_name", method);
-      const binaryPath = optionalStringField(p.binary_path, "binary_path", method);
-      const homePath = optionalStringField(p.home_path, "home_path", method);
-      const shadowHomePath = optionalStringField(p.shadow_home_path, "shadow_home_path", method);
-      const env = parseEnvMap(p.env, method);
-      const prependArgs = parseStringArray(p.prepend_args, "prepend_args", method);
+      const overlay =
+        p.overlay !== undefined
+          ? optionalBoolean(p.overlay, "overlay", method)
+          : existing?.overlay;
+      const displayName =
+        p.display_name !== undefined
+          ? optionalStringField(p.display_name, "display_name", method)
+          : existing?.displayName;
+      const binaryPath =
+        p.binary_path !== undefined
+          ? optionalStringField(p.binary_path, "binary_path", method)
+          : existing?.binaryPath;
+      const homePath =
+        p.home_path !== undefined
+          ? optionalStringField(p.home_path, "home_path", method)
+          : existing?.homePath;
+      const shadowHomePath =
+        p.shadow_home_path !== undefined
+          ? optionalStringField(p.shadow_home_path, "shadow_home_path", method)
+          : existing?.shadowHomePath;
+      const env =
+        p.env !== undefined
+          ? parseEnvMap(p.env, method)
+          : { ...(existing?.env ?? {}) };
+      const prependArgs =
+        p.prepend_args !== undefined
+          ? parseStringArray(p.prepend_args, "prepend_args", method)
+          : [...(existing?.prependArgs ?? [])];
 
       // New CLI-created profiles default router=false; updates preserve existing router unless specified.
-      const existing = explicitRouter === undefined ? store.get(agent, name) : null;
       const router = explicitRouter ?? existing?.router ?? false;
 
       const saved: ProfileRecordLike = {

@@ -27,6 +27,7 @@ import {
   scanJsonlFileIncremental,
   sha256Fingerprint,
 } from "../../telemetry/helpers";
+import { loadSpacesConfig } from "../config";
 import {
   buildStandardResumeArgs,
   createEmptyDelta,
@@ -1176,12 +1177,20 @@ export class AntigravityPlugin implements HarnessPlugin {
     const spacesDir =
       req.spacesDir ?? this.spacesDir ?? defaultSpacesDir(baseHome, reqEnv);
 
+    const userConfig = loadSpacesConfig({
+      homeDir: baseHome,
+      spacesDir,
+      env: reqEnv,
+    });
+    const defaultRouter = userConfig.profiles.defaultRouter ?? true;
+
     const { profile } = loadEffectiveProfileConfig(
       this.spec.id,
       req.profile,
       {
         homeDir: baseHome,
         spacesDir,
+        defaultRouter,
       },
     );
     if (profile && !profile.enabled) {
@@ -1189,7 +1198,7 @@ export class AntigravityPlugin implements HarnessPlugin {
     }
 
     const routerEnabled =
-      req.noRouter === true ? false : profile ? profile.router : true;
+      req.noRouter === true ? false : profile ? profile.router : defaultRouter;
 
     const effectiveHome = effectiveProfileHomePath(
       this.spec.id,
@@ -1253,6 +1262,9 @@ export class AntigravityPlugin implements HarnessPlugin {
       const router = loadRouterConfig({
         env: routerEnvInput,
         xdgConfigHome,
+        ...(userConfig.profiles.routerEnvFile
+          ? { routerEnvFile: userConfig.profiles.routerEnvFile }
+          : {}),
       });
 
       env.GOOGLE_GEMINI_BASE_URL = router.url;
@@ -1332,6 +1344,7 @@ export class AntigravityPlugin implements HarnessPlugin {
       cwd: req.cwd,
       ...(shadowHome ? { shadowHome } : {}),
       ...(profile?.overlay !== undefined ? { overlay: profile.overlay } : {}),
+      ...(profile?.isolationMode ? { isolationMode: profile.isolationMode } : {}),
     };
   }
 

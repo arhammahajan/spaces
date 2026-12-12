@@ -1331,4 +1331,113 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
       cli.close();
     }
   });
+
+  test("profile.transfer_session rejects live running PTY unless force=true", async () => {
+    const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-transfer-home-"));
+    tempDirs.push(fakeHome);
+    const spacesDir = path.join(fakeHome, ".spaces");
+    const sessionId = "019a0000-0000-7000-8000-000000000077";
+    const rolloutPath = path.join(
+      fakeHome,
+      ".codex",
+      "sessions",
+      "2026",
+      "12",
+      "12",
+      `rollout-2026-12-12T10-00-00-${sessionId}.jsonl`,
+    );
+    mkdirSync(path.dirname(rolloutPath), { recursive: true });
+    writeFileSync(rolloutPath, '{"type":"session_meta"}\n', "utf8");
+
+    const targetProfileDir = path.join(spacesDir, "profiles", "codex", "work");
+    mkdirSync(targetProfileDir, { recursive: true });
+    writeFileSync(
+      path.join(targetProfileDir, "profile.json"),
+      JSON.stringify({ agent: "codex", name: "work", router: false }),
+      "utf8",
+    );
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+
+    const daemon = new SpacesDaemon({
+      spacesDir,
+      now: () => 1_700_000_060_000,
+    });
+    daemons.push(daemon);
+    const endpoint = daemon.start();
+    const ptyHost = await connectUdsClient(endpoint.socket, {
+      onServerRequest(req) {
+        if (req.method === RPC_METHODS.PTY_SPAWN) {
+          const p = req.params as PtySpawnParams;
+          return { pty_id: p.env.SPACES_PTY_ID!, pid: 7373, pgid: 7373 } satisfies PtySpawnResult;
+        }
+        return { ok: true };
+      },
+    });
+    const cli = await connectUdsClient(endpoint.socket);
+
+    try {
+      await ptyHost.request(RPC_METHODS.AUTH, {
+        token: endpoint.token,
+        client_kind: "pty_host",
+        client_id: "pty-host-transfer",
+        protocol_version: PROTOCOL_VERSION,
+      });
+      await cli.request(RPC_METHODS.AUTH, {
+        token: endpoint.token,
+        client_kind: "cli",
+        client_id: "cli-transfer",
+        protocol_version: PROTOCOL_VERSION,
+      });
+
+      const thr = await cli.request<ThreadSpawnResult>(RPC_METHODS.THREAD_SPAWN, {
+        agent: "codex",
+        cwd: "/tmp",
+      });
+      expect(thr.error).toBeUndefined();
+      const threadId = thr.result!.thread.id;
+      daemon.getStore().updateThread(threadId, { vendor_session_id: sessionId });
+
+      const spawned = await cli.request<PtySpawnResult>(RPC_METHODS.PTY_SPAWN, {
+        thread_id: threadId,
+        argv: ["codex"],
+        cwd: "/tmp",
+        env: {},
+        size: { cols: 100, rows: 30 },
+      });
+      expect(spawned.error).toBeUndefined();
+
+      const blocked = await cli.request("profile.transfer_session", {
+        thread_id: threadId,
+        target_profile: "work",
+      });
+      expect(blocked.error).toBeDefined();
+      expect(blocked.error!.message).toContain("live running session");
+      expect(daemon.getStore().getThread(threadId)?.profile).toBeUndefined();
+
+      const forced = await cli.request<{
+        thread_id: string;
+        from_profile: string;
+        target_profile: string;
+        copied_files: string[];
+      }>("profile.transfer_session", {
+        thread_id: threadId,
+        target_profile: "work",
+        force: true,
+      });
+      expect(forced.error).toBeUndefined();
+      expect(forced.result?.target_profile).toBe("work");
+      expect(forced.result?.copied_files).toHaveLength(1);
+      expect(daemon.getStore().getThread(threadId)?.profile).toBe("work");
+    } finally {
+      cli.close();
+      ptyHost.close();
+      if (prevHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = prevHome;
+      }
+    }
+  });
 });
