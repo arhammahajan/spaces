@@ -1019,7 +1019,13 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
       expect(forwarded.env.DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
       expect(forwarded.env.CUSTOM_PROFILE_VAR).toBe("hello");
       expect(forwarded.env.BASH_ENV).toBe(
-        path.join(customShadow, ".gemini", "antigravity-cli", "harness-restore-env.sh"),
+        path.join(
+          customShadow,
+          ".gemini",
+          "antigravity-cli",
+          "scratch",
+          "harness-restore-env.sh",
+        ),
       );
       expect(existsSync(forwarded.env.BASH_ENV!)).toBe(true);
       expect(forwarded.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();

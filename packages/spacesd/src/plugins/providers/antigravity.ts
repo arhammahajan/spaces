@@ -1,6 +1,16 @@
 import type { UsageLimitWindow } from "@spaces/types";
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -264,6 +274,258 @@ function readAntigravitySettingsModel(
     }
   }
   return undefined;
+}
+
+const SANDBOX_TOOLCHAIN_HOME_RELS = [
+  ".bun",
+  ".cargo",
+  ".rustup",
+  path.join(".local", "bin"),
+  path.join(".local", "share", "fnm"),
+  path.join(".local", "share", "pnpm"),
+  path.join(".local", "share", "mise"),
+  path.join(".local", "share", "deepseek-harness"),
+  ".nvm",
+  ".volta",
+  ".asdf",
+  ".pyenv",
+  ".rbenv",
+  ".npm-global",
+  "go",
+  "bin",
+] as const;
+
+const SANDBOX_SYSTEM_ROOTS = [
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib64",
+  "/etc",
+  "/System",
+] as const;
+
+const SANDBOX_SENSITIVE_NAMES = new Set([
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  ".docker",
+  ".config",
+  ".netrc",
+  ".git-credentials",
+  ".env",
+]);
+
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return existsSync(dirPath) && statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isSameOrInside(candidate: string, parent: string): boolean {
+  if (!parent) return false;
+  const normCandidate = path.resolve(candidate);
+  const normParent = path.resolve(parent);
+  if (normParent === path.parse(normParent).root) {
+    return normCandidate === normParent;
+  }
+  return (
+    normCandidate === normParent ||
+    normCandidate.startsWith(`${normParent}${path.sep}`)
+  );
+}
+
+function isSensitiveSandboxDir(resolved: string, normRealHome: string): boolean {
+  const base = path.basename(resolved);
+  if (SANDBOX_SENSITIVE_NAMES.has(base)) {
+    return true;
+  }
+  if (normRealHome) {
+    for (const sensitive of SANDBOX_SENSITIVE_NAMES) {
+      if (isSameOrInside(resolved, path.join(normRealHome, sensitive))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Collects existing user toolchain directories (under `realHome` and on `pathEnv`)
+ * that Antigravity's terminal sandbox hides when `HOME` points at `shadowHome`.
+ * System roots already mounted by the sandbox, `realHome` itself, `shadowHome`,
+ * `spacesDir`, and sensitive credential/config directories are excluded, and
+ * nested child directories are collapsed into their parent root.
+ */
+export function collectAntigravitySandboxToolDirs(
+  realHome: string,
+  pathEnv?: string,
+  shadowHome?: string,
+  spacesDir?: string,
+): string[] {
+  const trimmedRealHome = realHome.trim();
+  const normRealHome =
+    trimmedRealHome && path.isAbsolute(trimmedRealHome)
+      ? path.resolve(trimmedRealHome)
+      : "";
+  const normShadowHome =
+    shadowHome?.trim() && path.isAbsolute(shadowHome.trim())
+      ? path.resolve(shadowHome.trim())
+      : "";
+  const normSpacesDir =
+    spacesDir?.trim() && path.isAbsolute(spacesDir.trim())
+      ? path.resolve(spacesDir.trim())
+      : "";
+
+  const candidates = new Set<string>();
+  const tryAdd = (rawDir: string, filterSystemRoots: boolean): void => {
+    const trimmed = rawDir.trim();
+    if (!trimmed || !path.isAbsolute(trimmed)) return;
+    const resolved = path.resolve(trimmed);
+    const fsRoot = path.parse(resolved).root;
+    if (resolved === fsRoot) return;
+    if (normRealHome) {
+      if (resolved === normRealHome) return;
+      if (normRealHome.startsWith(`${resolved}${path.sep}`)) return;
+    }
+    if (normShadowHome && isSameOrInside(resolved, normShadowHome)) return;
+    if (normSpacesDir && isSameOrInside(resolved, normSpacesDir)) return;
+    if (isSensitiveSandboxDir(resolved, normRealHome)) return;
+    if (
+      filterSystemRoots &&
+      SANDBOX_SYSTEM_ROOTS.some((root) => isSameOrInside(resolved, root))
+    ) {
+      return;
+    }
+    if (isExistingDirectory(resolved)) {
+      candidates.add(resolved);
+    }
+  };
+
+  if (normRealHome) {
+    for (const rel of SANDBOX_TOOLCHAIN_HOME_RELS) {
+      tryAdd(path.join(normRealHome, rel), false);
+    }
+  }
+
+  if (pathEnv) {
+    for (const entry of pathEnv.split(path.delimiter)) {
+      tryAdd(entry, true);
+    }
+  }
+
+  const sorted = Array.from(candidates).sort(
+    (a, b) => a.length - b.length || a.localeCompare(b),
+  );
+  const collapsed: string[] = [];
+  for (const dir of sorted) {
+    if (collapsed.some((parent) => isSameOrInside(dir, parent))) {
+      continue;
+    }
+    collapsed.push(dir);
+  }
+  return collapsed;
+}
+
+/**
+ * Ensures `<shadowHome>/.gemini/antigravity-cli/settings.json` includes
+ * read-only `read_file(<dir>)` sandbox permissions for user toolchain roots
+ * without clobbering existing settings, permissions, or `permissions.deny`.
+ */
+export function ensureAntigravitySandboxToolPaths(
+  shadowHome: string,
+  realHome: string,
+  opts?: { pathEnv?: string; spacesDir?: string },
+): string[] {
+  const settingsPath = path.join(shadowHome, ".gemini", "antigravity-cli", "settings.json");
+  let settings: Record<string, unknown> = {};
+  if (existsSync(settingsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return [];
+      }
+      settings = parsed as Record<string, unknown>;
+    } catch {
+      return [];
+    }
+  }
+
+  let permissions: Record<string, unknown>;
+  if (settings.permissions === undefined) {
+    permissions = {};
+    settings.permissions = permissions;
+  } else if (
+    settings.permissions &&
+    typeof settings.permissions === "object" &&
+    !Array.isArray(settings.permissions)
+  ) {
+    permissions = settings.permissions as Record<string, unknown>;
+  } else {
+    return [];
+  }
+
+  let allow: unknown[];
+  if (permissions.allow === undefined) {
+    allow = [];
+    permissions.allow = allow;
+  } else if (Array.isArray(permissions.allow)) {
+    allow = permissions.allow;
+  } else {
+    return [];
+  }
+
+  const existingAllow = new Set(
+    allow.filter((entry): entry is string => typeof entry === "string"),
+  );
+  const existingDeny = new Set(
+    Array.isArray(permissions.deny)
+      ? permissions.deny.filter((entry): entry is string => typeof entry === "string")
+      : [],
+  );
+
+  const toolDirs = collectAntigravitySandboxToolDirs(
+    realHome,
+    opts?.pathEnv,
+    shadowHome,
+    opts?.spacesDir,
+  );
+  const added: string[] = [];
+  for (const dir of toolDirs) {
+    const rule = `read_file(${dir})`;
+    if (!existingAllow.has(rule) && !existingDeny.has(rule)) {
+      allow.push(rule);
+      existingAllow.add(rule);
+      added.push(rule);
+    }
+  }
+
+  if (added.length === 0) {
+    return [];
+  }
+
+  const dir = path.dirname(settingsPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = path.join(dir, `.settings.json.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(settings, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    renameSync(tmpPath, settingsPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw err;
+  }
+
+  return added;
 }
 
 function parseWorkspaceUriToPath(uri: string): string | undefined {
@@ -1020,7 +1282,7 @@ export class AntigravityPlugin implements HarnessPlugin {
         .slice(0, 6);
       const realXdg = resolveRealXdgPaths(baseHome, reqEnv, spacesDir);
       const realDBus = resolveRealDBusAddress(reqEnv);
-      const restoreScriptDir = path.join(geminiDir, "antigravity-cli");
+      const restoreScriptDir = path.join(geminiDir, "antigravity-cli", "scratch");
       const restoreScript = resolveRestoreEnvScriptPath(restoreScriptDir);
 
       // Apply the credential-store boundary after profile.env overrides so the
@@ -1084,6 +1346,17 @@ export class AntigravityPlugin implements HarnessPlugin {
     const bashEnv = ctx.launch.env.BASH_ENV;
     if (bashEnv && path.basename(bashEnv) === RESTORE_ENV_SCRIPT_NAME) {
       ctx.launch.env.BASH_ENV = ensureRestoreEnvScript(path.dirname(bashEnv));
+    }
+
+    if (ctx.launch.shadowHome && ctx.realHome) {
+      try {
+        ensureAntigravitySandboxToolPaths(ctx.launch.shadowHome, ctx.realHome, {
+          pathEnv: ctx.launch.env.PATH ?? ctx.env.PATH,
+          spacesDir: ctx.spacesDir,
+        });
+      } catch {
+        // Best-effort sandbox read_file allowance in profile settings.json.
+      }
     }
 
     if (overlayErr !== undefined) {

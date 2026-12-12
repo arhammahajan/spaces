@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -21,6 +21,8 @@ import {
 import {
   AntigravityPlugin,
   antigravitySummaryDbPath,
+  collectAntigravitySandboxToolDirs,
+  ensureAntigravitySandboxToolPaths,
   type AntigravityProcReader,
 } from "./antigravity";
 import { GeminiPlugin } from "./gemini";
@@ -301,7 +303,13 @@ describe("AntigravityPlugin", () => {
       HARNESS_REAL_XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
       HARNESS_REAL_XDG_STATE_HOME: path.join(homeDir, ".local", "state"),
       HARNESS_REAL_XDG_CACHE_HOME: path.join(homeDir, ".cache"),
-      BASH_ENV: path.join(customShadow, ".gemini", "antigravity-cli", RESTORE_ENV_SCRIPT_NAME),
+      BASH_ENV: path.join(
+        customShadow,
+        ".gemini",
+        "antigravity-cli",
+        "scratch",
+        RESTORE_ENV_SCRIPT_NAME,
+      ),
       GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:4123",
       GEMINI_API_KEY: "router-secret",
       HARNESS_PROFILE: "work",
@@ -364,6 +372,7 @@ describe("AntigravityPlugin", () => {
       shadowHome,
       ".gemini",
       "antigravity-cli",
+      "scratch",
       RESTORE_ENV_SCRIPT_NAME,
     );
     expect(existsSync(scriptPath)).toBe(true);
@@ -440,7 +449,7 @@ describe("AntigravityPlugin", () => {
     expect(new TextDecoder().decode(proc2.stdout).trim()).toBe(`|ok|${priorScript}`);
   });
 
-  test("prepareProfileHome materializes restore script under shadowHome/.gemini/antigravity-cli even on overlay failure", () => {
+  test("prepareProfileHome materializes restore script under shadowHome/.gemini/antigravity-cli/scratch even on overlay failure", () => {
     const profileDir = path.join(spacesDir, "profiles", "antigravity", "broken-overlay");
     const shadowHome = path.join(profileDir, "home");
     mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true });
@@ -469,6 +478,7 @@ describe("AntigravityPlugin", () => {
       shadowHome,
       ".gemini",
       "antigravity-cli",
+      "scratch",
       RESTORE_ENV_SCRIPT_NAME,
     );
     expect(launch.env.BASH_ENV).toBe(expectedScript);
@@ -482,6 +492,122 @@ describe("AntigravityPlugin", () => {
       }),
     ).toThrow();
     expect(existsSync(expectedScript)).toBe(true);
+  });
+
+  test("ensureAntigravitySandboxToolPaths merges read_file rules for user toolchains safely", () => {
+    const shadowHome = path.join(spacesDir, "profiles", "antigravity", "sandbox-test", "home");
+    const bunRoot = path.join(homeDir, ".bun");
+    const bunBin = path.join(bunRoot, "bin");
+    const cargoRoot = path.join(homeDir, ".cargo");
+    const rustupRoot = path.join(homeDir, ".rustup");
+    const localBin = path.join(homeDir, ".local", "bin");
+    const fnmMultishellBin = path.join(tmpRoot, "fnm_multishells", "123", "bin");
+    const customUserBin = path.join(homeDir, "custom-tools", "bin");
+    const sshDir = path.join(homeDir, ".ssh");
+    const awsDir = path.join(homeDir, ".aws");
+    const configDir = path.join(homeDir, ".config");
+    for (const dir of [
+      bunBin,
+      cargoRoot,
+      rustupRoot,
+      localBin,
+      fnmMultishellBin,
+      customUserBin,
+      sshDir,
+      awsDir,
+      configDir,
+    ]) {
+      mkdirSync(dir, { recursive: true });
+    }
+
+    const pathEnv = [
+      bunBin,
+      fnmMultishellBin,
+      customUserBin,
+      "/usr/bin",
+      "/bin",
+      homeDir,
+      sshDir,
+      awsDir,
+      configDir,
+      shadowHome,
+      spacesDir,
+    ].join(path.delimiter);
+
+    const collected = collectAntigravitySandboxToolDirs(homeDir, pathEnv, shadowHome, spacesDir);
+    // Child `.bun/bin` collapses under `.bun`.
+    expect(collected).toContain(bunRoot);
+    expect(collected).not.toContain(bunBin);
+    expect(collected).toEqual(
+      expect.arrayContaining([cargoRoot, rustupRoot, localBin, fnmMultishellBin, customUserBin]),
+    );
+    // Sensitive, system, realHome, shadowHome, and spacesDir paths are excluded.
+    for (const forbidden of [homeDir, sshDir, awsDir, configDir, shadowHome, spacesDir, "/usr/bin"]) {
+      expect(collected).not.toContain(forbidden);
+    }
+
+    // Preserves existing settings.json keys, existing allow/ask/deny, and honors deny.
+    const settingsPath = path.join(shadowHome, ".gemini", "antigravity-cli", "settings.json");
+    mkdirSync(path.dirname(settingsPath), { recursive: true });
+    writeFileSync(
+      settingsPath,
+      JSON.stringify(
+        {
+          model: "gemini-4-pro",
+          trustedWorkspaces: ["/repo/app"],
+          permissions: {
+            allow: ["command(git)", `read_file(${cargoRoot})`],
+            ask: ["command(*)"],
+            deny: ["command(sudo)", `read_file(${rustupRoot})`],
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const added = ensureAntigravitySandboxToolPaths(shadowHome, homeDir, {
+      pathEnv,
+      spacesDir,
+    });
+    expect(added).toContain(`read_file(${bunRoot})`);
+    expect(added).toContain(`read_file(${localBin})`);
+    expect(added).toContain(`read_file(${fnmMultishellBin})`);
+    expect(added).not.toContain(`read_file(${cargoRoot})`);
+    expect(added).not.toContain(`read_file(${rustupRoot})`);
+
+    const updated = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+      model: string;
+      trustedWorkspaces: string[];
+      permissions: { allow: string[]; ask: string[]; deny: string[] };
+    };
+    expect(updated.model).toBe("gemini-4-pro");
+    expect(updated.trustedWorkspaces).toEqual(["/repo/app"]);
+    expect(updated.permissions.ask).toEqual(["command(*)"]);
+    expect(updated.permissions.deny).toEqual(["command(sudo)", `read_file(${rustupRoot})`]);
+    expect(updated.permissions.allow).toEqual(
+      expect.arrayContaining([
+        "command(git)",
+        `read_file(${cargoRoot})`,
+        `read_file(${bunRoot})`,
+        `read_file(${localBin})`,
+        `read_file(${fnmMultishellBin})`,
+        `read_file(${customUserBin})`,
+      ]),
+    );
+    expect(updated.permissions.allow).not.toContain(`read_file(${rustupRoot})`);
+
+    // Idempotent on subsequent runs.
+    expect(
+      ensureAntigravitySandboxToolPaths(shadowHome, homeDir, { pathEnv, spacesDir }),
+    ).toEqual([]);
+
+    // Malformed settings.json is left untouched.
+    writeFileSync(settingsPath, "{not-valid-json");
+    expect(
+      ensureAntigravitySandboxToolPaths(shadowHome, homeDir, { pathEnv, spacesDir }),
+    ).toEqual([]);
+    expect(readFileSync(settingsPath, "utf8")).toBe("{not-valid-json");
   });
 
   test("buildInteractiveLaunch router default model, flag deduplication, access levels, and noRouter", () => {
