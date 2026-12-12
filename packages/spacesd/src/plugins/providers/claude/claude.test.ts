@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -17,6 +18,12 @@ import * as profilesModule from "../../profiles";
 import { HarnessPluginRegistry } from "../../registry";
 import type { HeadlessSession, HeadlessTurnEvent, InteractiveLaunchSpec } from "../../types";
 import { ClaudePlugin, encodeClaudeProjectSlug } from "./index";
+import {
+  buildClaudeRouterSettings,
+  claudeRouterSettingsPath,
+  refreshClaudeRouterSettings,
+  type RouterFetchFn,
+} from "./router-settings";
 
 const tempDirs: string[] = [];
 
@@ -488,6 +495,266 @@ describe("ClaudePlugin launch & headless/stopAndFlush", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  test("honors config.json defaultRouter=false and routerEnvFile in buildInteractiveLaunch", () => {
+    const home = makeTempDir("claude-config-json-");
+    const spacesDir = path.join(home, ".spaces");
+    const customRouterEnv = path.join(home, "custom-router.env");
+    writeFile(
+      customRouterEnv,
+      [
+        "MODEL_ROUTER_URL=http://127.0.0.1:4999",
+        "MODEL_ROUTER_API_KEY=custom-claude-key",
+      ].join("\n"),
+    );
+    writeFile(
+      path.join(spacesDir, "config.json"),
+      JSON.stringify({
+        profiles: {
+          defaultRouter: false,
+          routerEnvFile: "~/custom-router.env",
+        },
+      }),
+    );
+    writeFile(
+      path.join(spacesDir, "profiles", "claude", "omitted", "profile.json"),
+      JSON.stringify({ agent: "claude" }),
+    );
+    writeFile(
+      path.join(spacesDir, "profiles", "claude", "routed", "profile.json"),
+      JSON.stringify({ agent: "claude", router: true }),
+    );
+
+    const plugin = new ClaudePlugin({ homeDir: home, spacesDir });
+    const bareLaunch = plugin.buildInteractiveLaunch({ cwd: "/repo", env: {} });
+    expect(bareLaunch.env.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(bareLaunch.unsetEnv).toContain("ANTHROPIC_BASE_URL");
+
+    const omittedLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "omitted",
+      env: {},
+    });
+    expect(omittedLaunch.env.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(omittedLaunch.unsetEnv).toContain("ANTHROPIC_BASE_URL");
+
+    const routedLaunch = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "routed",
+      env: {},
+    });
+    expect(routedLaunch.env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:4999");
+    expect(routedLaunch.env.ANTHROPIC_AUTH_TOKEN).toBe("custom-claude-key");
+  });
+
+  test("buildClaudeRouterSettings maps /v1/models into modelPicker, capabilities, and modelSettings", () => {
+    const settings = buildClaudeRouterSettings([
+      {
+        id: "opencode-go/deepseek-v4.1-flash",
+        metadata: {
+          router: {
+            limits: { context_window: { value: 1000000 } },
+            protocols: {
+              native: { anthropic: { value: null } },
+              translated: { anthropic: { value: true } },
+            },
+            reasoning: {
+              effort: {
+                supported: { kind: "inferred", value: true },
+                default: { kind: "inferred", value: "low" },
+                values: { kind: "inferred", value: ["low", "high", "max"] },
+              },
+            },
+          },
+        },
+      },
+      {
+        id: "gpt-6.2-sol",
+        metadata: {
+          router: {
+            protocols: {
+              native: { anthropic: { value: null } },
+              translated: { anthropic: { value: true } },
+            },
+            reasoning: {
+              effort: {
+                supported: { kind: "unknown", value: null },
+                default: { kind: "unknown", value: null },
+                values: { kind: "unknown", value: null },
+              },
+            },
+          },
+        },
+      },
+      {
+        id: "no-effort-model",
+        metadata: {
+          router: {
+            protocols: {
+              native: { anthropic: { value: true } },
+              translated: { anthropic: { value: false } },
+            },
+            reasoning: {
+              effort: {
+                supported: { kind: "reported", value: false },
+                default: { kind: "unknown", value: null },
+                values: { kind: "unknown", value: null },
+              },
+            },
+          },
+        },
+      },
+      {
+        id: "openai-only-model",
+        metadata: {
+          router: {
+            protocols: {
+              native: { anthropic: { value: false } },
+              translated: { anthropic: { value: false } },
+            },
+          },
+        },
+      },
+    ]);
+
+    expect(settings.modelPicker.replaceBuiltInOptions).toBe(true);
+    expect(settings.modelPicker.options).toEqual([
+      {
+        model: "opencode-go/deepseek-v4.1-flash",
+        label: "deepseek-v4.1-flash (opencode-go)",
+        description: "Model Router · 1,000,000 context · effort: low, high, max",
+      },
+      {
+        model: "gpt-6.2-sol",
+        label: "gpt-6.2-sol",
+        description: "Model Router",
+      },
+      {
+        model: "no-effort-model",
+        label: "no-effort-model",
+        description: "Model Router",
+      },
+    ]);
+    expect(settings.env).toEqual({
+      CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
+      ANTHROPIC_API_KEY: "",
+      CLAUDE_CODE_MODEL_CAPABILITIES:
+        "opencode-go/deepseek-v4.1-flash=effort,-xhigh_effort,max_effort;no-effort-model=-effort,-xhigh_effort,-max_effort",
+    });
+    expect(settings.modelSettings).toEqual({
+      "opencode-go/deepseek-v4.1-flash": {
+        effortLevel: "low",
+        maxEffortLevel: "max",
+      },
+    });
+  });
+
+  test("refreshClaudeRouterSettings caches /v1/models and falls back on fetch failure", async () => {
+    const spacesDir = makeTempDir("claude-router-cache-");
+    const router = { url: "http://127.0.0.1:4000", apiKey: "tok-test" };
+
+    let seenAuth = "";
+    const okFetch: RouterFetchFn = async (_url, init) => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      seenAuth = headers?.Authorization ?? "";
+      return new Response(
+        JSON.stringify({
+          data: [{ id: "gpt-6.2-sol" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const written = await refreshClaudeRouterSettings(router, spacesDir, {
+      fetchFn: okFetch,
+    });
+    const expectedPath = claudeRouterSettingsPath(spacesDir);
+    expect(written).toBe(expectedPath);
+    expect(seenAuth).toBe("Bearer tok-test");
+
+    const parsed = JSON.parse(readFileSync(expectedPath, "utf8"));
+    expect(parsed.modelPicker.options.map((o: { model: string }) => o.model)).toEqual([
+      "gpt-6.2-sol",
+    ]);
+
+    // Fetch error preserves and returns existing cached file
+    const failingFetch: RouterFetchFn = async () => {
+      throw new Error("connection refused");
+    };
+    const fallback = await refreshClaudeRouterSettings(router, spacesDir, {
+      fetchFn: failingFetch,
+    });
+    expect(fallback).toBe(expectedPath);
+
+    // No cache + fetch error returns null
+    const freshSpacesDir = makeTempDir("claude-router-nocache-");
+    const missing = await refreshClaudeRouterSettings(router, freshSpacesDir, {
+      fetchFn: failingFetch,
+    });
+    expect(missing).toBeNull();
+  });
+
+  test("ClaudePlugin injects --settings only for router-enabled profiles without an explicit --settings flag", () => {
+    const home = makeTempDir("claude-settings-flag-");
+    const spacesDir = path.join(home, ".spaces");
+    const routerSettingsFile = claudeRouterSettingsPath(spacesDir);
+    writeFile(
+      routerSettingsFile,
+      JSON.stringify({
+        env: { ANTHROPIC_API_KEY: "" },
+        modelPicker: { options: [{ model: "gpt-6.2-sol" }], replaceBuiltInOptions: true },
+      }),
+    );
+
+    writeFile(
+      path.join(spacesDir, "profiles", "claude", "routed", "profile.json"),
+      JSON.stringify({ agent: "claude", router: true }),
+    );
+    writeFile(
+      path.join(spacesDir, "profiles", "claude", "mj0", "profile.json"),
+      JSON.stringify({ agent: "claude", router: false }),
+    );
+
+    const plugin = new ClaudePlugin({ homeDir: home, spacesDir });
+
+    const routed = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "routed",
+      env: {},
+    });
+    expect(routed.argv).toEqual(["claude", "--settings", routerSettingsFile]);
+
+    const explicitSettings = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "routed",
+      extraArgs: ["--settings", "/tmp/custom.json"],
+      env: {},
+    });
+    expect(explicitSettings.argv).toEqual(["claude", "--settings", "/tmp/custom.json"]);
+
+    const explicitSettingsEq = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "routed",
+      extraArgs: ["--settings=/tmp/custom.json"],
+      env: {},
+    });
+    expect(explicitSettingsEq.argv).toEqual(["claude", "--settings=/tmp/custom.json"]);
+
+    const direct = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "mj0",
+      env: {},
+    });
+    expect(direct.argv).toEqual(["claude"]);
+
+    const noRouterOverride = plugin.buildInteractiveLaunch({
+      cwd: "/repo",
+      profile: "routed",
+      noRouter: true,
+      env: {},
+    });
+    expect(noRouterOverride.argv).toEqual(["claude"]);
   });
 
   test("startHeadless defaults to ClaudeHeadlessExecutor and delegates when headlessFactory is provided", () => {

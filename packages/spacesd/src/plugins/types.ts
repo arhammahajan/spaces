@@ -429,6 +429,7 @@ export interface HarnessPlugin {
    */
   isFreshIdleViewport?(viewport: string): boolean;
 
+  prepareLaunchAsync?(req: InteractiveLaunchRequest): Promise<void>;
   buildInteractiveLaunch(req: InteractiveLaunchRequest): InteractiveLaunchSpec;
   prepareProfileHome?(ctx: ProfilePrepareContext): void;
   transferSession?(req: SessionTransferRequest): SessionTransferResult;

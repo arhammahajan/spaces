@@ -32,8 +32,13 @@ import {
   sha256Fingerprint,
 } from "../../../telemetry/helpers";
 import { parseJsonOrJsonlLog } from "../../helpers/json-store";
+import { loadSpacesConfig, type SpacesUserConfig } from "../../config";
 import { prepareStandardProfileHome } from "../../helpers/launch";
 import { transferClaudeSession } from "../../helpers/transfer";
+import {
+  claudeRouterSettingsPath,
+  refreshClaudeRouterSettings,
+} from "./router-settings";
 import {
   defaultSpacesDir,
   effectiveProfileHomePath,
@@ -41,6 +46,7 @@ import {
   loadProfileConfig,
   loadRouterConfig,
   realHomeDir,
+  type RouterConfig,
 } from "../../profiles";
 import type {
   AccessLevel,
@@ -656,7 +662,17 @@ export class ClaudePlugin implements HarnessPlugin {
     return sid ? ["--resume", sid] : [];
   }
 
-  buildInteractiveLaunch(req: InteractiveLaunchRequest): InteractiveLaunchSpec {
+  private resolveLaunchState(req: InteractiveLaunchRequest): {
+    baseEnv: Record<string, string | undefined>;
+    explicitHome: string | undefined;
+    realHome: string;
+    spacesDir: string;
+    userConfig: SpacesUserConfig;
+    defaultRouter: boolean;
+    profile: HarnessProfileConfig | null;
+    isExplicit: boolean;
+    routerEnabled: boolean;
+  } {
     const baseEnv = req.env ?? process.env;
     const explicitHome = req.homeDir ?? this.homeDir;
     const { realHome, spacesDir } = this.resolvePaths(
@@ -665,13 +681,79 @@ export class ClaudePlugin implements HarnessPlugin {
       baseEnv,
     );
 
+    const userConfig = loadSpacesConfig({
+      homeDir: realHome,
+      spacesDir,
+      env: baseEnv,
+    });
+    const defaultRouter = userConfig.profiles.defaultRouter ?? true;
+
     const { profile, isExplicit } = loadEffectiveProfileConfig("claude", req.profile, {
       homeDir: realHome,
       spacesDir,
+      defaultRouter,
     });
     if (profile && !profile.enabled) {
       throw new Error(`profile disabled: claude/${profile.name}`);
     }
+
+    const routerEnabled = !req.noRouter && (profile ? profile.router : defaultRouter);
+    return {
+      baseEnv,
+      explicitHome,
+      realHome,
+      spacesDir,
+      userConfig,
+      defaultRouter,
+      profile,
+      isExplicit,
+      routerEnabled,
+    };
+  }
+
+  private resolveRouterConfig(state: {
+    baseEnv: Record<string, string | undefined>;
+    explicitHome: string | undefined;
+    realHome: string;
+    userConfig: SpacesUserConfig;
+  }): RouterConfig {
+    const routerEnvInput =
+      state.explicitHome && !state.baseEnv.HOME
+        ? { ...state.baseEnv, HOME: state.realHome }
+        : state.baseEnv;
+    const xdgConfigHome =
+      state.explicitHome && !state.baseEnv.XDG_CONFIG_HOME
+        ? path.join(state.realHome, ".config")
+        : undefined;
+    return loadRouterConfig({
+      env: routerEnvInput,
+      xdgConfigHome,
+      ...(state.userConfig.profiles.routerEnvFile
+        ? { routerEnvFile: state.userConfig.profiles.routerEnvFile }
+        : {}),
+    });
+  }
+
+  async prepareLaunchAsync(req: InteractiveLaunchRequest): Promise<void> {
+    const state = this.resolveLaunchState(req);
+    if (!state.routerEnabled) {
+      return;
+    }
+    const router = this.resolveRouterConfig(state);
+    await refreshClaudeRouterSettings(router, state.spacesDir);
+  }
+
+  buildInteractiveLaunch(req: InteractiveLaunchRequest): InteractiveLaunchSpec {
+    const state = this.resolveLaunchState(req);
+    const {
+      baseEnv,
+      explicitHome,
+      realHome,
+      spacesDir,
+      profile,
+      isExplicit,
+      routerEnabled,
+    } = state;
 
     const shadowHome = profile?.shadowHomePath?.trim() || undefined;
     const effectiveHome = effectiveProfileHomePath(
@@ -681,20 +763,10 @@ export class ClaudePlugin implements HarnessPlugin {
       baseEnv,
       this.spec.profileLayout?.sharedHomeRel,
     );
-    const routerEnabled = !req.noRouter && (profile ? profile.router : true);
 
     const env: Record<string, string> = {};
     if (routerEnabled) {
-      const routerEnvInput =
-        explicitHome && !req.env?.HOME ? { ...baseEnv, HOME: realHome } : baseEnv;
-      const xdgConfigHome =
-        explicitHome && !req.env?.XDG_CONFIG_HOME
-          ? path.join(realHome, ".config")
-          : undefined;
-      const router = loadRouterConfig({
-        env: routerEnvInput,
-        xdgConfigHome,
-      });
+      const router = this.resolveRouterConfig(state);
       env.ANTHROPIC_BASE_URL = router.url;
       env.ANTHROPIC_AUTH_TOKEN = router.apiKey;
     }
@@ -748,6 +820,15 @@ export class ClaudePlugin implements HarnessPlugin {
     const modelArgs = req.model?.trim() ? ["--model", req.model.trim()] : [];
     const effortArgs = req.effort?.trim() ? ["--effort", req.effort.trim()] : [];
     const resumeArgs = req.sessionId?.trim() ? this.resumeArgs(req.sessionId) : [];
+    const userArgs = [...(profile?.prependArgs ?? []), ...(req.extraArgs ?? [])];
+    const hasSettingsFlag = userArgs.some(
+      (tok) => tok === "--settings" || tok.startsWith("--settings="),
+    );
+    const routerSettingsFile = claudeRouterSettingsPath(spacesDir);
+    const routerSettingsArgs =
+      routerEnabled && !hasSettingsFlag && existsSync(routerSettingsFile)
+        ? ["--settings", routerSettingsFile]
+        : [];
 
     const argv = [
       binary,
@@ -756,6 +837,7 @@ export class ClaudePlugin implements HarnessPlugin {
       ...modelArgs,
       ...effortArgs,
       ...resumeArgs,
+      ...routerSettingsArgs,
       ...(req.extraArgs ?? []),
     ];
 
@@ -772,6 +854,7 @@ export class ClaudePlugin implements HarnessPlugin {
       ...(shadowHome ? { shadowHome } : {}),
       configDir,
       ...(profile?.overlay !== undefined ? { overlay: profile.overlay } : {}),
+      ...(profile?.isolationMode ? { isolationMode: profile.isolationMode } : {}),
     };
   }
 

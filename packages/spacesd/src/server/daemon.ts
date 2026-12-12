@@ -1921,7 +1921,7 @@ export class SpacesDaemon {
 
           const ptyId: PtyId = `pty_${randomUUID()}`;
           const secret = this.issuePaneHmacToken(ptyId, threadId);
-          const resolved = this.resolveInteractivePtyLaunch(thread, p);
+          const resolved = await this.resolveInteractivePtyLaunch(thread, p);
           const callerEnv = p.env && typeof p.env === "object" ? p.env : {};
           const paneId = (thread.pane_id ?? "").trim();
           const threadProfile = (thread.profile ?? "").trim();
@@ -2804,10 +2804,10 @@ export class SpacesDaemon {
       });
   }
 
-  private resolveInteractivePtyLaunch(
+  private async resolveInteractivePtyLaunch(
     thread: Thread,
     p: PtySpawnParams,
-  ): { argv: string[]; env: Record<string, string>; unsetEnv: string[] } {
+  ): Promise<{ argv: string[]; env: Record<string, string>; unsetEnv: string[] }> {
     if (p.argv.length === 0) {
       return { argv: p.argv, env: {}, unsetEnv: [] };
     }
@@ -2826,14 +2826,20 @@ export class SpacesDaemon {
       callerEnv && Object.keys(callerEnv).length > 0
         ? { ...process.env, ...callerEnv }
         : process.env;
-    const launch = plugin.buildInteractiveLaunch({
+    const launchReq = {
       cwd: p.cwd || thread.cwd,
       ...(thread.profile ? { profile: thread.profile } : {}),
       ...(thread.model ? { model: thread.model } : {}),
       ...(extraArgs.length > 0 ? { extraArgs } : {}),
       env: launchEnv,
       spacesDir: this.spacesDir,
-    });
+    };
+    if (plugin.prepareLaunchAsync) {
+      await plugin.prepareLaunchAsync(launchReq).catch(() => {
+        // Best-effort async pre-launch refresh (e.g., router model catalog cache).
+      });
+    }
+    const launch = plugin.buildInteractiveLaunch(launchReq);
 
     const baseHome = realHomeDir();
     const prepareCtx = {
