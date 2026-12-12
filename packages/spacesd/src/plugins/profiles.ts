@@ -721,11 +721,11 @@ export function resolveRealDBusAddress(
 }
 
 /**
- * Atomically writes `<spacesDir>/harness-restore-env.sh` (mode `0644`) when
+ * Atomically writes `<targetDir>/harness-restore-env.sh` (mode `0644`) when
  * missing or stale and returns its path.
  */
-export function ensureRestoreEnvScript(spacesDir: string): string {
-  const target = path.join(spacesDir, RESTORE_ENV_SCRIPT_NAME);
+export function ensureRestoreEnvScript(targetDir: string): string {
+  const target = path.join(targetDir, RESTORE_ENV_SCRIPT_NAME);
   try {
     if (existsSync(target) && readFileSync(target, "utf8") === RESTORE_ENV_SCRIPT_BODY) {
       return target;
@@ -734,8 +734,8 @@ export function ensureRestoreEnvScript(spacesDir: string): string {
     // Fall through and rewrite atomically.
   }
 
-  mkdirSync(spacesDir, { recursive: true });
-  const tmpPath = path.join(spacesDir, `.${RESTORE_ENV_SCRIPT_NAME}.${randomUUID()}.tmp`);
+  mkdirSync(targetDir, { recursive: true });
+  const tmpPath = path.join(targetDir, `.${RESTORE_ENV_SCRIPT_NAME}.${randomUUID()}.tmp`);
   try {
     writeFileSync(tmpPath, RESTORE_ENV_SCRIPT_BODY, { encoding: "utf8", mode: 0o644 });
     chmodSync(tmpPath, 0o644);
@@ -753,8 +753,8 @@ export function ensureRestoreEnvScript(spacesDir: string): string {
 
 /**
  * Resolves the `harness-restore-env.sh` helper script used as `BASH_ENV` by
- * shadow-HOME agents (e.g. Antigravity) under `<spacesDir>`.
+ * shadow-HOME agents (e.g. Antigravity) under `<targetDir>`.
  */
-export function resolveRestoreEnvScriptPath(spacesDir: string, _realHome?: string): string {
-  return path.join(spacesDir, RESTORE_ENV_SCRIPT_NAME);
+export function resolveRestoreEnvScriptPath(targetDir: string, _realHome?: string): string {
+  return path.join(targetDir, RESTORE_ENV_SCRIPT_NAME);
 }

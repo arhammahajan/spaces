@@ -168,6 +168,7 @@ fn collect_terminal_env_from(lookup: impl Fn(&str) -> Option<String>) -> BTreeMa
         }
     }
     for key in [
+        "PATH",
         "COLORTERM",
         "TERMINFO",
         "TERMINFO_DIRS",
@@ -327,11 +328,13 @@ mod tests {
     fn collect_terminal_env_forwards_real_term_and_skips_dumb() {
         let env = collect_terminal_env_from(|key| match key {
             "TERM" => Some("tmux-256color".into()),
+            "PATH" => Some("/custom/bin:/usr/bin".into()),
             "COLORTERM" => Some("truecolor".into()),
             "TERMINFO" => Some("/usr/lib64/kitty/terminfo".into()),
             _ => None,
         });
         assert_eq!(env.get("TERM").map(String::as_str), Some("tmux-256color"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/custom/bin:/usr/bin"));
         assert_eq!(env.get("COLORTERM").map(String::as_str), Some("truecolor"));
         assert_eq!(
             env.get("TERMINFO").map(String::as_str),
@@ -340,10 +343,12 @@ mod tests {
 
         let dumb_env = collect_terminal_env_from(|key| match key {
             "TERM" => Some("dumb".into()),
+            "PATH" => Some("   ".into()),
             "COLORTERM" => Some("truecolor".into()),
             _ => None,
         });
         assert!(!dumb_env.contains_key("TERM"));
+        assert!(!dumb_env.contains_key("PATH"));
         assert_eq!(
             dumb_env.get("COLORTERM").map(String::as_str),
             Some("truecolor")

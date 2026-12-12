@@ -2848,19 +2848,36 @@ export class SpacesDaemon {
       const dataHome = path.join(baseHome, ".local", "share");
       const extraPathDirs = [
         path.join(baseHome, ".local", "bin"),
+        path.join(baseHome, ".bun", "bin"),
+        path.join(baseHome, ".cargo", "bin"),
+        path.join(baseHome, "go", "bin"),
+        "/usr/local/go/bin",
         path.join(dataHome, "fnm"),
         path.join(dataHome, "fnm", "aliases", "default", "bin"),
+        path.join(dataHome, "mise", "shims"),
+        path.join(baseHome, ".asdf", "shims"),
+        path.join(baseHome, ".volta", "bin"),
         path.join(dataHome, "deepseek-harness", "bin"),
         path.join(dataHome, "pnpm", "bin"),
+        path.join(baseHome, ".npm-global", "bin"),
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
       ].filter((dir) => existsSync(dir));
       if (extraPathDirs.length > 0) {
-        const curPath = env.PATH ?? p.env?.PATH ?? process.env.PATH ?? "";
+        const callerPath = (p.env?.PATH ?? "").trim();
+        const curPath = env.PATH ?? (callerPath || process.env.PATH || "");
         const existing = new Set(curPath.split(path.delimiter).filter(Boolean));
-        const toPrepend = extraPathDirs.filter((dir) => !existing.has(dir));
-        if (toPrepend.length > 0) {
-          env.PATH = curPath
-            ? `${toPrepend.join(path.delimiter)}${path.delimiter}${curPath}`
-            : toPrepend.join(path.delimiter);
+        const toAdd = extraPathDirs.filter((dir) => !existing.has(dir));
+        if (toAdd.length > 0) {
+          if (callerPath && !Object.hasOwn(env, "PATH")) {
+            env.PATH = curPath
+              ? `${curPath}${path.delimiter}${toAdd.join(path.delimiter)}`
+              : toAdd.join(path.delimiter);
+          } else {
+            env.PATH = curPath
+              ? `${toAdd.join(path.delimiter)}${path.delimiter}${curPath}`
+              : toAdd.join(path.delimiter);
+          }
         }
       }
     }

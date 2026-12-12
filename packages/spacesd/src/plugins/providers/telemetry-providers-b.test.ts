@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { UsageLimitWindow } from "@spaces/types";
@@ -24,6 +31,62 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+function makeFakeAgy(dir: string, script: string): string {
+  mkdirSync(dir, { recursive: true });
+  const binPath = path.join(dir, "agy");
+  writeFileSync(binPath, `#!/bin/sh\n${script}\n`);
+  chmodSync(binPath, 0o755);
+  return binPath;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+const ANTIGRAVITY_CLI_USAGE_OUTPUT = {
+  conversation_id: "",
+  status: "SUCCESS",
+  response: "",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Claude and GPT models",
+          buckets: [
+            {
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "1970-01-01T00:00:00Z",
+            },
+          ],
+        },
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0.4327886402606964,
+              reset_time: "2026-12-08T06:54:52Z",
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 0,
+              reset_time: "2026-12-02T20:37:12Z",
+            },
+          ],
+        },
+      ],
+    },
+  },
+};
 
 describe("Track D Telemetry Providers (Antigravity, Cursor, Grok, Muse)", () => {
   let tmpRoot: string;
@@ -173,10 +236,11 @@ describe("Track D Telemetry Providers (Antigravity, Cursor, Grok, Muse)", () => 
       });
     });
 
-    test("readQuota returns null in localOnly mode and parses summary, synthetic reset suppression, resetCredits, and fingerprint in live mode", async () => {
+    test("readQuota returns null in localOnly mode and runs `agy usage --json` in live mode with isolated env", async () => {
       const plugin = new AntigravityPlugin({ homeDir });
+      const profileHome = path.join(tmpRoot, "profile-home");
       const tokenPath = path.join(
-        homeDir,
+        profileHome,
         ".gemini",
         "antigravity-cli",
         "antigravity-oauth-token",
@@ -189,187 +253,162 @@ describe("Track D Telemetry Providers (Antigravity, Cursor, Grok, Muse)", () => 
             access_token: "agy-access-123",
             expiry: new Date(Date.now() + 3600_000).toISOString(),
           },
-          project_id: "proj-abc",
           id_token_email: "dev@example.com",
         }),
       );
 
+      const fakeAgy = makeFakeAgy(
+        tmpRoot,
+        [
+          `[ "$1 $2" = "usage --json" ] || exit 9`,
+          `[ "$HOME" = ${shellQuote(profileHome)} ] || exit 8`,
+          `[ "$AGY_ACP_FORCE_FILE_STORAGE" = "1" ] || exit 7`,
+          `[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 6`,
+          `[ "$DBUS_SESSION_BUS_ADDRESS" = "disabled:" ] || exit 5`,
+          `printf '%s' ${shellQuote(JSON.stringify(ANTIGRAVITY_CLI_USAGE_OUTPUT))}`,
+        ].join("\n"),
+      );
+
       // localOnly -> null
       const localRes = await plugin.readQuota({
-        profile: "default",
-        homeDir,
+        profile: "work",
+        homeDir: profileHome,
         realHomeDir: homeDir,
-        isDefault: true,
+        isDefault: false,
+        binaryPath: fakeAgy,
         mode: "localOnly",
       });
       expect(localRes).toBeNull();
 
-      // live -> userinfo + retrieveUserQuotaSummary
-      const now = Date.now();
-      const synthetic5hReset = new Date(now + 300 * 60_000).toISOString();
-      const realWeeklyReset = new Date(now + 3 * 24 * 3600_000).toISOString();
-      const creditExpiry = new Date(now + 7 * 24 * 3600_000).toISOString();
-
-      const seenUrls: string[] = [];
-      const mockFetch = (async (input: string | URL | Request) => {
-        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-        seenUrls.push(url);
-        if (url.includes("/oauth2/v2/userinfo")) {
-          return jsonResponse({ id: "google-uid-42", email: "ui@example.com" });
-        }
-        if (url.includes(":retrieveUserQuotaSummary")) {
-          return jsonResponse({
-            groups: [
-              {
-                displayName: "Gemini",
-                buckets: [
-                  {
-                    bucketId: "gemini-weekly",
-                    window: "weekly",
-                    remainingFraction: 0.75,
-                    resetTime: realWeeklyReset,
-                  },
-                  {
-                    bucketId: "gemini-5h",
-                    window: "5h",
-                    remainingFraction: 1,
-                    resetTime: synthetic5hReset,
-                  },
-                ],
-              },
-              {
-                displayName: "3P",
-                buckets: [
-                  {
-                    bucketId: "3p-5h",
-                    window: "5h",
-                    remainingFraction: 0.6,
-                    resetTime: realWeeklyReset,
-                  },
-                ],
-              },
-            ],
-            resetCredits: {
-              availableCount: 3,
-              nextExpiresAt: creditExpiry,
-              nextCreditId: "cred-9",
-            },
-          });
-        }
-        return jsonResponse({}, 404);
-      }) as typeof fetch;
-
       const liveRes = await plugin.readQuota({
-        profile: "default",
-        displayName: "Default",
-        homeDir,
+        profile: "work",
+        displayName: "Work",
+        homeDir: profileHome,
         realHomeDir: homeDir,
-        isDefault: true,
+        isDefault: false,
+        binaryPath: fakeAgy,
         mode: "live",
-        fetchFn: mockFetch,
       });
 
       expect(liveRes).not.toBeNull();
       expect(liveRes!.unavailable).toBeUndefined();
+      expect(liveRes!.source).toBe("cli");
       expect(liveRes!.email).toBe("dev@example.com");
       expect(liveRes!.credentialFingerprint).toBe(
-        sha256Fingerprint("antigravity", "google-uid-42"),
+        sha256Fingerprint("antigravity", "dev@example.com"),
       );
-      expect(liveRes!.resetCredits).toEqual({
-        available_count: 3,
-        next_expires_at_ms: Date.parse(creditExpiry),
-        next_credit_id: "cred-9",
-      });
-      // Sorted: session/5h alphabetically (Claude & GPT before Gemini), then weekly
-      expect(liveRes!.windows.map((w) => w.id)).toEqual([
-        "3p-5h",
-        "gemini-5h",
-        "gemini-weekly",
+      // Gemini windows sorted ahead of Claude/GPT, 5-hour before weekly, epoch reset omitted
+      expect(liveRes!.windows).toEqual([
+        {
+          id: "gemini-5h",
+          kind: "session",
+          label: "Gemini Models · 5-hour",
+          used_percent: 100,
+          duration_mins: 300,
+          resets_at_ms: Date.parse("2026-12-02T20:37:12Z"),
+        },
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          label: "Gemini Models · Weekly",
+          used_percent: expect.closeTo(56.721136, 4),
+          duration_mins: 10080,
+          resets_at_ms: Date.parse("2026-12-08T06:54:52Z"),
+        },
+        {
+          id: "3p-5h",
+          kind: "session",
+          label: "Claude and GPT models · 5-hour",
+          used_percent: 0,
+          duration_mins: 300,
+        },
       ]);
-      // Synthetic reset time suppressed for remainingFraction === 1
-      const gem5h = liveRes!.windows.find((w) => w.id === "gemini-5h")!;
-      expect(gem5h.used_percent).toBe(0);
-      expect(gem5h.resets_at_ms).toBeUndefined();
-
-      const gemWeekly = liveRes!.windows.find((w) => w.id === "gemini-weekly")!;
-      expect(gemWeekly.used_percent).toBe(25);
-      expect(gemWeekly.resets_at_ms).toBe(Date.parse(realWeeklyReset));
-      expect(seenUrls.some((u) => u.includes(":retrieveUserQuotaSummary"))).toBe(true);
     });
 
-    test("readQuota falls back to fetchAvailableModels and acp_token.json refresh", async () => {
+    test("readQuota reports unavailable states for signed-out, outdated, missing, and failing CLI runs", async () => {
       const plugin = new AntigravityPlugin({ homeDir });
-      const acpPath = path.join(homeDir, "antigravity-acp", "acp_token.json");
-      mkdirSync(path.dirname(acpPath), { recursive: true });
-      writeFileSync(
-        acpPath,
-        JSON.stringify({
-          client_id: "cid",
-          client_secret: "csec",
-          refresh_token: "rtok",
-          project_id: "p1",
-        }),
+
+      const signedOutBin = makeFakeAgy(
+        path.join(tmpRoot, "signed-out"),
+        "echo 'Error: Please sign in to view account usage.' >&2; exit 1",
+      );
+      const outdatedBin = makeFakeAgy(
+        path.join(tmpRoot, "outdated"),
+        `echo 'Error: unexpected argument "usage".' >&2; exit 1`,
+      );
+      const failedBin = makeFakeAgy(
+        path.join(tmpRoot, "failed"),
+        "echo 'Error: network unreachable' >&2; exit 1",
+      );
+      const badJsonBin = makeFakeAgy(
+        path.join(tmpRoot, "bad-json"),
+        `printf '%s' '{"status":"SUCCESS","command":{"name":"usage","data":{}}}'`,
       );
 
-      const mockFetch = (async (input: string | URL | Request) => {
-        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-        if (url.includes("oauth2.googleapis.com/token")) {
-          return jsonResponse({ access_token: "refreshed-tok" });
-        }
-        if (url.includes("/oauth2/v2/userinfo")) {
-          return jsonResponse({}, 500);
-        }
-        if (url.includes(":retrieveUserQuotaSummary")) {
-          return jsonResponse({}, 500);
-        }
-        if (url.includes(":fetchAvailableModels")) {
-          return jsonResponse({
-            models: {
-              "gemini-3.7-flash": {
-                modelProvider: "MODEL_PROVIDER_GOOGLE",
-                quotaInfo: { remainingFraction: 0.4 },
-                weeklyQuotaInfo: { remainingFraction: 0.8 },
-              },
-            },
-          });
-        }
-        return jsonResponse({}, 404);
-      }) as typeof fetch;
-
-      const res = await plugin.readQuota({
-        profile: "acp",
+      const queryBase = {
+        profile: "default",
         homeDir,
         realHomeDir: homeDir,
-        isDefault: false,
-        mode: "live",
-        fetchFn: mockFetch,
+        isDefault: true,
+        mode: "live" as const,
+      };
+
+      const signedOutRes = await plugin.readQuota({
+        ...queryBase,
+        binaryPath: signedOutBin,
+      });
+      expect(signedOutRes!.windows).toEqual([]);
+      expect(signedOutRes!.source).toBe("cli");
+      expect(signedOutRes!.unavailable).toEqual({
+        reason: "unsupported",
+        message: "Sign in with Google to see Antigravity limits.",
       });
 
-      expect(res!.unavailable).toBeUndefined();
-      expect(res!.credentialFingerprint).toBe(
-        sha256Fingerprint("antigravity", "refreshed-tok"),
-      );
-      expect(res!.windows.map((w) => w.id)).toEqual([
-        "gemini-weekly",
-        "gemini-quota",
-      ]);
-      expect(res!.windows[0]!.used_percent).toBeCloseTo(20, 5);
-      expect(res!.windows[1]!.used_percent).toBeCloseTo(60, 5);
+      const outdatedRes = await plugin.readQuota({
+        ...queryBase,
+        binaryPath: outdatedBin,
+      });
+      expect(outdatedRes!.windows).toEqual([]);
+      expect(outdatedRes!.unavailable?.reason).toBe("unsupported");
+      expect(outdatedRes!.unavailable?.message).toContain("1.5.22");
+
+      const failedRes = await plugin.readQuota({
+        ...queryBase,
+        binaryPath: failedBin,
+      });
+      expect(failedRes!.windows).toEqual([]);
+      expect(failedRes!.unavailable?.reason).toBe("probe_failed");
+
+      const badJsonRes = await plugin.readQuota({
+        ...queryBase,
+        binaryPath: badJsonBin,
+      });
+      expect(badJsonRes!.windows).toEqual([]);
+      expect(badJsonRes!.unavailable?.reason).toBe("probe_failed");
+
+      const missingRes = await plugin.readQuota({
+        ...queryBase,
+        binaryPath: path.join(tmpRoot, "does-not-exist", "agy"),
+      });
+      expect(missingRes!.windows).toEqual([]);
+      expect(missingRes!.unavailable?.reason).toBe("unsupported");
     });
 
-    test("normalizeQuotaWindows sorts session/5h before weekly and alphabetical by label", () => {
+    test("normalizeQuotaWindows groups Gemini ahead of Claude/GPT and other pools, with 5h before weekly", () => {
       const plugin = new AntigravityPlugin();
       const input: UsageLimitWindow[] = [
-        { id: "w2", kind: "weekly", label: "Zeta · Weekly", used_percent: 10 },
-        { id: "w1", kind: "weekly", label: "Alpha · Weekly", used_percent: 20 },
-        { id: "s2", kind: "session", label: "Gemini · 5-hour", used_percent: 30 },
-        { id: "s1", kind: "session", label: "Claude · 5-hour", used_percent: 40 },
+        { id: "other-w", kind: "weekly", label: "Zeta · Weekly", used_percent: 10 },
+        { id: "3p-weekly", kind: "weekly", label: "Claude and GPT models · Weekly", used_percent: 20 },
+        { id: "3p-5h", kind: "session", label: "Claude and GPT models · 5-hour", used_percent: 40 },
+        { id: "gemini-weekly", kind: "weekly", label: "Gemini Models · Weekly", used_percent: 15 },
+        { id: "gemini-5h", kind: "session", label: "Gemini Models · 5-hour", used_percent: 30 },
       ];
       expect(plugin.normalizeQuotaWindows(input).map((w) => w.id)).toEqual([
-        "s1",
-        "s2",
-        "w1",
-        "w2",
+        "gemini-5h",
+        "gemini-weekly",
+        "3p-5h",
+        "3p-weekly",
+        "other-w",
       ]);
     });
   });

@@ -1,4 +1,4 @@
-import type { ResetCredits, UsageLimitWindow } from "@spaces/types";
+import type { UsageLimitWindow } from "@spaces/types";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import * as os from "node:os";
@@ -14,7 +14,6 @@ import {
 import {
   isSafeRegularFile,
   resolveProfileHome,
-  safeLimitFetch,
   scanJsonlFileIncremental,
   sha256Fingerprint,
 } from "../../telemetry/helpers";
@@ -41,6 +40,7 @@ import {
   resolveRealDBusAddress,
   resolveRealXdgPaths,
   resolveRestoreEnvScriptPath,
+  RESTORE_ENV_SCRIPT_NAME,
 } from "../profiles";
 import {
   HeadlessUnsupportedError,
@@ -1020,7 +1020,8 @@ export class AntigravityPlugin implements HarnessPlugin {
         .slice(0, 6);
       const realXdg = resolveRealXdgPaths(baseHome, reqEnv, spacesDir);
       const realDBus = resolveRealDBusAddress(reqEnv);
-      const restoreScript = resolveRestoreEnvScriptPath(spacesDir);
+      const restoreScriptDir = path.join(geminiDir, "antigravity-cli");
+      const restoreScript = resolveRestoreEnvScriptPath(restoreScriptDir);
 
       // Apply the credential-store boundary after profile.env overrides so the
       // profile cannot reconnect to a desktop keyring or another provider's home.
@@ -1049,7 +1050,7 @@ export class AntigravityPlugin implements HarnessPlugin {
       if (
         prevBashEnv &&
         prevBashEnv !== restoreScript &&
-        !prevBashEnv.endsWith("/harness-restore-env.sh")
+        path.basename(prevBashEnv) !== RESTORE_ENV_SCRIPT_NAME
       ) {
         env.HARNESS_PREV_BASH_ENV = prevBashEnv;
       } else if (reqEnv.HARNESS_PREV_BASH_ENV?.trim()) {
@@ -1073,9 +1074,20 @@ export class AntigravityPlugin implements HarnessPlugin {
   }
 
   prepareProfileHome(ctx: ProfilePrepareContext): void {
-    prepareStandardProfileHome(this.spec, ctx);
-    if (ctx.launch.env.BASH_ENV?.endsWith("/harness-restore-env.sh")) {
-      ctx.launch.env.BASH_ENV = ensureRestoreEnvScript(ctx.spacesDir);
+    let overlayErr: unknown;
+    try {
+      prepareStandardProfileHome(this.spec, ctx);
+    } catch (err) {
+      overlayErr = err;
+    }
+
+    const bashEnv = ctx.launch.env.BASH_ENV;
+    if (bashEnv && path.basename(bashEnv) === RESTORE_ENV_SCRIPT_NAME) {
+      ctx.launch.env.BASH_ENV = ensureRestoreEnvScript(path.dirname(bashEnv));
+    }
+
+    if (overlayErr !== undefined) {
+      throw overlayErr;
     }
   }
 
@@ -1210,111 +1222,102 @@ export class AntigravityPlugin implements HarnessPlugin {
       );
     }
 
-    const credsResult = await resolveAntigravityCredentials(q, homeDir, nowMs);
-    if ("unavailable" in credsResult) {
+    const realHome = q.realHomeDir.trim() || this.homeDir || realHomeDir();
+    const binary = resolveAntigravityUsageBinary(q, realHome);
+    if (!binary || (path.isAbsolute(binary) && !existsSync(binary))) {
       return antigravityUnavailable(
         q,
-        credsResult.unavailable.reason,
-        credsResult.unavailable.message,
+        "unsupported",
+        "Antigravity CLI not found.",
         nowMs,
       );
     }
 
-    const creds = credsResult.creds;
-    const arch = process.arch === "x64" ? "x64" : process.arch;
-    const ua = `antigravity/hub/2.24.0 (aidev_client; os_type=${process.platform}; arch=${arch}; cl=963137146)`;
-    const reqBody = JSON.stringify(
-      creds.projectId ? { project: creds.projectId } : {},
-    );
-
-    const [userInfo, summaryRes] = await Promise.all([
-      fetchAntigravityUserInfo(q, creds.accessToken),
-      fetchAntigravitySummary(q, creds.accessToken, ua, reqBody),
-    ]);
-
-    let windows = summaryRes.windows;
-    const resetCredits = summaryRes.resetCredits;
-
-    let hasGemini = false;
-    let hasThirdParty = false;
-    for (const w of windows) {
-      const low = w.id.toLowerCase();
-      if (low.startsWith("gemini-")) hasGemini = true;
-      if (
-        low.startsWith("3p-") ||
-        low.startsWith("claude-") ||
-        low.startsWith("gpt-")
-      ) {
-        hasThirdParty = true;
+    const env = buildAntigravityUsageEnv(q, homeDir, realHome);
+    let cliResult: AntigravityUsageCliResult;
+    try {
+      cliResult = await runAntigravityUsageCli(binary, homeDir, env, q.signal);
+    } catch (err) {
+      if (isEnoentError(err)) {
+        return antigravityUnavailable(
+          q,
+          "unsupported",
+          "Antigravity CLI not found.",
+          nowMs,
+        );
       }
-    }
-
-    if (windows.length === 0 || !hasGemini) {
-      const modelWins = await fetchAntigravityModels(
-        q,
-        creds.accessToken,
-        ua,
-        reqBody,
-      );
-      if (modelWins.length > 0) {
-        const merged = new Map<string, UsageLimitWindow>();
-        for (const w of windows) {
-          merged.set(w.id, w);
-        }
-        for (const w of modelWins) {
-          const low = w.id.toLowerCase();
-          if (
-            hasThirdParty &&
-            (low.startsWith("claude-") || low.startsWith("gpt-"))
-          ) {
-            continue;
-          }
-          const prev = merged.get(w.id);
-          if (!prev || w.used_percent > prev.used_percent) {
-            merged.set(w.id, w);
-          }
-        }
-        windows = Array.from(merged.values());
-      }
-    }
-
-    windows = this.normalizeQuotaWindows(windows);
-    if (windows.length === 0) {
       return antigravityUnavailable(
         q,
         "probe_failed",
-        "Antigravity did not return usable quota information.",
+        "Could not read Antigravity limits.",
         nowMs,
       );
     }
 
-    const email = creds.email || userInfo.email || undefined;
-    const credentialFingerprint = sha256Fingerprint(
-      "antigravity",
-      userInfo.userId || creds.accessToken,
-    );
+    if (cliResult.aborted || cliResult.timedOut) {
+      return antigravityUnavailable(
+        q,
+        "probe_failed",
+        "Could not read Antigravity limits.",
+        nowMs,
+      );
+    }
+
+    if (cliResult.exitCode !== 0) {
+      if (/please sign in/i.test(cliResult.stderr)) {
+        return antigravityUnavailable(
+          q,
+          "unsupported",
+          "Sign in with Google to see Antigravity limits.",
+          nowMs,
+        );
+      }
+      if (/unexpected argument ["']?usage["']?/i.test(cliResult.stderr)) {
+        return antigravityUnavailable(
+          q,
+          "unsupported",
+          `Update Antigravity to ${ANTIGRAVITY_USAGE_MIN_VERSION} or newer to see limits.`,
+          nowMs,
+        );
+      }
+      return antigravityUnavailable(
+        q,
+        "probe_failed",
+        "Could not read Antigravity limits.",
+        nowMs,
+      );
+    }
+
+    const parsed = parseAntigravityUsageOutput(cliResult.stdout);
+    if ("unavailable" in parsed) {
+      return antigravityUnavailable(
+        q,
+        parsed.unavailable.reason,
+        parsed.unavailable.message,
+        nowMs,
+      );
+    }
+
+    const windows = this.normalizeQuotaWindows(parsed.windows);
+    const { email, credentialFingerprint } = readAntigravityTokenIdentity(homeDir);
 
     return {
       provider: "antigravity",
       profile: q.profile,
       ...(q.displayName ? { displayName: q.displayName } : {}),
       ...(email ? { email } : {}),
-      source: "api",
+      source: "cli",
       observedAtMs: nowMs,
-      credentialFingerprint,
+      ...(credentialFingerprint ? { credentialFingerprint } : {}),
       windows,
-      ...(resetCredits ? { resetCredits } : {}),
     };
   }
 
   normalizeQuotaWindows(windows: UsageLimitWindow[]): UsageLimitWindow[] {
-    return windows.slice().sort((a, b) => {
-      const rankDiff = antigravityWindowKindRank(a) - antigravityWindowKindRank(b);
-      if (rankDiff !== 0) return rankDiff;
-      const labelDiff = a.label.localeCompare(b.label);
-      if (labelDiff !== 0) return labelDiff;
-      return a.id.localeCompare(b.id);
-    });
+    if (windows.length < 2) {
+      return windows.slice();
+    }
+    return windows.slice().sort(compareAntigravityUsageWindows);
   }
 }
 
@@ -1323,9 +1326,10 @@ const ANTIGRAVITY_MIN_INPUT_TOK = 100;
 const ANTIGRAVITY_MIN_OUTPUT_TOK = 50;
 const ANTIGRAVITY_SESSION_WINDOW_MINS = 300;
 const ANTIGRAVITY_WEEKLY_WINDOW_MINS = 10080;
-const ANTIGRAVITY_QUOTA_ENDPOINT = "https://cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_TOKEN_URL = "https://oauth2.googleapis.com/token";
-const ANTIGRAVITY_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
+const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
+const ANTIGRAVITY_USAGE_TIMEOUT_MS = 30_000;
+const ANTIGRAVITY_USAGE_STDOUT_MAX_BYTES = 256 * 1024;
+const ANTIGRAVITY_USAGE_STDERR_MAX_BYTES = 16 * 1024;
 
 interface AntigravityUsageScanState {
   currentUserMessage: string;
@@ -1643,12 +1647,93 @@ function extractAntigravityCwd(args?: Record<string, unknown>): string {
   return "";
 }
 
-function antigravityWindowKindRank(w: UsageLimitWindow): number {
-  const k = w.kind.toLowerCase();
-  if (k === "session" || k === "5h") return 0;
-  if (k === "weekly") return 1;
-  if (k === "monthly") return 2;
-  return 3;
+const ANTIGRAVITY_USAGE_REMOVED_ENV_KEYS = new Set([
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GCLOUD_PROJECT",
+  "CLOUDSDK_CORE_PROJECT",
+  "GOOGLE_GEMINI_BASE_URL",
+  "ANTIGRAVITY_APP_DATA_DIR",
+  "ANTIGRAVITY_CONFIG_REL_DIR",
+  "ANTIGRAVITY_HOME",
+  "ANTIGRAVITY_GEMINI_DIR",
+  "GEMINI_HOME",
+  "AGY_ACP_CCPA_PROJECT",
+  "AGY_ACP_ENABLE_OAUTH",
+  "AGY_ACP_FORCE_FILE_STORAGE",
+  "AGY_CLI_DISABLE_AUTO_UPDATE",
+  "BROWSER",
+  "PYTHONUNBUFFERED",
+  "ELECTRON_RUN_AS_NODE",
+  "CHROME_CRASHPAD_PIPE_NAME",
+  "BASH_ENV",
+]);
+
+const ANTIGRAVITY_USAGE_WINDOWS: Record<
+  string,
+  { kind: "session" | "weekly"; label: string; mins: number }
+> = {
+  "5h": { kind: "session", label: "5-hour", mins: ANTIGRAVITY_SESSION_WINDOW_MINS },
+  weekly: { kind: "weekly", label: "Weekly", mins: ANTIGRAVITY_WEEKLY_WINDOW_MINS },
+};
+
+const ANTIGRAVITY_WINDOW_KIND_ORDER: Record<string, number> = {
+  session: 0,
+  "5h": 0,
+  weekly: 1,
+  monthly: 2,
+  other: 3,
+};
+
+function antigravityWindowGroup(window: Pick<UsageLimitWindow, "id" | "label">): {
+  rank: number;
+  key: string;
+} {
+  const separator = window.label.indexOf(" · ");
+  const labelGroup =
+    separator > 0 ? window.label.slice(0, separator).trim().toLowerCase() : null;
+  const idPrefix = /^(.+)-[^-]+$/.exec(window.id)?.[1]?.toLowerCase() ?? null;
+  const key =
+    (labelGroup !== "antigravity" ? labelGroup : null) ??
+    idPrefix ??
+    window.id.toLowerCase();
+  if (
+    idPrefix === "gemini" ||
+    idPrefix?.startsWith("gemini-") ||
+    labelGroup?.startsWith("gemini")
+  ) {
+    return { rank: 0, key };
+  }
+  if (
+    idPrefix === "3p" ||
+    idPrefix?.startsWith("3p-") ||
+    labelGroup?.includes("claude") ||
+    labelGroup?.includes("gpt")
+  ) {
+    return { rank: 1, key };
+  }
+  return { rank: 2, key };
+}
+
+function compareAntigravityUsageWindows(
+  left: Pick<UsageLimitWindow, "id" | "kind" | "label">,
+  right: Pick<UsageLimitWindow, "id" | "kind" | "label">,
+): number {
+  const leftGroup = antigravityWindowGroup(left);
+  const rightGroup = antigravityWindowGroup(right);
+  const leftKind = ANTIGRAVITY_WINDOW_KIND_ORDER[left.kind.toLowerCase()] ?? 3;
+  const rightKind = ANTIGRAVITY_WINDOW_KIND_ORDER[right.kind.toLowerCase()] ?? 3;
+  return (
+    leftGroup.rank - rightGroup.rank ||
+    leftGroup.key.localeCompare(rightGroup.key) ||
+    leftKind - rightKind ||
+    left.id.localeCompare(right.id)
+  );
 }
 
 function antigravityUnavailable(
@@ -1661,7 +1746,7 @@ function antigravityUnavailable(
     provider: "antigravity",
     profile: q.profile,
     ...(q.displayName ? { displayName: q.displayName } : {}),
-    source: "api",
+    source: "cli",
     observedAtMs,
     windows: [],
     unavailable: { reason, message },
@@ -1690,12 +1775,6 @@ interface AntigravityOAuthTokenFile {
   email?: string;
 }
 
-interface AntigravityResolvedCreds {
-  accessToken: string;
-  projectId: string;
-  email: string;
-}
-
 function readSafeJson<T>(
   filePath: string,
 ): { exists: boolean; data?: T; parseError?: boolean } {
@@ -1710,504 +1789,319 @@ function readSafeJson<T>(
   }
 }
 
-async function resolveAntigravityCredentials(
-  q: QuotaQuery,
-  homeDir: string,
-  nowMs: number,
-): Promise<
-  | { creds: AntigravityResolvedCreds }
-  | { unavailable: { reason: LimitUnavailableReason; message: string } }
-> {
-  const primaryPath = path.join(
+function readAntigravityTokenIdentity(homeDir: string): {
+  email?: string;
+  credentialFingerprint?: string;
+} {
+  const tokenPath = path.join(
     homeDir,
     ".gemini",
     "antigravity-cli",
     "antigravity-oauth-token",
   );
-  const primaryRes = readSafeJson<AntigravityOAuthTokenFile>(primaryPath);
-  let primaryExpired = false;
-
-  if (primaryRes.exists && !primaryRes.parseError && primaryRes.data) {
-    const p = primaryRes.data;
-    const accessToken = (p.token?.access_token ?? p.access_token ?? "").trim();
-    const refreshToken = (p.token?.refresh_token ?? p.refresh_token ?? "").trim();
-    const expiryRaw = (p.token?.expiry ?? p.expiry ?? "").trim();
-    const email = (p.id_token_email ?? p.email ?? "").trim();
-    const projectId = (p.project_id ?? "").trim();
-    const clientId = (p.client_id ?? "").trim();
-    const clientSecret = (p.client_secret ?? "").trim();
-
-    let expired = false;
-    if (expiryRaw) {
-      const expMs = normalizeEpochMs(expiryRaw);
-      if (expMs > 0 && expMs <= nowMs + 60_000) {
-        expired = true;
-      }
-    }
-
-    if (accessToken && !expired) {
-      return { creds: { accessToken, projectId, email } };
-    }
-    if (clientId && clientSecret && refreshToken) {
-      const refreshed = await exchangeAntigravityRefreshToken(
-        q,
-        clientId,
-        clientSecret,
-        refreshToken,
-      );
-      if (!refreshed) {
-        return {
-          unavailable: {
-            reason: "probe_failed",
-            message: "Could not refresh Antigravity OAuth token.",
-          },
-        };
-      }
-      return { creds: { accessToken: refreshed, projectId, email } };
-    }
-    if (expired) {
-      primaryExpired = true;
-    }
+  const res = readSafeJson<AntigravityOAuthTokenFile>(tokenPath);
+  if (!res.exists || res.parseError || !res.data) {
+    return {};
   }
-
-  const secondaryCandidates = [
-    path.join(homeDir, "antigravity-acp", "acp_token.json"),
-    path.join(homeDir, ".gemini", "antigravity-cli", "acp_token.json"),
-  ];
-  let secondaryParseError = false;
-
-  for (const secPath of secondaryCandidates) {
-    const secRes = readSafeJson<AntigravityOAuthTokenFile>(secPath);
-    if (!secRes.exists) continue;
-    if (secRes.parseError || !secRes.data) {
-      secondaryParseError = true;
-      continue;
-    }
-    const s = secRes.data;
-    const accessToken = (s.token?.access_token ?? s.access_token ?? "").trim();
-    const refreshToken = (s.token?.refresh_token ?? s.refresh_token ?? "").trim();
-    const expiryRaw = (s.token?.expiry ?? s.expiry ?? "").trim();
-    const email = (s.id_token_email ?? s.email ?? "").trim();
-    const projectId = (s.project_id ?? "").trim();
-    const clientId = (s.client_id ?? "").trim();
-    const clientSecret = (s.client_secret ?? "").trim();
-
-    let expired = false;
-    if (expiryRaw) {
-      const expMs = normalizeEpochMs(expiryRaw);
-      if (expMs > 0 && expMs <= nowMs + 60_000) {
-        expired = true;
-      }
-    }
-
-    if (accessToken && !expired) {
-      return { creds: { accessToken, projectId, email } };
-    }
-    if (clientId && clientSecret && refreshToken) {
-      const refreshed = await exchangeAntigravityRefreshToken(
-        q,
-        clientId,
-        clientSecret,
-        refreshToken,
-      );
-      if (!refreshed) {
-        return {
-          unavailable: {
-            reason: "probe_failed",
-            message: "Could not refresh Antigravity OAuth token.",
-          },
-        };
-      }
-      return { creds: { accessToken: refreshed, projectId, email } };
-    }
-  }
-
-  if (primaryExpired) {
-    return {
-      unavailable: {
-        reason: "probe_failed",
-        message: "Antigravity OAuth token expired; open profile to refresh.",
-      },
-    };
-  }
-
-  if (primaryRes.parseError || secondaryParseError) {
-    return {
-      unavailable: {
-        reason: "probe_failed",
-        message: "Could not read Antigravity token file.",
-      },
-    };
-  }
-
-  return {
-    unavailable: {
-      reason: "unsupported",
-      message: "Sign in with Google to see Antigravity limits.",
-    },
-  };
+  const email = (res.data.id_token_email ?? res.data.email ?? "").trim() || undefined;
+  const secret = (
+    res.data.token?.refresh_token ??
+    res.data.refresh_token ??
+    res.data.token?.access_token ??
+    res.data.access_token ??
+    ""
+  ).trim();
+  const credentialFingerprint = email
+    ? sha256Fingerprint("antigravity", email.toLowerCase())
+    : secret
+      ? sha256Fingerprint("antigravity", secret)
+      : undefined;
+  return { email, credentialFingerprint };
 }
 
-async function exchangeAntigravityRefreshToken(
+function resolveAntigravityUsageBinary(
   q: QuotaQuery,
-  clientId: string,
-  clientSecret: string,
-  refreshToken: string,
-): Promise<string> {
-  const form = new URLSearchParams({
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
-    grant_type: "refresh_token",
-  });
-  try {
-    const resp = await safeLimitFetch(ANTIGRAVITY_TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: form.toString(),
-      fetchFn: q.fetchFn,
-      signal: q.signal,
-    });
-    if (!resp.ok) return "";
-    const parsed = JSON.parse(resp.bodyText) as { access_token?: string };
-    return typeof parsed.access_token === "string"
-      ? parsed.access_token.trim()
-      : "";
-  } catch {
-    return "";
+  realHome: string,
+): string | null {
+  if (q.binaryPath?.trim()) {
+    return expandTilde(q.binaryPath.trim(), realHome);
   }
-}
-
-async function fetchAntigravityUserInfo(
-  q: QuotaQuery,
-  accessToken: string,
-): Promise<{ userId: string; email: string }> {
-  try {
-    const resp = await safeLimitFetch(ANTIGRAVITY_USERINFO_URL, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${accessToken}` },
-      fetchFn: q.fetchFn,
-      signal: q.signal,
-    });
-    if (!resp.ok) return { userId: "", email: "" };
-    const info = JSON.parse(resp.bodyText) as { id?: string; email?: string };
-    return {
-      userId: typeof info.id === "string" ? info.id.trim() : "",
-      email: typeof info.email === "string" ? info.email.trim() : "",
-    };
-  } catch {
-    return { userId: "", email: "" };
+  const defaultBin = expandTilde(DEFAULT_ANTIGRAVITY_BINARY, realHome);
+  if (existsSync(defaultBin)) {
+    return defaultBin;
   }
+  return Bun.which("agy") ?? null;
 }
 
-interface AntigravityBucket {
-  bucketId?: string;
-  window?: string;
-  displayName?: string;
-  description?: string;
-  disabled?: boolean;
-  remainingFraction?: number;
-  resetTime?: string;
-}
-
-interface AntigravityCreditsBlock {
-  availableCount?: number;
-  available_count?: number;
-  nextExpiresAt?: string;
-  next_expires_at?: string;
-  nextCreditId?: string;
-  next_credit_id?: string;
-}
-
-interface AntigravitySummaryResponse {
-  groups?: Array<{
-    displayName?: string;
-    buckets?: AntigravityBucket[];
-  }>;
-  buckets?: AntigravityBucket[];
-  resetCredits?: AntigravityCreditsBlock;
-  reset_credits?: AntigravityCreditsBlock;
-  credits?: AntigravityCreditsBlock;
-  availableResets?: number;
-  available_resets?: number;
-}
-
-interface AntigravityQuotaInfo {
-  remainingFraction?: number;
-  resetTime?: string;
-}
-
-interface AntigravityModelsResponse {
-  models?: Record<
-    string,
-    {
-      modelProvider?: string;
-      quotaInfo?: AntigravityQuotaInfo;
-      weeklyQuotaInfo?: AntigravityQuotaInfo;
-    }
-  >;
-}
-
-async function fetchAntigravitySummary(
-  q: QuotaQuery,
-  accessToken: string,
-  ua: string,
-  reqBody: string,
-): Promise<{ windows: UsageLimitWindow[]; resetCredits?: ResetCredits }> {
-  try {
-    const requestedAtMs = Date.now();
-    const resp = await safeLimitFetch(
-      `${ANTIGRAVITY_QUOTA_ENDPOINT}/v1internal:retrieveUserQuotaSummary`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "User-Agent": ua,
-          "Content-Type": "application/json",
-        },
-        body: reqBody,
-        fetchFn: q.fetchFn,
-        signal: q.signal,
-      },
-    );
-    if (!resp.ok) {
-      return { windows: [] };
-    }
-    const summary = JSON.parse(resp.bodyText) as AntigravitySummaryResponse;
-    return {
-      windows: parseAntigravitySummaryWindows(summary, requestedAtMs),
-      resetCredits: parseAntigravityResetCredits(summary),
-    };
-  } catch {
-    return { windows: [] };
+function resolveAntigravityCaBundle(
+  env: Record<string, string>,
+): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  if (env.SSL_CERT_FILE !== undefined || env.SSL_CERT_DIR !== undefined) {
+    return undefined;
   }
-}
-
-function antigravitySummaryResetTimeMs(
-  b: AntigravityBucket,
-  durationMins: number | undefined,
-  requestedAtMs: number,
-): number | undefined {
-  const resetsAtMs = normalizeEpochMs(b.resetTime);
-  if (resetsAtMs <= 0) return undefined;
-  if (
-    b.remainingFraction === 1 &&
-    !(typeof b.description === "string" && b.description.trim() !== "") &&
-    durationMins &&
-    durationMins > 0
-  ) {
-    const expectedMs = requestedAtMs + durationMins * 60_000;
-    if (Math.abs(resetsAtMs - expectedMs) <= 60_000) {
-      return undefined;
-    }
-  }
-  return resetsAtMs;
-}
-
-function parseAntigravitySummaryWindows(
-  summary: AntigravitySummaryResponse,
-  requestedAtMs: number,
-): UsageLimitWindow[] {
-  const groups: Array<{ displayName: string; buckets: AntigravityBucket[] }> = [];
-  const hasGroupBuckets =
-    Array.isArray(summary.groups) &&
-    summary.groups.some((g) => Array.isArray(g.buckets) && g.buckets.length > 0);
-
-  if (hasGroupBuckets && Array.isArray(summary.groups)) {
-    for (const g of summary.groups) {
-      if (Array.isArray(g.buckets)) {
-        groups.push({
-          displayName: (g.displayName ?? "").trim(),
-          buckets: g.buckets,
-        });
-      }
-    }
-  } else if (Array.isArray(summary.buckets) && summary.buckets.length > 0) {
-    groups.push({ displayName: "", buckets: summary.buckets });
-  }
-
-  const byId = new Map<string, UsageLimitWindow>();
-  for (const group of groups) {
-    for (const b of group.buckets) {
-      const bucketId = (b.bucketId ?? "").trim();
-      if (
-        b.disabled ||
-        !bucketId ||
-        typeof b.remainingFraction !== "number" ||
-        !Number.isFinite(b.remainingFraction)
-      ) {
-        continue;
-      }
-
-      let family = group.displayName;
-      if (bucketId.startsWith("gemini-argon-")) {
-        if (!family) family = "Gemini Argon";
-      } else if (bucketId.startsWith("gemini-carbon-")) {
-        if (!family) family = "Gemini Carbon";
-      } else if (bucketId.startsWith("gemini-")) {
-        family = "Gemini";
-      } else if (bucketId.startsWith("3p-")) {
-        family = "Claude & GPT (shared)";
-      } else if (!family) {
-        family = bucketId;
-      }
-
-      let kind = "other";
-      let durationMins: number | undefined;
-      let windowName = (b.displayName ?? "").trim();
-      if (b.window === "weekly") {
-        kind = "weekly";
-        durationMins = ANTIGRAVITY_WEEKLY_WINDOW_MINS;
-        windowName = "Weekly";
-      } else if (b.window === "5h") {
-        kind = "session";
-        durationMins = ANTIGRAVITY_SESSION_WINDOW_MINS;
-        windowName = "5-hour";
-      } else if (!windowName) {
-        windowName = "Quota";
-      }
-
-      const resetsAtMs = antigravitySummaryResetTimeMs(
-        b,
-        durationMins,
-        requestedAtMs,
-      );
-      byId.set(bucketId, {
-        id: bucketId,
-        kind,
-        label: `${family} · ${windowName}`,
-        used_percent: (1 - clampFraction(b.remainingFraction)) * 100,
-        ...(durationMins !== undefined ? { duration_mins: durationMins } : {}),
-        ...(resetsAtMs !== undefined ? { resets_at_ms: resetsAtMs } : {}),
-      });
-    }
-  }
-
-  return Array.from(byId.values());
-}
-
-function parseAntigravityResetCredits(
-  summary: AntigravitySummaryResponse,
-): ResetCredits | undefined {
-  for (const blk of [
-    summary.resetCredits,
-    summary.reset_credits,
-    summary.credits,
+  for (const candidate of [
+    env.NIX_SSL_CERT_FILE,
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
   ]) {
-    if (!blk || typeof blk !== "object") continue;
-    const rawCount =
-      typeof blk.availableCount === "number"
-        ? blk.availableCount
-        : typeof blk.available_count === "number"
-          ? blk.available_count
-          : undefined;
-    if (rawCount === undefined || !Number.isFinite(rawCount)) continue;
-    const availableCount = Math.max(0, Math.trunc(rawCount));
-    const nextExpiresAtMs = normalizeEpochMs(
-      blk.nextExpiresAt ?? blk.next_expires_at,
-    );
-    const nextCreditId = (blk.nextCreditId ?? blk.next_credit_id ?? "").trim();
-    return {
-      available_count: availableCount,
-      ...(nextExpiresAtMs > 0 ? { next_expires_at_ms: nextExpiresAtMs } : {}),
-      ...(nextCreditId ? { next_credit_id: nextCreditId } : {}),
-    };
-  }
-
-  const rawAvail =
-    typeof summary.availableResets === "number"
-      ? summary.availableResets
-      : typeof summary.available_resets === "number"
-        ? summary.available_resets
-        : undefined;
-  if (rawAvail !== undefined && Number.isFinite(rawAvail)) {
-    return { available_count: Math.max(0, Math.trunc(rawAvail)) };
+    if (candidate && path.isAbsolute(candidate) && existsSync(candidate)) {
+      return candidate;
+    }
   }
   return undefined;
 }
 
-async function fetchAntigravityModels(
+function buildAntigravityUsageEnv(
   q: QuotaQuery,
-  accessToken: string,
-  ua: string,
-  reqBody: string,
-): Promise<UsageLimitWindow[]> {
+  homeDir: string,
+  realHome: string,
+): Record<string, string> {
+  const mergedInput: Record<string, string | undefined> = {
+    ...process.env,
+    ...q.env,
+  };
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(mergedInput)) {
+    if (value === undefined) continue;
+    if (ANTIGRAVITY_USAGE_REMOVED_ENV_KEYS.has(key.toUpperCase())) continue;
+    env[key] = value;
+  }
+
+  // `agy usage` ignores GEMINI_HOME and reads `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`.
+  env.HOME = homeDir;
+  env.USERPROFILE = homeDir;
+
+  if (!q.isDefault || path.resolve(homeDir) !== path.resolve(realHome)) {
+    const scopeHash = createHash("sha256")
+      .update(homeDir)
+      .digest("hex")
+      .slice(0, 6);
+    env.XDG_CONFIG_HOME = path.join(homeDir, ".config");
+    env.XDG_DATA_HOME = path.join(homeDir, ".local", "share");
+    env.XDG_STATE_HOME = path.join(homeDir, ".local", "state");
+    env.XDG_CACHE_HOME = path.join(homeDir, ".cache");
+    env.DBUS_SESSION_BUS_ADDRESS = "disabled:";
+    env.ANTIGRAVITY_CREDENTIAL_SCOPE = `harness-profile-${scopeHash}`;
+  }
+
+  env.SSH_CONNECTION = env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0";
+  env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+
+  const caBundlePath = resolveAntigravityCaBundle(env);
+  if (caBundlePath !== undefined) {
+    env.SSL_CERT_FILE = caBundlePath;
+  }
+
+  return env;
+}
+
+function isEnoentError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "ENOENT") return true;
+  const msg = (err as { message?: unknown }).message;
+  return typeof msg === "string" && /\bENOENT\b|no such file/i.test(msg);
+}
+
+async function readStreamBounded(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    const resp = await safeLimitFetch(
-      `${ANTIGRAVITY_QUOTA_ENDPOINT}/v1internal:fetchAvailableModels`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "User-Agent": ua,
-          "Content-Type": "application/json",
-        },
-        body: reqBody,
-        fetchFn: q.fetchFn,
-        signal: q.signal,
-      },
-    );
-    if (!resp.ok) return [];
-    const models = JSON.parse(resp.bodyText) as AntigravityModelsResponse;
-    return parseAntigravityModelWindows(models);
-  } catch {
-    return [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total < maxBytes) {
+        const remaining = maxBytes - total;
+        const slice =
+          value.byteLength <= remaining ? value : value.subarray(0, remaining);
+        chunks.push(slice);
+        total += slice.byteLength;
+      }
+      // Continue draining remaining chunks so the child process never blocks on a full pipe.
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder("utf-8").decode(Buffer.concat(chunks, total));
+}
+
+interface AntigravityUsageCliResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+async function runAntigravityUsageCli(
+  binary: string,
+  cwd: string,
+  env: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<AntigravityUsageCliResult> {
+  if (signal?.aborted) {
+    return { stdout: "", stderr: "", exitCode: -1, timedOut: false, aborted: true };
+  }
+
+  const spawnCwd = existsSync(cwd) ? cwd : os.tmpdir();
+  const proc = Bun.spawn([binary, "usage", "--json"], {
+    cwd: spawnCwd,
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let timedOut = false;
+  let aborted = false;
+
+  const killChild = () => {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // Child may have already exited.
+    }
+  };
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killChild();
+  }, ANTIGRAVITY_USAGE_TIMEOUT_MS);
+
+  const onAbort = () => {
+    aborted = true;
+    killChild();
+  };
+
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      readStreamBounded(proc.stdout, ANTIGRAVITY_USAGE_STDOUT_MAX_BYTES),
+      readStreamBounded(proc.stderr, ANTIGRAVITY_USAGE_STDERR_MAX_BYTES),
+      proc.exited,
+    ]);
+    return { stdout, stderr, exitCode, timedOut, aborted };
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
-function parseAntigravityModelWindows(
-  modelsResp: AntigravityModelsResponse,
-): UsageLimitWindow[] {
-  if (!modelsResp.models || typeof modelsResp.models !== "object") {
-    return [];
+interface AntigravityCliUsageBucket {
+  id?: unknown;
+  name?: unknown;
+  window?: unknown;
+  remaining_fraction?: unknown;
+  reset_time?: unknown;
+}
+
+interface AntigravityCliUsageGroup {
+  name?: unknown;
+  buckets?: unknown;
+}
+
+interface AntigravityCliUsageOutput {
+  status?: unknown;
+  command?: {
+    name?: unknown;
+    data?: {
+      groups?: unknown;
+    };
+  };
+}
+
+function parseAntigravityUsageOutput(
+  stdout: string,
+):
+  | { windows: UsageLimitWindow[] }
+  | { unavailable: { reason: LimitUnavailableReason; message: string } } {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(stdout.trim());
+  } catch {
+    return {
+      unavailable: {
+        reason: "probe_failed",
+        message: "Could not read Antigravity limits.",
+      },
+    };
   }
+
+  if (!isPlainObject(decoded)) {
+    return {
+      unavailable: {
+        reason: "probe_failed",
+        message: "Could not read Antigravity limits.",
+      },
+    };
+  }
+
+  const output = decoded as AntigravityCliUsageOutput;
+  if (
+    output.status !== "SUCCESS" ||
+    !isPlainObject(output.command) ||
+    output.command.name !== "usage" ||
+    !isPlainObject(output.command.data) ||
+    !Array.isArray(output.command.data.groups)
+  ) {
+    return {
+      unavailable: {
+        reason: "probe_failed",
+        message: "Could not read Antigravity limits.",
+      },
+    };
+  }
+
   const byId = new Map<string, UsageLimitWindow>();
+  for (const rawGroup of output.command.data.groups) {
+    if (!isPlainObject(rawGroup)) continue;
+    const group = rawGroup as AntigravityCliUsageGroup;
+    const groupName =
+      (typeof group.name === "string" ? group.name.trim() : "") || "Antigravity";
+    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
 
-  for (const [modelId, m] of Object.entries(modelsResp.models)) {
-    let family = "";
-    if (
-      m.modelProvider === "MODEL_PROVIDER_GOOGLE" ||
-      modelId.startsWith("gemini-")
-    ) {
-      family = "Gemini";
-    } else if (
-      m.modelProvider === "MODEL_PROVIDER_ANTHROPIC" ||
-      modelId.startsWith("claude-")
-    ) {
-      family = "Claude";
-    } else if (
-      m.modelProvider === "MODEL_PROVIDER_OPENAI" ||
-      modelId.startsWith("gpt-")
-    ) {
-      family = "GPT";
-    } else {
-      continue;
-    }
-
-    const pairs: Array<{ suffix: string; quota?: AntigravityQuotaInfo }> = [
-      { suffix: "quota", quota: m.quotaInfo },
-      { suffix: "weekly", quota: m.weeklyQuotaInfo },
-    ];
-
-    for (const pair of pairs) {
-      if (
-        !pair.quota ||
-        typeof pair.quota.remainingFraction !== "number" ||
-        !Number.isFinite(pair.quota.remainingFraction)
-      ) {
+    for (const rawBucket of buckets) {
+      if (!isPlainObject(rawBucket)) continue;
+      const bucket = rawBucket as AntigravityCliUsageBucket;
+      const id = typeof bucket.id === "string" ? bucket.id.trim() : "";
+      const fraction = bucket.remaining_fraction;
+      if (!id || typeof fraction !== "number" || !Number.isFinite(fraction)) {
         continue;
       }
-      const id = `${family.toLowerCase()}-${pair.suffix}`;
-      const isWeekly = pair.suffix === "weekly";
-      const resetsAtMs = normalizeEpochMs(pair.quota.resetTime);
+
+      const windowKey = typeof bucket.window === "string" ? bucket.window : "";
+      const mapped = ANTIGRAVITY_USAGE_WINDOWS[windowKey];
+      const bucketName =
+        (typeof bucket.name === "string" ? bucket.name.trim() : "") || "Quota";
+      const label = `${groupName} · ${mapped?.label ?? bucketName}`;
+      const resetsAtMs =
+        typeof bucket.reset_time === "string"
+          ? normalizeEpochMs(bucket.reset_time)
+          : 0;
+
       const win: UsageLimitWindow = {
         id,
-        kind: isWeekly ? "weekly" : "other",
-        label: isWeekly ? `${family} · Weekly` : `${family} · Reported quota`,
-        used_percent: (1 - clampFraction(pair.quota.remainingFraction)) * 100,
-        ...(isWeekly ? { duration_mins: ANTIGRAVITY_WEEKLY_WINDOW_MINS } : {}),
+        kind: mapped?.kind ?? "other",
+        label,
+        used_percent: (1 - clampFraction(fraction)) * 100,
+        ...(mapped ? { duration_mins: mapped.mins } : {}),
         ...(resetsAtMs > 0 ? { resets_at_ms: resetsAtMs } : {}),
       };
+
       const prev = byId.get(id);
       if (!prev || win.used_percent > prev.used_percent) {
         byId.set(id, win);
@@ -2215,5 +2109,15 @@ function parseAntigravityModelWindows(
     }
   }
 
-  return Array.from(byId.values());
+  const windows = Array.from(byId.values());
+  if (windows.length === 0) {
+    return {
+      unavailable: {
+        reason: "probe_failed",
+        message: "Antigravity did not return usable quota information.",
+      },
+    };
+  }
+
+  return { windows };
 }

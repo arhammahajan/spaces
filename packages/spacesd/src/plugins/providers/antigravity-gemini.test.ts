@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -11,7 +11,7 @@ import {
   type GeminiSpawnedProcess,
 } from "./gemini/executor";
 import {
-  ensureRestoreEnvScript,
+  RESTORE_ENV_SCRIPT_NAME,
 } from "../profiles";
 import {
   HeadlessUnsupportedError,
@@ -301,7 +301,7 @@ describe("AntigravityPlugin", () => {
       HARNESS_REAL_XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
       HARNESS_REAL_XDG_STATE_HOME: path.join(homeDir, ".local", "state"),
       HARNESS_REAL_XDG_CACHE_HOME: path.join(homeDir, ".cache"),
-      BASH_ENV: path.join(spacesDir, "harness-restore-env.sh"),
+      BASH_ENV: path.join(customShadow, ".gemini", "antigravity-cli", RESTORE_ENV_SCRIPT_NAME),
       GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:4123",
       GEMINI_API_KEY: "router-secret",
       HARNESS_PROFILE: "work",
@@ -341,7 +341,6 @@ describe("AntigravityPlugin", () => {
       }),
     );
 
-    const scriptPath = ensureRestoreEnvScript(spacesDir);
     const plugin = new AntigravityPlugin({ homeDir, spacesDir });
 
     // Host has no XDG_* set (standard Linux default), real D-Bus set, and no prior BASH_ENV.
@@ -353,6 +352,21 @@ describe("AntigravityPlugin", () => {
         DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
       },
     });
+    plugin.prepareProfileHome({
+      launch,
+      realHome: homeDir,
+      spacesDir,
+      env: {},
+      profileName: "pratham",
+    });
+
+    const scriptPath = path.join(
+      shadowHome,
+      ".gemini",
+      "antigravity-cli",
+      RESTORE_ENV_SCRIPT_NAME,
+    );
+    expect(existsSync(scriptPath)).toBe(true);
 
     // Profile env cannot break shadow-HOME credential isolation.
     expect(launch.env.HOME).toBe(shadowHome);
@@ -424,6 +438,50 @@ describe("AntigravityPlugin", () => {
     );
     expect(proc2.exitCode).toBe(0);
     expect(new TextDecoder().decode(proc2.stdout).trim()).toBe(`|ok|${priorScript}`);
+  });
+
+  test("prepareProfileHome materializes restore script under shadowHome/.gemini/antigravity-cli even on overlay failure", () => {
+    const profileDir = path.join(spacesDir, "profiles", "antigravity", "broken-overlay");
+    const shadowHome = path.join(profileDir, "home");
+    mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true });
+    writeFileSync(path.join(homeDir, ".gemini", "config", "hooks.json"), "{}");
+    mkdirSync(path.join(shadowHome, ".gemini"), { recursive: true });
+    writeFileSync(
+      path.join(profileDir, "profile.json"),
+      JSON.stringify({
+        agent: "antigravity",
+        name: "broken-overlay",
+        enabled: true,
+        router: false,
+        shadow_home_path: shadowHome,
+      }),
+    );
+    // Block `.gemini/config` with a regular file so overlay linking throws ENOTDIR/EEXIST.
+    writeFileSync(path.join(shadowHome, ".gemini", "config"), "not-a-dir");
+
+    const plugin = new AntigravityPlugin({ homeDir, spacesDir });
+    const launch = plugin.buildInteractiveLaunch({
+      cwd: "/repo/app",
+      profile: "broken-overlay",
+    });
+
+    const expectedScript = path.join(
+      shadowHome,
+      ".gemini",
+      "antigravity-cli",
+      RESTORE_ENV_SCRIPT_NAME,
+    );
+    expect(launch.env.BASH_ENV).toBe(expectedScript);
+    expect(() =>
+      plugin.prepareProfileHome({
+        launch,
+        realHome: homeDir,
+        spacesDir,
+        env: {},
+        profileName: "broken-overlay",
+      }),
+    ).toThrow();
+    expect(existsSync(expectedScript)).toBe(true);
   });
 
   test("buildInteractiveLaunch router default model, flag deduplication, access levels, and noRouter", () => {

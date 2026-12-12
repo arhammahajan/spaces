@@ -1018,6 +1018,10 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
       expect(forwarded.env.ANTIGRAVITY_GEMINI_DIR).toBe(path.join(customShadow, ".gemini"));
       expect(forwarded.env.DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
       expect(forwarded.env.CUSTOM_PROFILE_VAR).toBe("hello");
+      expect(forwarded.env.BASH_ENV).toBe(
+        path.join(customShadow, ".gemini", "antigravity-cli", "harness-restore-env.sh"),
+      );
+      expect(existsSync(forwarded.env.BASH_ENV!)).toBe(true);
       expect(forwarded.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
       expect(forwarded.unset_env).toEqual(
         expect.arrayContaining(["GOOGLE_GEMINI_BASE_URL", "GOOGLE_API_KEY", "GEMINI_API_KEY"]),
@@ -1060,6 +1064,103 @@ describe("SpacesDaemon UDS NDJSON-RPC 2.0", () => {
     } finally {
       cli.close();
       ptyHost.close();
+    }
+  });
+
+  test("pty.spawn forwards caller PATH order and augments missing user toolchain dirs", async () => {
+    const fakeHome = mkdtempSync(path.join(os.tmpdir(), "spacesd-path-home-"));
+    tempDirs.push(fakeHome);
+    const bunBin = path.join(fakeHome, ".bun", "bin");
+    const cargoBin = path.join(fakeHome, ".cargo", "bin");
+    const goBin = path.join(fakeHome, "go", "bin");
+    const localBin = path.join(fakeHome, ".local", "bin");
+    const miseShims = path.join(fakeHome, ".local", "share", "mise", "shims");
+    for (const dir of [bunBin, cargoBin, goBin, localBin, miseShims]) {
+      mkdirSync(dir, { recursive: true });
+    }
+
+    const prevHome = process.env.HOME;
+    const prevPath = process.env.PATH;
+    process.env.HOME = fakeHome;
+    process.env.PATH = "/usr/bin:/bin";
+
+    const { endpoint } = createTempDaemon();
+    const spawnedParams: PtySpawnParams[] = [];
+    const ptyHost = await connectUdsClient(endpoint.socket, {
+      onServerRequest(req) {
+        if (req.method === RPC_METHODS.PTY_SPAWN) {
+          const p = req.params as PtySpawnParams;
+          spawnedParams.push(p);
+          return { pty_id: p.env.SPACES_PTY_ID!, pid: 6262, pgid: 6262 } satisfies PtySpawnResult;
+        }
+        return { ok: true };
+      },
+    });
+    const cli = await connectUdsClient(endpoint.socket);
+
+    try {
+      await ptyHost.request(RPC_METHODS.AUTH, {
+        token: endpoint.token,
+        client_kind: "pty_host",
+        client_id: "pty-host-path",
+        protocol_version: PROTOCOL_VERSION,
+      });
+      await cli.request(RPC_METHODS.AUTH, {
+        token: endpoint.token,
+        client_kind: "cli",
+        client_id: "cli-path",
+        protocol_version: PROTOCOL_VERSION,
+      });
+
+      const thr = await cli.request<ThreadSpawnResult>(RPC_METHODS.THREAD_SPAWN, {
+        agent: "antigravity",
+        cwd: "/tmp",
+      });
+      expect(thr.error).toBeUndefined();
+      const threadId = thr.result!.thread.id;
+
+      // Caller PATH order is preserved and missing toolchain dirs are appended.
+      const callerPath = `/caller/first${path.delimiter}${localBin}${path.delimiter}/usr/bin`;
+      const withCallerPath = await cli.request<PtySpawnResult>(RPC_METHODS.PTY_SPAWN, {
+        thread_id: threadId,
+        argv: ["agy"],
+        cwd: "/tmp",
+        env: { PATH: callerPath },
+        size: { cols: 100, rows: 30 },
+      });
+      expect(withCallerPath.error).toBeUndefined();
+      const parts1 = spawnedParams[0]!.env.PATH!.split(path.delimiter);
+      expect(parts1.slice(0, 3)).toEqual(["/caller/first", localBin, "/usr/bin"]);
+      expect(parts1).toEqual(expect.arrayContaining([bunBin, cargoBin, goBin, miseShims]));
+      expect(parts1.filter((p) => p === localBin)).toHaveLength(1);
+
+      // Without caller PATH, daemon fallback prepends toolchain dirs before process.env.PATH.
+      const withoutCallerPath = await cli.request<PtySpawnResult>(RPC_METHODS.PTY_SPAWN, {
+        thread_id: threadId,
+        argv: ["agy"],
+        cwd: "/tmp",
+        env: {},
+        size: { cols: 100, rows: 30 },
+      });
+      expect(withoutCallerPath.error).toBeUndefined();
+      const parts2 = spawnedParams[1]!.env.PATH!.split(path.delimiter);
+      expect(parts2.slice(-2)).toEqual(["/usr/bin", "/bin"]);
+      expect(parts2).toEqual(
+        expect.arrayContaining([localBin, bunBin, cargoBin, goBin, miseShims]),
+      );
+    } finally {
+      cli.close();
+      ptyHost.close();
+      if (prevHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = prevHome;
+      }
+      if (prevPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = prevPath;
+      }
     }
   });
 
